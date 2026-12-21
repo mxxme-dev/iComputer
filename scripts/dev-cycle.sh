@@ -58,9 +58,9 @@ cd "$REPO_ROOT"
 PACKAGE=io.github.sebialex1.wineglass
 ACTIVITY=$PACKAGE.WineglassActivity
 BRANCH=$(git branch --show-current)
-PAT_FILE=${WINEGLASS_PAT_FILE:-/home/mxxme/.config/opencode/secrets/github_pat}
+PAT_FILE=${WINEGLASS_PAT_FILE:-/home/mxxme/.config/opencode/secrets/github_pat_mxxme0}
 PROFILE=${WINEGLASS_PROFILE:-dev}
-REPO_SLUG=sebialex1/iComputer
+REPO_SLUG=mxxme0/iComputer
 
 BUILD_TOOLS=${ANDROID_BUILD_TOOLS:-/home/mxxme/android-sdk/build-tools/34.0.0}
 NDK=${ANDROID_NDK_HOME:-/opt/android-ndk}
