@@ -1,16 +1,19 @@
 # Native hot swap (dev iteration without APK reinstall)
 
-Status: implemented and packaging-validated locally; on-device mechanism
-proven with a separate probe package; the one-time shell install into the
-real Wineglass app still needs one CI-signed APK (a push the user must
-approve), after which `hot` mode needs no APK reinstall and no CI round trip.
+Status: proven on the real Wineglass app on the S22 (2026-12-21). The
+CI-signed shell APK is installed (data preserved); `hot` swaps the engine
+with no APK reinstall — bundled `26-1221-1207` → hot-memfd `26-1221-1212`
+with `lastUpdateTime` unchanged — a corrupted sidecar falls back to bundled,
+and `hot-rollback` restores the previous payload. A repeat hot cycle measured
+9.7 s end-to-end (incremental build + 190 MB push + restart + verify).
 
 ## Architecture
 
 Two native libraries ship in the APK (`lib/arm64-v8a/`):
 
 - `libwineglass_android.so` — the **stable shell**
-  (`crates/wineglass-android/packaging/shell.cpp`, ~62 KB). The manifest's
+  (`crates/wineglass-android/packaging/shell.cpp`, ~964 KB with statically
+  linked libstdc++ — the APK does not package `libc++_shared.so`). The manifest's
   `android.app.lib_name` and Java `System.loadLibrary("wineglass_android")`
   load this. It exports `ANativeActivity_onCreate` and a no-op `JNI_OnLoad`.
   It contains no engine code.
@@ -25,7 +28,8 @@ Shell startup (`ANativeActivity_onCreate`):
    `payload/ENABLE_HOT` marker + `payload/libwineglass_engine.so` +
    `payload/libwineglass_engine.so.sha256`.
 2. Read payload bytes, verify SHA-256 against the sidecar (shell has its own
-   SHA-256; verified against FIPS 180-4 vectors).
+   SHA-256; verified against FIPS 180-4 vectors, block-boundary sizes, and a
+   real 190 MB payload against coreutils).
 3. Load via `memfd_create` + `android_dlopen_ext(ANDROID_DLEXT_USE_LIBRARY_FD)`;
    on failure, copy into internal `files/payload/` and `dlopen` by path.
 4. Verify `wineglass_engine_abi_version() == 1`, log
@@ -96,14 +100,14 @@ MB over adb, restart+verify is a few seconds.
 
 ## Limits / next steps
 
-- **One-time shell install is still pending**: the installed phone app is the
-  pre-split single-library build signed by CI. Installing the shell APK with
-  `adb install -r` preserves data only with the CI signer, which requires one
-  push + CI build (user-approved) and `dev-cycle.sh ci`. Until then, hot mode
-  cannot be exercised on Wineglass itself; mechanism proof is the probe
-  package above plus local APK packaging validation
-  (`wineglass-android-arm64-debug.apk` containing shell 61,824 B + engine
-  33,800,736 B stripped + classes.dex).
+- **One-time shell install: done** via `dev-cycle.sh ci` (CI signer,
+  `install -r`, data preserved; installed APK 13,988,408 B). On-device proof
+  then found and fixed three bugs: the shell must statically link libstdc++
+  (no `libc++_shared.so` in the APK), the shell SHA-256 `update()` parameter
+  shadowed the block buffer (every multi-block input hashed wrong), and
+  dev-profile UB checks abort in android-activity's
+  `from_raw_parts(null, 0)` saved-state handling (hot builds therefore pass
+  `CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false`).
 - `local` mode in dev-cycle.sh still repacks the engine as
   `libwineglass_android.so` (pre-split layout). It remains valid for
   pre-split installs; prefer `hot` for shell installs.
@@ -117,10 +121,11 @@ MB over adb, restart+verify is a few seconds.
 
 ## Exact stop point
 
-Local commits on `android-port` (not pushed): shell/engine split
-(`packaging/shell.cpp`, engine `wineglass_engine_*` exports + native
-registration), `scripts/build-apk.sh` two-library packaging,
-`scripts/dev-cycle.sh hot/hot-rollback`, this doc. Next step when the user
-approves a push: `scripts/dev-cycle.sh ci` once (installs shell, data
-preserved), then `scripts/dev-cycle.sh hot` to prove marker change ->
-restart -> new build id with IPAs/containers/saves intact.
+Origin `android-port` is at the shell SHA-256 fix; the dev-cycle UB-check /
+verification hardening and this doc update are local-only commits on top.
+Phone state at handoff: hot payload active (`sha256=7b5798ea…`,
+build `26-1221-1212`, previous payload retained for `hot-rollback`); package
+`lastUpdateTime` unchanged since the shell install, i.e. no reinstall during
+any hot cycle. Delete `payload/ENABLE_HOT` in the app's external files dir
+(and restart) to return to the bundled engine. Normal iteration is now just
+`scripts/dev-cycle.sh hot`.
