@@ -1724,6 +1724,124 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
         );
     }
 
+    // ---- libobjc C API used by framework initializers ---------------------
+    // Swift/ObjC framework constructors walk superclass chains and enumerate
+    // methods at load time. The auto-stub returns 0 without writing the
+    // out-count, which sends those walks into unmapped memory; answer with
+    // the real (empty) results instead.
+    {
+        let st = state.clone();
+        registry.register(
+            "objc_lookUpClass",
+            stub_handler(move |a, mem, _out| {
+                let name = mem.read_cstring(a.args[0], 256).unwrap_or_default();
+                let g = st.lock().unwrap();
+                StubOutcome::Return(g.objc.class_handle(&name).unwrap_or(0))
+            }),
+        );
+    }
+    {
+        let st = state.clone();
+        registry.register(
+            "objc_opt_class",
+            stub_handler(move |a, _mem, _out| {
+                let g = st.lock().unwrap();
+                if g.objc.class_name_for_handle(a.args[0]).is_some() {
+                    // A class object was passed; its class is itself here.
+                    return StubOutcome::Return(a.args[0]);
+                }
+                match g.objc.object_class(a.args[0]) {
+                    Some(name) => {
+                        let name = name.to_string();
+                        StubOutcome::Return(g.objc.class_handle(&name).unwrap_or(0))
+                    }
+                    None => StubOutcome::Return(0),
+                }
+            }),
+        );
+    }
+    {
+        let st = state.clone();
+        registry.register(
+            "objc_opt_isKindOfClass",
+            stub_handler(move |a, _mem, _out| {
+                let g = st.lock().unwrap();
+                let kind = g
+                    .objc
+                    .object_class(a.args[0])
+                    .map(|s| s.to_string())
+                    .or_else(|| g.objc.class_name_for_handle(a.args[0]).map(|s| s.to_string()));
+                let target = g.objc.class_name_for_handle(a.args[1]).map(|s| s.to_string());
+                let yes = matches!((kind, target), (Some(k), Some(t)) if g.objc.is_subclass_of(&k, &t));
+                StubOutcome::Return(u64::from(yes))
+            }),
+        );
+    }
+    {
+        let st = state.clone();
+        registry.register(
+            "class_getSuperclass",
+            stub_handler(move |a, _mem, _out| {
+                let g = st.lock().unwrap();
+                let sup = g
+                    .objc
+                    .class_name_for_handle(a.args[0])
+                    .and_then(|name| g.objc.class_info(name))
+                    .and_then(|info| info.superclass.clone());
+                StubOutcome::Return(match sup {
+                    Some(name) => g.objc.class_handle(&name).unwrap_or(0),
+                    None => 0,
+                })
+            }),
+        );
+    }
+    for sym in [
+        "class_copyMethodList",
+        "class_copyIvarList",
+        "class_copyPropertyList",
+        "class_copyProtocolList",
+        "protocol_copyProtocolList",
+    ] {
+        registry.register(
+            sym,
+            stub_handler(|a, mem, _out| {
+                if a.args[1] != 0 {
+                    let _ = mem.write_u32(a.args[1], 0);
+                }
+                StubOutcome::Return(0)
+            }),
+        );
+    }
+    // No image-add callbacks are delivered (every image is loaded before any
+    // initializer runs); registering is a no-op.
+    registry.register(
+        "dyld_register_func_for_add_image",
+        stub_handler(|_a, _m, _o| StubOutcome::Return(0)),
+    );
+
+    // ---- Security framework keychain -------------------------------------
+    // Nothing is stored: reads report errSecItemNotFound (-25300) with a null
+    // result, writes succeed into the void.
+    registry.register(
+        "SecItemCopyMatching",
+        stub_handler(|a, mem, _out| {
+            if a.args[1] != 0 {
+                let _ = mem.write_u64(a.args[1], 0);
+            }
+            StubOutcome::Return(u64::from((-25300i32) as u32))
+        }),
+    );
+    registry.register(
+        "SecItemAdd",
+        stub_handler(|_a, _m, _o| StubOutcome::Return(0)),
+    );
+    for sym in ["SecItemUpdate", "SecItemDelete"] {
+        registry.register(
+            sym,
+            stub_handler(|_a, _m, _o| StubOutcome::Return(u64::from((-25300i32) as u32))),
+        );
+    }
+
     // ---- ARC retention helpers -------------------------------------------
     for sym in [
         "objc_retain",

@@ -285,7 +285,16 @@ impl GuestSession {
         );
         let outcome = {
             let mut initialized = Ok(());
-            for image in &images {
+            for (index, image) in images.iter().enumerate() {
+                let label = embedded
+                    .get(index)
+                    .map_or("main", |lib| lib.link_name.as_str());
+                wlog!(
+                    log,
+                    "guest initializer: image {}/{} {label}",
+                    index + 1,
+                    images.len()
+                );
                 initialized = wineglass_loader::initialize(image, &mut machine);
                 if initialized.is_err() {
                     break;
@@ -1079,6 +1088,19 @@ fn load_bundle(
     let mut seen = HashSet::new();
     for lib in &main.libraries {
         collect_embedded(&files, lib, "", &mut embedded, &mut seen)?;
+    }
+    // Unity-style players dlopen their framework at runtime instead of
+    // linking it from the executable. Load every framework binary in the
+    // bundle upfront so those imports resolve to real code, not stubs.
+    for rel in files.keys() {
+        let is_framework_binary = rel.starts_with("Frameworks/")
+            && rel
+                .rsplit_once(".framework/")
+                .is_some_and(|(base, leaf)| base.rsplit('/').next() == Some(leaf));
+        if is_framework_binary {
+            let link = format!("@rpath/{}", &rel["Frameworks/".len()..]);
+            collect_embedded(&files, &link, "", &mut embedded, &mut seen)?;
+        }
     }
     // Scoped storage: the container is inside this app's own files directory.
     let root = data

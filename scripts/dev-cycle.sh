@@ -18,6 +18,11 @@
 #   hot-rollback
 #          Restore the previous hot payload (if any) and restart.
 #
+#   open <name|path>
+#          Ask the running app (over adb, no tapping) to launch an imported
+#          bundle by path or name fragment, via a trigger file the engine
+#          polls in its external files directory.
+#
 #   local  Build the library on this machine and repack the installed APK around
 #          it. Much faster, but it needs the APK's signing key to be this
 #          machine's debug key. When the installed app was signed elsewhere the
@@ -319,6 +324,19 @@ mode_hot_rollback() {
     log "rolled back to previous hot payload; see: adb logcat -d -s WineglassShell:*"
 }
 
+mode_open() {
+    local target=${1:?usage: dev-cycle.sh open <bundle-name|path>}
+    local serial
+    serial=$(device)
+    local stage
+    stage=$(mktemp -d)
+    printf '%s' "$target" >"$stage/wg_launch.txt"
+    adb -s "$serial" push "$stage/wg_launch.txt" "/sdcard/Android/data/$PACKAGE/files/wg_launch.txt" >/dev/null
+    rm -rf "$stage"
+    launch
+    log "launch requested for: $target (the engine polls the trigger a few times a second)"
+}
+
 mode_status() {
     local path tmp
     path=$(adb -s "$(device)" shell pm path "$PACKAGE" | sed 's/package://' | tr -d '\r' | head -1)
@@ -335,6 +353,7 @@ case "${1:-ci}" in
     ci) mode_ci "${2:-}" ;;
     hot) mode_hot ;;
     hot-rollback) mode_hot_rollback ;;
+    open) mode_open "${2:-}" ;;
     local) mode_local ;;
     install) install "$2"; launch ;;
     status) mode_status ;;

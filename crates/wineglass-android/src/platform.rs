@@ -70,6 +70,68 @@ pub(crate) fn idle_timeout(has_surface: bool) -> Duration {
     Duration::from_millis(if has_surface { 16 } else { 250 })
 }
 
+/// Dev launch trigger: `wg_launch.txt` in the app-specific external files
+/// dir, pushed over adb (`scripts/dev-cycle.sh open <name|path>`). Reading
+/// consumes the file. Its content is a bundle path or a name/fragment
+/// matched (case-insensitively) against the import/apps directories, so a
+/// guest can be launched from the shell with no UI tapping.
+fn take_launch_trigger(
+    app: &AndroidApp,
+    data: &Data,
+    log: &Log,
+) -> Option<std::path::PathBuf> {
+    let trigger = app.external_data_path()?.join("wg_launch.txt");
+    let text = std::fs::read_to_string(&trigger).ok()?;
+    let _ = std::fs::remove_file(&trigger);
+    let want = text.trim().to_string();
+    if want.is_empty() {
+        return None;
+    }
+    let direct = std::path::PathBuf::from(&want);
+    if direct.is_file() {
+        wlog!(log, "launch trigger: {want}");
+        return Some(direct);
+    }
+    let lower = want.to_ascii_lowercase();
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    for dir in [&data.paths.import, &data.paths.apps] {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                candidates.push(entry.path());
+            }
+        }
+    }
+    candidates.sort();
+    let pick = candidates
+        .iter()
+        .find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy() == want)
+        })
+        .or_else(|| {
+            candidates.iter().find(|p| {
+                p.file_stem()
+                    .is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case(&want))
+            })
+        })
+        .or_else(|| {
+            candidates.iter().find(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains(&lower))
+            })
+        });
+    match pick {
+        Some(p) => {
+            wlog!(log, "launch trigger: {want} -> {}", p.display());
+            Some(p.clone())
+        }
+        None => {
+            wlog!(log, "launch trigger: no bundle matching {want:?}");
+            None
+        }
+    }
+}
+
 pub fn run(app: AndroidApp) {
     let wake = Arc::new(AtomicBool::new(false));
     let data = Data::new(&app, wake);
@@ -124,6 +186,7 @@ pub fn run(app: AndroidApp) {
 
 impl Host {
     fn pump(&mut self) {
+        let mut last_launch_poll = Instant::now();
         while !self.destroyed {
             let mut work = Vec::new();
             // Nothing can be presented without a window, so stop waking 60
@@ -169,6 +232,22 @@ impl Host {
             if let Some(outcome) = crate::intent::take_pick() {
                 self.launcher.pick_finished(outcome);
                 self.dirty = true;
+            }
+            // Dev launch trigger (see take_launch_trigger): polled on a
+            // half-second cadence while no guest is running and a surface
+            // exists to present it on.
+            if self.guest.is_none()
+                && self
+                    .gpu
+                    .as_ref()
+                    .is_some_and(|gpu| gpu.has_surface())
+                && last_launch_poll.elapsed() >= Duration::from_millis(500)
+            {
+                last_launch_poll = Instant::now();
+                if let Some(bundle) = take_launch_trigger(&self.app, &self.data, &self.log) {
+                    self.enter_guest(bundle);
+                    self.dirty = true;
+                }
             }
             if self.dirty {
                 self.dirty = false;
