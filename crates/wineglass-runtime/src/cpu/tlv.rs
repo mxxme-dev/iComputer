@@ -20,6 +20,7 @@ pub struct MachoTlvImage {
     pub has_init_functions: bool,
 }
 
+#[derive(Clone)]
 struct Image {
     original_base: u64,
     alignment: u64,
@@ -41,8 +42,13 @@ struct Terminators {
 
 #[derive(Default)]
 pub(super) struct ThreadLocals {
-    image: Option<Image>,
-    blocks: BTreeMap<u64, Block>,
+    /// One TLS template per loaded Mach-O image, keyed by the image's
+    /// original (relocated) template base address.
+    images: BTreeMap<u64, Image>,
+    /// Descriptor guest address -> (image base, offset within template).
+    by_descriptor: BTreeMap<u64, (u64, u64)>,
+    /// Per-thread blocks, keyed by (image base, thread id).
+    blocks: BTreeMap<(u64, u64), Block>,
     terminators: BTreeMap<u64, Terminators>,
 }
 
@@ -61,7 +67,7 @@ impl Machine {
             descriptors,
             has_init_functions,
         } = metadata;
-        if self.tlv.image.is_some()
+        if self.tlv.images.contains_key(&original_base)
             || !alignment.is_power_of_two()
             || alignment > MACHO_TLV_MAX_ALIGNMENT
             || template.is_empty()
@@ -86,7 +92,10 @@ impl Machine {
                 .memory
                 .read_u64(descriptor + 16)
                 .map_err(|_| "unreadable static TLV descriptor offset")?;
-            if offset >= template.len() as u64 || offsets.insert(descriptor, offset).is_some() {
+            if offset >= template.len() as u64
+                || offsets.insert(descriptor, offset).is_some()
+                || self.tlv.by_descriptor.contains_key(&descriptor)
+            {
                 return Err("invalid or duplicate static TLV descriptor offset");
             }
         }
@@ -100,26 +109,34 @@ impl Machine {
                 .write_u64(descriptor + 8, IMAGE_KEY)
                 .map_err(|_| "unwritable static TLV key")?;
         }
-        self.tlv.image = Some(Image {
+        for (&descriptor, &offset) in &offsets {
+            self.tlv.by_descriptor.insert(descriptor, (original_base, offset));
+        }
+        self.tlv.images.insert(
             original_base,
-            alignment,
-            template,
-            descriptors: offsets,
-            has_init_functions,
-        });
+            Image {
+                original_base,
+                alignment,
+                template,
+                descriptors: offsets,
+                has_init_functions,
+            },
+        );
         Ok(())
     }
 
     pub(super) fn macho_tlv_address(&mut self, descriptor: u64) -> Result<u64, ExecError> {
-        let image = self
+        let &(image_base, offset) = self
             .tlv
-            .image
-            .as_ref()
-            .ok_or(ExecError::Tlv("image not configured"))?;
-        let &offset = image
-            .descriptors
+            .by_descriptor
             .get(&descriptor)
             .ok_or(ExecError::Tlv("unknown descriptor"))?;
+        let image = self
+            .tlv
+            .images
+            .get(&image_base)
+            .ok_or(ExecError::Tlv("image not configured"))?
+            .clone();
         if self.memory.read_u64(descriptor + 8).ok() != Some(IMAGE_KEY)
             || self.memory.read_u64(descriptor + 16).ok() != Some(offset)
         {
@@ -132,7 +149,7 @@ impl Machine {
         }
 
         let id = self.threads.current_id();
-        if let Some(block) = self.tlv.blocks.get(&id) {
+        if let Some(block) = self.tlv.blocks.get(&(image_base, id)) {
             return Ok(block.base + offset);
         }
         let length = image.template.len() as u64 + image.alignment - 1;
@@ -147,7 +164,7 @@ impl Machine {
             self.memory.release_scratch(backing);
             return Err(error.into());
         }
-        self.tlv.blocks.insert(id, Block { base, backing });
+        self.tlv.blocks.insert((image_base, id), Block { base, backing });
         Ok(base + offset)
     }
 
@@ -192,8 +209,17 @@ impl Machine {
 
     pub(super) fn discard_macho_tlv(&mut self, id: u64) {
         self.tlv.terminators.remove(&id);
-        if let Some(block) = self.tlv.blocks.remove(&id) {
-            self.memory.release_scratch(block.backing);
+        let keys: Vec<(u64, u64)> = self
+            .tlv
+            .blocks
+            .keys()
+            .filter(|(_, thread)| *thread == id)
+            .copied()
+            .collect();
+        for key in keys {
+            if let Some(block) = self.tlv.blocks.remove(&key) {
+                self.memory.release_scratch(block.backing);
+            }
         }
     }
 }
@@ -363,5 +389,39 @@ mod tests {
                 "Mach-O TLV initializer sections are not supported"
             ))
         ));
+    }
+
+    #[test]
+    fn darwin_tlv_supports_multiple_images_independently() {
+        const SECOND_DESCRIPTOR: u64 = 0x1700;
+        let mut m = machine_with_tlv(0, false);
+        m.memory.write_u64(SECOND_DESCRIPTOR + 16, 8).unwrap();
+        m.install_macho_tlv(
+            MachoTlvImage {
+                original_base: 0x1908,
+                alignment: 64,
+                template: vec![7u8; 64],
+                descriptors: vec![SECOND_DESCRIPTOR],
+                has_init_functions: false,
+            },
+            BOOTSTRAP,
+        )
+        .unwrap();
+
+        let first = m
+            .call_guest_callback(BOOTSTRAP, &[DESCRIPTOR], &[], 16)
+            .unwrap() as u64;
+        let second = m
+            .call_guest_callback(BOOTSTRAP, &[SECOND_DESCRIPTOR], &[], 16)
+            .unwrap() as u64;
+        assert_ne!(first, second);
+        assert_eq!(m.memory.read_bytes(first, 1).unwrap(), [0]);
+        assert_eq!(m.memory.read_bytes(second, 1).unwrap(), [7]);
+        // Repeat resolution is stable per image.
+        assert_eq!(
+            m.call_guest_callback(BOOTSTRAP, &[SECOND_DESCRIPTOR], &[], 16)
+                .unwrap() as u64,
+            second
+        );
     }
 }
