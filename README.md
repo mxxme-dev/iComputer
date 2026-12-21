@@ -6,7 +6,7 @@
 
 ## Downloads
 
-iComputer targets **Windows and Linux x86-64**. These are the published releases [GitHub Releases](https://github.com/sebialex1/iComputer/releases)
+iComputer targets **Windows and Linux x86-64**. These are the published releases [GitHub Releases](https://github.com/mxxme-dev/iComputer/releases)
 | Platform | Release asset | Verification |
 |---|---|---|
 | Windows x86-64 | `Wineglass-Windows-x86_64.exe` | Local one-file bundle passed `--verify-bundle`; 13 launcher tests passed |
