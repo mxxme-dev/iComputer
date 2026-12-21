@@ -168,9 +168,218 @@ pub fn build_plan(macho: &MachO, stubs: &StubRegistry) -> Result<LoadPlan> {
     })
 }
 
-/// Materialize a load plan into a ready-to-run `Machine`.
-pub fn load(macho: &MachO, file_bytes: &[u8], mut stubs: StubRegistry) -> Result<Machine> {
-    let plan = build_plan(macho, &stubs)?;
+/// An embedded (non-system) Mach-O loaded alongside the main image, e.g. a
+/// framework under `@rpath/` inside the app bundle. `link_name` is the
+/// install name dependents use to reference it (their library ordinal maps
+/// to this string), and `libs` are supplied in dependency-first order.
+#[derive(Clone)]
+pub struct EmbeddedImage<'a> {
+    pub link_name: String,
+    pub macho: MachO,
+    pub bytes: &'a [u8],
+}
+
+/// Result of a multi-image load: the ready `Machine` plus a relocated copy
+/// of every image in dependency-first initializer order (embedded libraries
+/// first, main image last), for ObjC class indexing and initialization.
+pub struct LoadedImages {
+    pub machine: Machine,
+    pub images: Vec<MachO>,
+}
+
+fn align_up(value: u64, alignment: u64) -> u64 {
+    value.wrapping_add(alignment - 1) & !(alignment - 1)
+}
+
+fn image_span(macho: &MachO) -> Option<(u64, u64)> {
+    macho
+        .segments
+        .iter()
+        .filter(|s| s.name != "__PAGEZERO" && s.vmsize > 0)
+        .map(|s| (s.vmaddr, s.vmaddr.saturating_add(s.vmsize)))
+        .reduce(|(lo_a, hi_a), (lo_b, hi_b)| (lo_a.min(lo_b), hi_a.max(hi_b)))
+}
+
+/// Copy of `macho` with every absolute address shifted by `slide`.
+fn relocate(macho: &MachO, slide: i64) -> MachO {
+    if slide == 0 {
+        return macho.clone();
+    }
+    let mut relocated = macho.clone();
+    for seg in &mut relocated.segments {
+        seg.vmaddr = seg.vmaddr.wrapping_add_signed(slide);
+    }
+    for section in &mut relocated.sections {
+        section.addr = section.addr.wrapping_add_signed(slide);
+    }
+    for symbol in &mut relocated.symbols {
+        if symbol.value != 0 {
+            symbol.value = symbol.value.wrapping_add_signed(slide);
+        }
+    }
+    for import in &mut relocated.imports {
+        if let Some(slot) = import.slot_vmaddr {
+            import.slot_vmaddr = Some(slot.wrapping_add_signed(slide));
+        }
+    }
+    for rebase in &mut relocated.rebases {
+        rebase.slot_vmaddr = rebase.slot_vmaddr.wrapping_add_signed(slide);
+        rebase.target_vmaddr = rebase.target_vmaddr.wrapping_add_signed(slide);
+    }
+    if let Some(entry) = relocated.entry_point {
+        relocated.entry_point = Some(entry.wrapping_add_signed(slide));
+    }
+    relocated
+}
+
+/// Bump allocator placing embedded images after the main image, clear of
+/// the host stub/heap/stack regions.
+struct BaseAllocator {
+    next: u64,
+}
+
+impl BaseAllocator {
+    fn alloc(&mut self, macho: &MachO) -> i64 {
+        let (min, end) = image_span(macho).unwrap_or((0, 0x1000));
+        let span = end.wrapping_sub(min);
+        let mut base = align_up(self.next, 0x1_0000);
+        const EXCLUSIONS: [(u64, u64); 4] = [
+            (HEAP_BASE, HEAP_BASE + HEAP_SIZE),
+            (STUB_REGION_BASE, STUB_REGION_BASE + 0x100_0000),
+            (STACK_TOP - STACK_SIZE, STACK_TOP),
+            (EXIT_SENTINEL & !0xFFF, (EXIT_SENTINEL & !0xFFF) + 0x1000),
+        ];
+        loop {
+            let image_end = base.saturating_add(span);
+            match EXCLUSIONS
+                .iter()
+                .find(|&&(lo, hi)| base < hi && lo < image_end)
+            {
+                Some(&(_, hi)) => base = align_up(hi, 0x1_0000),
+                None => break,
+            }
+        }
+        self.next = base.saturating_add(span);
+        base.wrapping_sub(min) as i64
+    }
+}
+
+/// Build a load plan for the main image plus embedded libraries: the union
+/// of import names, where a name is known when a host stub handles it or
+/// any loaded image exports it.
+pub fn build_plan_images(
+    main: &MachO,
+    libs: &[EmbeddedImage],
+    stubs: &StubRegistry,
+) -> Result<LoadPlan> {
+    let mut images: Vec<&MachO> = vec![main];
+    images.extend(libs.iter().map(|lib| &lib.macho));
+    for macho in &images {
+        if macho.is_encrypted() {
+            let cryptid = macho.encryption.as_ref().map(|e| e.cryptid).unwrap_or(0);
+            return Err(LoaderError::Encrypted { cryptid });
+        }
+    }
+    let entry_point = main.entry_point.ok_or(LoaderError::NoEntryPoint)?;
+    if main.segments.iter().all(|s| s.name == "__PAGEZERO") {
+        return Err(LoaderError::NoSegments);
+    }
+    let mut warnings = Vec::new();
+    if main.has_chained_fixups && main.imports.is_empty() && main.rebases.is_empty() {
+        warnings.push("LC_DYLD_CHAINED_FIXUPS present but no chained binds/rebases decoded".into());
+    }
+
+    let mut exported: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for macho in &images {
+        exported.extend(defined_symbols(macho).keys().copied());
+    }
+
+    // Unique import names across all images (main first), skipping names
+    // the importing image defines itself.
+    let mut names: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for macho in &images {
+        let local = defined_symbols(macho);
+        for imp in &macho.imports {
+            if imp.name.is_empty() || local.contains_key(imp.name.as_str()) {
+                continue;
+            }
+            if seen.insert(imp.name.as_str()) {
+                names.push(imp.name.clone());
+            }
+        }
+    }
+
+    let mut library_for: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for macho in &images {
+        for imp in &macho.imports {
+            if let Some(lib) = macho.library_for_ordinal(imp.library_ordinal) {
+                library_for
+                    .entry(imp.name.clone())
+                    .or_insert_with(|| Some(lib.to_string()));
+            }
+        }
+    }
+
+    let mut resolved = Vec::new();
+    let mut missing = Vec::new();
+    for (i, name) in names.into_iter().enumerate() {
+        let known = stubs.has_handler(&name)
+            || stubs.data_word_u32(&name).is_some()
+            || exported.contains(name.as_str());
+        if !known {
+            missing.push(name.clone());
+        }
+        resolved.push(ResolvedImport {
+            name: name.clone(),
+            library: library_for.get(&name).cloned().unwrap_or(None),
+            stub_addr: STUB_REGION_BASE + (i as u64) * STUB_STRIDE,
+            known,
+        });
+    }
+
+    let mut segments_mapped: Vec<String> = main
+        .segments
+        .iter()
+        .filter(|s| s.name != "__PAGEZERO")
+        .map(|s| format!("{}@0x{:x}+0x{:x}", s.name, s.vmaddr, s.vmsize))
+        .collect();
+    for lib in libs {
+        for seg in lib
+            .macho
+            .segments
+            .iter()
+            .filter(|s| s.name != "__PAGEZERO")
+        {
+            segments_mapped.push(format!(
+                "{}:{}@0x{:x}+0x{:x}",
+                lib.link_name, seg.name, seg.vmaddr, seg.vmsize
+            ));
+        }
+    }
+
+    Ok(LoadPlan {
+        entry_point,
+        segments_mapped,
+        resolved_imports: resolved,
+        missing_imports: missing,
+        libraries: main.libraries.clone(),
+        warnings,
+    })
+}
+
+/// Materialize the main image plus embedded libraries into one `Machine`.
+/// Embedded images are relocated to fresh bases after the main image; bind
+/// slots resolve to the exporting image when the import's library ordinal
+/// names a loaded embedded library, then to a same-image definition, any
+/// image's flat export, and finally the host stub for the name.
+pub fn load_images(
+    main: &MachO,
+    main_bytes: &[u8],
+    libs: &[EmbeddedImage],
+    mut stubs: StubRegistry,
+) -> Result<LoadedImages> {
+    let plan = build_plan_images(main, libs, &stubs)?;
     stubs.set_resolved_imports(&plan.resolved_imports);
     let mut memory = GuestMemory::new();
 
@@ -181,24 +390,35 @@ pub fn load(macho: &MachO, file_bytes: &[u8], mut stubs: StubRegistry) -> Result
     memory.map_region(EXIT_SENTINEL & !0xFFF, 0x1000);
     memory.map_region(HEAP_BASE, HEAP_SIZE);
 
-    // Map segments (skip __PAGEZERO reservation).
-    for seg in &macho.segments {
-        if seg.name == "__PAGEZERO" || seg.vmsize == 0 {
-            continue;
-        }
-        memory.map_region(seg.vmaddr, seg.vmsize);
-        if seg.filesize > 0 {
-            let fileoff = macho.thin_offset + seg.fileoff as usize;
-            let end = (fileoff + seg.filesize as usize).min(file_bytes.len());
-            if fileoff < end {
-                memory.write_bytes(seg.vmaddr, &file_bytes[fileoff..end])?;
+    // Relocate embedded images after the main image, dependency-first.
+    let mut allocator = BaseAllocator {
+        next: image_span(main).map_or(0, |(_, end)| end),
+    };
+    let mut pairs: Vec<(MachO, &[u8])> = Vec::with_capacity(libs.len() + 1);
+    for lib in libs {
+        let slide = allocator.alloc(&lib.macho);
+        pairs.push((relocate(&lib.macho, slide), lib.bytes));
+    }
+    pairs.push((main.clone(), main_bytes));
+
+    // Map segments (skip __PAGEZERO reservation) and apply rebases.
+    for (macho, file_bytes) in &pairs {
+        for seg in &macho.segments {
+            if seg.name == "__PAGEZERO" || seg.vmsize == 0 {
+                continue;
+            }
+            memory.map_region(seg.vmaddr, seg.vmsize);
+            if seg.filesize > 0 {
+                let fileoff = macho.thin_offset + seg.fileoff as usize;
+                let end = (fileoff + seg.filesize as usize).min(file_bytes.len());
+                if fileoff < end {
+                    memory.write_bytes(seg.vmaddr, &file_bytes[fileoff..end])?;
+                }
             }
         }
-    }
-
-    // Apply internal rebases (e.g. from LC_DYLD_CHAINED_FIXUPS).
-    for reb in &macho.rebases {
-        let _ = memory.write_u64(reb.slot_vmaddr, reb.target_vmaddr);
+        for reb in &macho.rebases {
+            let _ = memory.write_u64(reb.slot_vmaddr, reb.target_vmaddr);
+        }
     }
 
     // Data imports point at mapped guest bytes, not callable handlers.
@@ -208,25 +428,53 @@ pub fn load(macho: &MachO, file_bytes: &[u8], mut stubs: StubRegistry) -> Result
         }
     }
 
-    // A weak definition in the app wins over an unresolved external symbol.
-    let local = defined_symbols(macho);
+    // Export tables: per-library (by link name) plus a flat map where the
+    // earliest image in dependency order wins.
+    let mut exports_by_link: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+    for (lib, (macho, _)) in libs.iter().zip(pairs.iter()) {
+        let owned: BTreeMap<String, u64> = defined_symbols(macho)
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value))
+            .collect();
+        exports_by_link.insert(lib.link_name.clone(), owned);
+    }
+    let mut flat_exports: BTreeMap<String, u64> = BTreeMap::new();
+    for (macho, _) in &pairs {
+        for (name, value) in defined_symbols(macho) {
+            flat_exports.entry(name.to_string()).or_insert(value);
+        }
+    }
+
     let stub_by_name: BTreeMap<&str, u64> = plan
         .resolved_imports
         .iter()
         .map(|r| (r.name.as_str(), r.stub_addr))
         .collect();
-    for imp in &macho.imports {
-        if matches!(
-            imp.kind,
-            ImportKind::Bind | ImportKind::LazyBind | ImportKind::WeakBind | ImportKind::Indirect
-        ) {
-            if let (Some(slot), Some(stub)) = (
-                imp.slot_vmaddr,
-                local
-                    .get(imp.name.as_str())
-                    .or_else(|| stub_by_name.get(imp.name.as_str())),
+    for (macho, _) in &pairs {
+        let local = defined_symbols(macho);
+        for imp in &macho.imports {
+            if !matches!(
+                imp.kind,
+                ImportKind::Bind | ImportKind::LazyBind | ImportKind::WeakBind | ImportKind::Indirect
             ) {
-                let _ = memory.write_u64(slot, stub.wrapping_add_signed(imp.addend));
+                continue;
+            }
+            let by_library = imp
+                .library_ordinal
+                .gt(&0)
+                .then(|| macho.library_for_ordinal(imp.library_ordinal))
+                .flatten()
+                .and_then(|lib| exports_by_link.get(lib))
+                .and_then(|exports| exports.get(imp.name.as_str()))
+                .copied();
+            if let (Some(slot), Some(target)) = (
+                imp.slot_vmaddr,
+                by_library
+                    .or_else(|| local.get(imp.name.as_str()).copied())
+                    .or_else(|| flat_exports.get(imp.name.as_str()).copied())
+                    .or_else(|| stub_by_name.get(imp.name.as_str()).copied()),
+            ) {
+                let _ = memory.write_u64(slot, target.wrapping_add_signed(imp.addend));
             }
         }
     }
@@ -251,7 +499,7 @@ pub fn load(macho: &MachO, file_bytes: &[u8], mut stubs: StubRegistry) -> Result
         .filter_map(|name| {
             Some((
                 *stub_by_name.get(name)?,
-                macho.verified_eager_function_library(name)?,
+                main.verified_eager_function_library(name)?,
             ))
         })
         .collect::<Vec<_>>();
@@ -259,8 +507,18 @@ pub fn load(macho: &MachO, file_bytes: &[u8], mut stubs: StubRegistry) -> Result
     for (addr, library) in marker_imports {
         machine.certify_opengles_diagnostic_marker(addr, library);
     }
-    tlv::configure(macho, &mut machine, bootstrap)?;
-    Ok(machine)
+    for (macho, _) in &pairs {
+        tlv::configure(macho, &mut machine, bootstrap)?;
+    }
+    Ok(LoadedImages {
+        machine,
+        images: pairs.into_iter().map(|(macho, _)| macho).collect(),
+    })
+}
+
+/// Materialize a load plan into a ready-to-run `Machine`.
+pub fn load(macho: &MachO, file_bytes: &[u8], stubs: StubRegistry) -> Result<Machine> {
+    Ok(load_images(macho, file_bytes, &[], stubs)?.machine)
 }
 
 /// Run S_MOD_INIT_FUNC_POINTERS and S_INIT_FUNC_OFFSETS in image order after binding and before main.
@@ -532,6 +790,80 @@ mod tests {
             7,
             "image template was not mutated"
         );
+    }
+
+    #[test]
+    fn embedded_library_export_binds_main_import_to_relocated_address() {
+        use wineglass_macho::{Import, ImportKind, Symbol};
+
+        let data = fixture();
+        let mut main = parse(&data).unwrap();
+        let mut lib = parse(&data).unwrap();
+
+        // Main imports `_lib_answer` from the embedded library (next ordinal).
+        let slot = main
+            .segments
+            .iter()
+            .find(|seg| seg.name != "__PAGEZERO" && seg.vmsize >= 32)
+            .unwrap()
+            .vmaddr;
+        let ordinal = main.libraries.len() as i64 + 1;
+        main.libraries
+            .push("@rpath/LibExample.framework/LibExample".into());
+        main.imports.push(Import {
+            name: "_lib_answer".into(),
+            library_ordinal: ordinal,
+            kind: ImportKind::Bind,
+            slot_vmaddr: Some(slot),
+            addend: 0,
+        });
+
+        // The library exports `_lib_answer` from its text segment; give the
+        // library a distinct segment so its span is easy to reason about.
+        let lib_text = lib
+            .segments
+            .iter()
+            .find(|s| s.name == "__TEXT")
+            .unwrap()
+            .vmaddr;
+        let lib_min = image_span(&lib).unwrap().0;
+        lib.symbols.push(Symbol {
+            name: "_lib_answer".into(),
+            value: lib_text + 0x100,
+            section_ordinal: 1,
+            is_undefined: false,
+            is_external: true,
+        });
+        let stubs = StubRegistry::with_builtins();
+        let lib_image = EmbeddedImage {
+            link_name: "@rpath/LibExample.framework/LibExample".into(),
+            macho: lib,
+            bytes: &data,
+        };
+        let plan = build_plan_images(&main, &[lib_image.clone()], &stubs).unwrap();
+        assert!(
+            !plan.missing_imports.iter().any(|n| n == "_lib_answer"),
+            "exported symbol must not be missing: {:?}",
+            plan.missing_imports
+        );
+
+        let loaded = load_images(&main, &data, &[lib_image], stubs).unwrap();
+        assert_eq!(loaded.images.len(), 2, "library first, main last");
+
+        // Expected relocated VA: align_up(main_end, 0x10000) skipping no
+        // exclusion ranges above 4 GiB, plus the symbol's preferred offset.
+        let main_end = image_span(&main).unwrap().1;
+        let expected_base = align_up(main_end, 0x1_0000);
+        let expected = expected_base + (lib_text + 0x100 - lib_min);
+        let bound = loaded.machine.memory.read_u64(slot).unwrap();
+        assert_eq!(bound, expected, "bind slot must point at the library export");
+        // The relocated library text is the first image.
+        let lib_text_seg = loaded.images[0]
+            .segments
+            .iter()
+            .find(|s| s.name == "__TEXT")
+            .unwrap();
+        assert_eq!(lib_text_seg.vmaddr, expected_base);
     }
 
     #[test]

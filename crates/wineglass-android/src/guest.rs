@@ -13,7 +13,7 @@
 //! handed to the shell. Execution is interpreter-only: Android forbids running
 //! code from app data, so nothing here maps guest code as executable or JITs it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -114,7 +114,7 @@ impl GuestSession {
         let started = Instant::now();
 
         // 1. Bundle: validate Info.plist, executable and embedded libraries.
-        let (bytes, container) = load_bundle(&start.bundle, data)
+        let (bytes, container, embedded) = load_bundle(&start.bundle, data)
             .map_err(|error| format!("bundle {}: {error:#}", start.bundle.display()))?;
         let bundled = container.is_some();
         // 2. Mach-O parse (same entry point as the CLI).
@@ -127,6 +127,18 @@ impl GuestSession {
             macho.imports.len(),
             macho.libraries.len()
         );
+        if !embedded.is_empty() {
+            wlog!(
+                log,
+                "guest embedded libraries ({}): {}",
+                embedded.len(),
+                embedded
+                    .iter()
+                    .map(|lib| lib.link_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
 
         let landscape = container.as_ref().is_some_and(|c| c.landscape);
         let hidden = container.as_ref().is_some_and(|c| c.hidden);
@@ -183,7 +195,15 @@ impl GuestSession {
         wineglass_frameworks::install_guest_audio(&mut stubs, &fw_state, audio.clone());
 
         // 4. Load plan and mapping.
-        let plan = wineglass_loader::build_plan(&macho, &stubs)
+        let embedded_images: Vec<wineglass_loader::EmbeddedImage> = embedded
+            .iter()
+            .map(|lib| wineglass_loader::EmbeddedImage {
+                link_name: lib.link_name.clone(),
+                macho: lib.macho.clone(),
+                bytes: lib.bytes.as_slice(),
+            })
+            .collect();
+        let plan = wineglass_loader::build_plan_images(&macho, &embedded_images, &stubs)
             .map_err(|error| format!("load plan failed: {error}"))?;
         if !plan.missing_imports.is_empty() {
             wlog!(
@@ -228,17 +248,23 @@ impl GuestSession {
                 }),
             );
         }
-        let mut machine = wineglass_loader::load(&macho, &bytes, stubs)
+        let loaded = wineglass_loader::load_images(&macho, &bytes, &embedded_images, stubs)
             .map_err(|error| format!("mapping guest image failed: {error}"))?;
-        for section in macho
-            .sections
-            .iter()
-            .filter(|s| s.name == "__objc_classlist")
-        {
-            fw_state
-                .lock()
-                .unwrap()
-                .index_classes(&machine.memory, section.addr, section.size);
+        let wineglass_loader::LoadedImages {
+            mut machine,
+            images,
+        } = loaded;
+        for image in &images {
+            for section in image
+                .sections
+                .iter()
+                .filter(|s| s.name == "__objc_classlist")
+            {
+                fw_state
+                    .lock()
+                    .unwrap()
+                    .index_classes(&machine.memory, section.addr, section.size);
+            }
         }
         machine.trace = false;
 
@@ -257,8 +283,16 @@ impl GuestSession {
             log,
             "guest startup budget: {remaining} steps (initializers: {includes_initializers})"
         );
-        let outcome =
-            wineglass_loader::initialize(&macho, &mut machine).and_then(|_| machine.run(remaining));
+        let outcome = {
+            let mut initialized = Ok(());
+            for image in &images {
+                initialized = wineglass_loader::initialize(image, &mut machine);
+                if initialized.is_err() {
+                    break;
+                }
+            }
+            initialized.and_then(|()| machine.run(remaining))
+        };
         wlog!(log, "{}", missing_api.summary(MISSING_API_TOP_N));
         match &outcome {
             Ok(run) => wlog!(
@@ -945,10 +979,83 @@ fn inspect_resources(files: &Files, mut log: impl FnMut(String)) -> Result<()> {
     Ok(())
 }
 
+/// A bundle-embedded Mach-O (framework/dylib) the main executable links,
+/// collected in dependency-first order for the multi-image loader.
+struct EmbeddedLibraryOwned {
+    link_name: String,
+    macho: wineglass_macho::MachO,
+    bytes: Arc<Vec<u8>>,
+}
+
+/// Bundle-relative path for an `@rpath`/`@executable_path`/`@loader_path`
+/// link name, or `None` for system (host-resolved) libraries.
+fn resolve_embedded_link(link: &str, from_dir: &str) -> Option<String> {
+    if let Some(rest) = link.strip_prefix("@rpath/") {
+        Some(format!("Frameworks/{rest}"))
+    } else if let Some(rest) = link.strip_prefix("@executable_path/") {
+        Some(rest.to_string())
+    } else if let Some(rest) = link.strip_prefix("@loader_path/") {
+        Some(if from_dir.is_empty() {
+            rest.to_string()
+        } else {
+            format!("{from_dir}/{rest}")
+        })
+    } else {
+        None
+    }
+}
+
+/// Collect one embedded library and its embedded dependencies (post-order:
+/// dependencies land in `out` before their dependents). A missing Swift
+/// runtime library is tolerated, as before; any other missing embedded
+/// library is an error, matching dyld.
+fn collect_embedded(
+    files: &Files,
+    link: &str,
+    from_dir: &str,
+    out: &mut Vec<EmbeddedLibraryOwned>,
+    seen: &mut HashSet<String>,
+) -> Result<()> {
+    let Some(rel) = resolve_embedded_link(link, from_dir) else {
+        return Ok(());
+    };
+    if !seen.insert(rel.clone()) {
+        return Ok(());
+    }
+    let Some(bytes) = files.get(&rel) else {
+        if link.contains("libswift") {
+            return Ok(());
+        }
+        bail!("missing framework or dylib {link}");
+    };
+    let macho = image(bytes, 6).with_context(|| format!("embedded library {link}"))?;
+    ensure!(
+        !macho.is_encrypted(),
+        "encrypted embedded library {link} (cryptid={})",
+        macho.encryption.as_ref().map_or(0, |e| e.cryptid)
+    );
+    let dir = rel
+        .rsplit_once('/')
+        .map_or_else(String::new, |(dir, _)| dir.to_string());
+    for dep in macho.libraries.clone() {
+        collect_embedded(files, &dep, &dir, out, seen)?;
+    }
+    out.push(EmbeddedLibraryOwned {
+        link_name: link.to_string(),
+        macho,
+        bytes: bytes.clone(),
+    });
+    Ok(())
+}
+
 fn load_bundle(
     path: &Path,
     data: &Data,
-) -> Result<(std::sync::Arc<Vec<u8>>, Option<AppContainer>)> {
+) -> Result<(
+    std::sync::Arc<Vec<u8>>,
+    Option<AppContainer>,
+    Vec<EmbeddedLibraryOwned>,
+)> {
     let log = data.log.clone();
     let mut files = match path
         .extension()
@@ -959,7 +1066,7 @@ fn load_bundle(
     {
         "ipa" => archive(fs::File::open(path)?)?,
         "app" => directory(path)?,
-        _ => return Ok((std::sync::Arc::new(fs::read(path)?), None)),
+        _ => return Ok((std::sync::Arc::new(fs::read(path)?), None, Vec::new())),
     };
     let (id, exe, landscape, hidden) =
         info(files.get("Info.plist").context("missing Info.plist")?)?;
@@ -968,19 +1075,10 @@ fn load_bundle(
         .with_context(|| format!("missing executable {exe}"))?;
     let main = image(&bytes, 2).with_context(|| exe.clone())?;
     inspect_resources(&files, |line| wlog!(log, "[bundle] {line}"))?;
+    let mut embedded = Vec::new();
+    let mut seen = HashSet::new();
     for lib in &main.libraries {
-        if let Some(rel) = lib
-            .strip_prefix("@rpath/")
-            .map(|v| format!("Frameworks/{v}"))
-            .or_else(|| lib.strip_prefix("@executable_path/").map(String::from))
-        {
-            if files.contains_key(&rel) {
-                bail!("unsupported embedded dynamic link {lib}")
-            }
-            if !lib.starts_with("@rpath/libswift") {
-                bail!("missing framework or dylib {lib}")
-            }
-        }
+        collect_embedded(&files, lib, "", &mut embedded, &mut seen)?;
     }
     // Scoped storage: the container is inside this app's own files directory.
     let root = data
@@ -1006,6 +1104,7 @@ fn load_bundle(
             landscape,
             hidden,
         }),
+        embedded,
     ))
 }
 
