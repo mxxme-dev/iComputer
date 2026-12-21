@@ -252,7 +252,14 @@ mode_hot() {
     log "building engine payload (WINEGLASS_COMMIT=$marker, profile=$PROFILE)"
     (
         cd crates/wineglass-android &&
-            WINEGLASS_COMMIT="$marker" ANDROID_NDK_HOME="$NDK" cargo ndk -t arm64-v8a -P 26 build \
+            # CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false: dev-profile UB checks
+            # abort inside android-activity's glue on a fresh launch
+            # (slice::from_raw_parts(null, 0) for saved_state — the framework
+            # passes null). Release builds don't have the checks; match them
+            # here or every hot dev payload dies at startup.
+            WINEGLASS_COMMIT="$marker" ANDROID_NDK_HOME="$NDK" \
+            CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false \
+            cargo ndk -t arm64-v8a -P 26 build \
                 $( [ "$PROFILE" = release ] || printf -- '--profile %s' "$PROFILE" ) --locked
     )
     local so=crates/wineglass-android/target/aarch64-linux-android/$abi_dir/libwineglass_android.so
@@ -278,13 +285,19 @@ mode_hot() {
     launch
     local tries=0 ok=0
     while [ "$tries" -lt 15 ]; do
-        if adb -s "$serial" logcat -d -s WineglassShell:* 2>/dev/null | grep -qF "sha256=$sha"; then
+        # Require the "starting engine" line, not just the hash-ok line: an
+        # engine that registers but dies immediately must not pass as live.
+        if adb -s "$serial" logcat -d -s WineglassShell:* 2>/dev/null | grep -qF "starting engine source=hot-memfd sha256=$sha"; then
             ok=1
             break
         fi
         sleep 2
         tries=$((tries + 1))
     done
+    if [ "$ok" = 1 ]; then
+        sleep 2
+        adb -s "$serial" shell pidof "$PACKAGE" >/dev/null 2>&1 || ok=0
+    fi
     if [ "$ok" != 1 ]; then
         log "hot payload did not come up; rolling back"
         adb -s "$serial" shell "cp $ext/libwineglass_engine.prev.so $ext/libwineglass_engine.so 2>/dev/null; cp $ext/libwineglass_engine.prev.so.sha256 $ext/libwineglass_engine.so.sha256 2>/dev/null; true"

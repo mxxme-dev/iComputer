@@ -68,10 +68,14 @@ scripts/dev-cycle.sh hot-rollback
 ```
 
 `hot` builds only the engine crate (dev profile by default,
-`WINEGLASS_PROFILE=release` to override), stamps `WINEGLASS_COMMIT=hot-<epoch>`,
+`WINEGLASS_PROFILE=release` to override; dev builds pass
+`CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false` because dev UB checks abort in
+android-activity's `from_raw_parts(null, 0)` saved-state handling), stamps
+`WINEGLASS_COMMIT=hot-<epoch>`,
 pushes payload+sidecar+marker to the external payload dir, backs the previous
 payload up to `*.prev.so`, restarts the activity, and verifies the shell log
-line `sha256=<expected>` appears. On verification failure it restores the
+line `starting engine source=hot-memfd sha256=<expected>` appears and the
+process stays alive. On verification failure it restores the
 previous payload and relaunches. Measured locally: engine dev build is
 incremental (full dev build of the current tree: ~69 s cold; incremental
 small changes expected in seconds), push of the stripped payload is a few
