@@ -4,7 +4,7 @@
   <p><b>Wineglass</b> — Experimental iOS Compatibility &amp; Translation Layer for Linux, Windows &amp; Android</p>
 
   <p>
-    <a href="https://github.com/mxxme-dev/iComputer/releases/latest"><img src="https://img.shields.io/github/release/mxxme-dev/iComputer?display_name=release&label=Latest%20Release&style=flat-square&color=blue" alt="Latest Release"></a>
+    <a href="https://github.com/mxxme-dev/iComputer/releases/latest"><img src="https://img.shields.io/github/v/release/mxxme-dev/iComputer?display_name=release&label=Latest%20Release&style=flat-square&color=blue" alt="Latest Release"></a>
     <img src="https://img.shields.io/badge/OS-Windows%20%7C%20Linux%20%7C%20Android-0078D6?style=flat-square" alt="OS">
     <img src="https://img.shields.io/badge/Arch-x86__64%20%7C%20ARM64-lightgrey?style=flat-square" alt="Arch">
     <img src="https://img.shields.io/badge/Renderer-Vulkan-AC162C?style=flat-square" alt="Vulkan">
