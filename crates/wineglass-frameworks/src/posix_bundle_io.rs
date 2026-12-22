@@ -1,5 +1,6 @@
 //! Read-only Darwin POSIX descriptors backed only by AppContainer.files.
 //! No host path is opened, canonicalized, or used to resolve guest input.
+pub(super) mod temporary;
 use super::{AppContainer, FrameworkState};
 use std::sync::{Arc, Mutex};
 use wineglass_runtime::stubs::{stub_handler, StubHandler, StubOutcome, StubRegistry};
@@ -48,9 +49,10 @@ fn fail(errno: u32) -> StubOutcome {
     }
 }
 
+#[derive(Clone)]
 struct Entry {
     path: String,
-    offset: u64,
+    offset: Arc<Mutex<u64>>,
 }
 
 #[derive(Clone)]
@@ -108,6 +110,9 @@ pub(super) fn install(
             Ok(raw) => raw,
             Err(error) => return fail(error),
         };
+        if std::env::var_os("WINEGLASS_TRACE_FILES").is_some() {
+            eprintln!("[bundle-io] {} {raw:?} flags={:#x}", a.name, a.args[1]);
+        }
         let path = match bundle_path(&raw) {
             Ok(path) => path,
             Err(error) => return fail(error),
@@ -139,12 +144,130 @@ pub(super) fn install(
         };
         table[index] = Some(Entry {
             path: path.to_owned(),
-            offset: 0,
+            offset: Arc::default(),
         });
         StubOutcome::Return((FIRST_FD as usize + index) as u64)
     });
     reg.register("open", open.clone());
     reg.register("open$NOCANCEL", open);
+
+    let files = descriptors.clone();
+    let prior = reg.registered_handler("dup");
+    reg.register(
+        "dup",
+        stub_handler(move |a, mem, out| {
+            let Some(index) = slot(a.args[0] as i32) else {
+                return match &prior {
+                    Some(handler) => handler.lock().unwrap()(a, mem, out),
+                    None => fail(EBADF),
+                };
+            };
+            let mut table = files.0.lock().unwrap();
+            let Some(entry) = table[index].clone() else {
+                return fail(EBADF);
+            };
+            let Some(next) = table.iter().position(Option::is_none) else {
+                return fail(EMFILE);
+            };
+            table[next] = Some(entry);
+            StubOutcome::Return(FIRST_FD as u64 + next as u64)
+        }),
+    );
+
+    // Copy immutable bundle data into a private guest mapping. Reuse the
+    // runtime's mapping registry so munmap still works after both FDs close.
+    if let Some(prior) = reg.registered_handler("mmap") {
+        let files = descriptors.clone();
+        let fw = state.clone();
+        reg.register(
+            "mmap",
+            stub_handler(move |a, mem, out| {
+                let [_, len, prot, flags, fd, offset, ..] = a.args;
+                let Some(index) = slot(fd as i32).filter(|_| flags & 0x1000 == 0) else {
+                    return prior.lock().unwrap()(a, mem, out);
+                };
+                if len == 0
+                    || offset % 4096 != 0
+                    || flags & 0x10 != 0
+                    || !matches!(flags & 3, 1 | 2)
+                {
+                    return fail(EINVAL);
+                }
+                if flags & 1 != 0 && prot & 2 != 0 {
+                    return fail(EACCES);
+                }
+                let bytes = {
+                    let fw = fw.lock().unwrap();
+                    let table = files.0.lock().unwrap();
+                    let Some(entry) = &table[index] else {
+                        return fail(EBADF);
+                    };
+                    let Some(bytes) = fw.container.as_ref().and_then(|c| c.files.get(&entry.path))
+                    else {
+                        return fail(EBADF);
+                    };
+                    bytes.clone()
+                };
+                if offset >= bytes.len() as u64 {
+                    return fail(EINVAL);
+                }
+                let mut request = a.clone();
+                request.args = [0, len, prot, 0x1002, u64::MAX, 0, 0, 0];
+                let result = prior.lock().unwrap()(&request, mem, out);
+                if let StubOutcome::Return(base) = result {
+                    let end = offset.saturating_add(len).min(bytes.len() as u64);
+                    if mem
+                        .write_bytes(base, &bytes[offset as usize..end as usize])
+                        .is_err()
+                    {
+                        return fail(EFAULT);
+                    }
+                }
+                result
+            }),
+        );
+    }
+
+    for name in ["stat", "lstat"] {
+        let fw = state.clone();
+        reg.register(
+            name,
+            stub_handler(move |a, mem, _| {
+                let raw = match guest_path(mem, a.args[0]) {
+                    Ok(raw) => raw,
+                    Err(error) => return fail(error),
+                };
+                if std::env::var_os("WINEGLASS_TRACE_FILES").is_some() {
+                    eprintln!("[bundle-io] {} {raw:?}", a.name);
+                }
+                let fw = fw.lock().unwrap();
+                let Some(container) = &fw.container else {
+                    return fail(ENOENT);
+                };
+                let (mode, size) = if home_directory(&raw) {
+                    (0o040700u16, 0)
+                } else {
+                    let path = match bundle_path(&raw) {
+                        Ok(path) => path,
+                        Err(error) => return fail(error),
+                    };
+                    match path_kind(container, path) {
+                        Some(PathKind::Directory) => (0o040555u16, 0),
+                        Some(PathKind::File) => (0o100444u16, container.files[path].len() as u64),
+                        None => return fail(ENOENT),
+                    }
+                };
+                let mut stat = [0u8; 144];
+                stat[4..6].copy_from_slice(&mode.to_le_bytes());
+                stat[6..8].copy_from_slice(&1u16.to_le_bytes());
+                stat[96..104].copy_from_slice(&size.to_le_bytes());
+                if mem.write_bytes(a.args[1], &stat).is_err() {
+                    return fail(EFAULT);
+                }
+                StubOutcome::Return(0)
+            }),
+        );
+    }
 
     let fallback = reg.registered_handler("fstat");
     let files = descriptors.clone();
@@ -210,16 +333,17 @@ pub(super) fn install(
                 if count > i64::MAX as u64 {
                     return fail(EINVAL);
                 }
-                if count == 0 || entry.offset >= bytes.len() as u64 {
+                let mut cursor = entry.offset.lock().unwrap();
+                if count == 0 || *cursor >= bytes.len() as u64 {
                     return StubOutcome::Return(0);
                 }
-                let start = entry.offset as usize;
+                let start = *cursor as usize;
                 let n = count.min(MAX_READ).min((bytes.len() - start) as u64) as usize;
                 let output = a.args[1];
                 if output == 0 || mem.write_bytes(output, &bytes[start..start + n]).is_err() {
                     return fail(EFAULT);
                 }
-                entry.offset += n as u64;
+                *cursor += n as u64;
                 StubOutcome::Return(n as u64)
             }),
         );
@@ -241,9 +365,10 @@ pub(super) fn install(
             let Some(bytes) = fw.container.as_ref().and_then(|c| c.files.get(&entry.path)) else {
                 return fail(EBADF);
             };
+            let mut cursor = entry.offset.lock().unwrap();
             let base = match a.args[2] as i32 {
                 0 => 0,
-                1 => entry.offset,
+                1 => *cursor,
                 2 => bytes.len() as u64,
                 _ => return fail(EINVAL),
             };
@@ -255,8 +380,8 @@ pub(super) fn install(
                 return fail(EOVERFLOW);
             }
             // POSIX allows seeking beyond EOF without extending a file.
-            entry.offset = offset as u64;
-            StubOutcome::Return(entry.offset)
+            *cursor = offset as u64;
+            StubOutcome::Return(*cursor)
         }),
     );
 
@@ -271,6 +396,12 @@ pub(super) fn install(
                 Ok(raw) => raw,
                 Err(error) => return fail(error),
             };
+            if std::env::var_os("WINEGLASS_TRACE_FILES").is_some() {
+                eprintln!("[bundle-io] {} {raw:?} flags={:#x}", a.name, a.args[1]);
+            }
+            if home_directory(&raw) && state.lock().unwrap().container.is_some() {
+                return StubOutcome::Return(0);
+            }
             let path = match bundle_path(&raw) {
                 Ok(path) => path,
                 Err(error) => return fail(error),
@@ -305,6 +436,14 @@ fn guest_path(memory: &GuestMemory, address: u64) -> Result<String, u32> {
         bytes.push(byte);
     }
     Err(ENAMETOOLONG)
+}
+
+// These directories are created by the CLI for every app container.
+fn home_directory(raw: &str) -> bool {
+    matches!(
+        raw.trim_end_matches('/'),
+        "/home" | "/home/tmp" | "/home/Library" | "/home/Library/Preferences" | "/home/Documents"
+    )
 }
 
 fn bundle_path(raw: &str) -> Result<&str, u32> {
@@ -363,7 +502,7 @@ mod tests {
             root: "<unused synthetic root>".into(),
             files: BTreeMap::from([("levels/one.bin".into(), Arc::new(b"abcdef".to_vec()))]),
         });
-        let mut registry = StubRegistry::new();
+        let mut registry = StubRegistry::with_builtins();
 
         let old_calls = Arc::new(AtomicUsize::new(0));
         let count = old_calls.clone();
@@ -393,6 +532,100 @@ mod tests {
     ) -> StubOutcome {
         r.dispatch(symbol, [a, b, c, 0, 0, 0, 0, 0], 0, 0, 0, m)
             .unwrap()
+    }
+
+    #[test]
+    fn temporary_files_are_case_sensitive_and_survive_unlink_until_close() {
+        let (mut r, mut m, _) = fixture();
+        temporary::install(&mut r);
+        m.write_bytes(0x1000, b"/home/tmp/Test\0").unwrap();
+        m.write_bytes(0x1100, b"/home/tmp/test\0").unwrap();
+        m.write_bytes(0x1200, b"/home/tmp/../escape\0").unwrap();
+        let flags = u64::from(O_EXCL | O_CREAT | 2);
+        let StubOutcome::Return(fd) = call(&mut r, &mut m, "_open", 0x1000, flags, 0) else {
+            panic!("open")
+        };
+        assert_eq!(call(&mut r, &mut m, "_open", 0x1000, flags, 0), fail(17));
+        assert_eq!(
+            call(&mut r, &mut m, "_open", 0x1200, flags, 0),
+            fail(EACCES)
+        );
+        assert_eq!(
+            call(&mut r, &mut m, "_stat", 0x1100, 0x1400, 0),
+            fail(ENOENT)
+        );
+        assert_eq!(
+            call(&mut r, &mut m, "_write", fd, 0x1000, 5),
+            StubOutcome::Return(5)
+        );
+        assert_eq!(
+            call(&mut r, &mut m, "_unlink", 0x1000, 0, 0),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(
+            call(&mut r, &mut m, "_lseek", fd, 0, 0),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(
+            call(&mut r, &mut m, "_read", fd, 0x1500, 5),
+            StubOutcome::Return(5)
+        );
+        assert_eq!(m.read_bytes(0x1500, 5).unwrap(), b"/home");
+        assert_eq!(
+            call(&mut r, &mut m, "_close", fd, 0, 0),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(call(&mut r, &mut m, "_read", fd, 0x1500, 5), fail(EBADF));
+    }
+
+    #[test]
+    fn stat_reports_bundle_files_directories_and_missing_entries() {
+        let (mut r, mut m, _) = fixture();
+        assert_eq!(
+            call(&mut r, &mut m, "_stat", 0x1000, 0x1200, 0),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(m.read_u64(0x1260).unwrap(), 6);
+        m.write_bytes(0x1000, b"/app/levels\0").unwrap();
+        assert_eq!(
+            call(&mut r, &mut m, "_lstat", 0x1000, 0x1200, 0),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(m.read_u32(0x1204).unwrap() & 0xf000, 0x4000);
+        m.write_bytes(0x1000, b"/app/levels/missing\0").unwrap();
+        assert_eq!(
+            call(&mut r, &mut m, "_stat", 0x1000, 0x1200, 0),
+            fail(ENOENT)
+        );
+    }
+
+    #[test]
+    fn duplicate_shares_cursor_and_mapping_outlives_both_descriptors() {
+        let (mut r, mut m, _) = fixture();
+        let fd = FIRST_FD as u64;
+        assert_eq!(
+            call(&mut r, &mut m, "_open", 0x1000, 0, 0),
+            StubOutcome::Return(fd)
+        );
+        assert_eq!(
+            call(&mut r, &mut m, "_dup", fd, 0, 0),
+            StubOutcome::Return(fd + 1)
+        );
+        call(&mut r, &mut m, "_read", fd, 0x1200, 2);
+        call(&mut r, &mut m, "_close", fd, 0, 0);
+        call(&mut r, &mut m, "_read", fd + 1, 0x1200, 2);
+        assert_eq!(m.read_bytes(0x1200, 2).unwrap(), b"cd");
+        let args = [0, 6, 1, 2, fd + 1, 0, 0, 0];
+        let Some(StubOutcome::Return(ptr)) = r.dispatch("_mmap", args, 0, 0, 0, &mut m) else {
+            panic!("mapping failed")
+        };
+        call(&mut r, &mut m, "_close", fd + 1, 0, 0);
+        assert_eq!(m.read_bytes(ptr, 6).unwrap(), b"abcdef");
+        assert_eq!(
+            call(&mut r, &mut m, "_munmap", ptr, 6, 0),
+            StubOutcome::Return(0)
+        );
+        assert!(!m.is_mapped(ptr, 1));
     }
 
     #[test]

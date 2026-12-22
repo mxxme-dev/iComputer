@@ -27,18 +27,26 @@ mod display_link;
 mod display_profile;
 pub use display_profile::DisplayProfile;
 mod assets;
+mod astc_memo;
+pub use astc_memo::install as install_astc_memo;
+mod firebase_options;
 mod foundation_data;
 mod foundation_format;
 mod foundation_http;
 mod gles;
+mod metal;
+mod layer_geometry;
 pub use assets::accelerate_assets;
 mod nsdata_storage;
+mod user_defaults;
 mod objc_property;
 mod posix_bundle_io;
 mod resource_phase_profile;
+mod security_random;
 mod streams;
 mod system_reachability;
 mod touch;
+mod volume_attributes;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 pub use touch::{GuestTouch, GuestTouchCall, GuestTouchPhase};
@@ -214,6 +222,8 @@ pub struct FrameworkState {
     eagl_layers: std::collections::HashSet<u64>,
     pub container: Option<AppContainer>,
     bundle_file_manager: bundle_file_manager::BundleFileManager,
+    firebase_options: firebase_options::State,
+    user_defaults: user_defaults::Defaults,
     pub objc: ObjcRuntime,
     pub log: Vec<String>,
     pub app_launched: bool,
@@ -275,6 +285,7 @@ pub struct FrameworkState {
     pub storyboard_load: Option<ButtonAction>,
     pub key_window: Option<u64>,
     pub root_view_controller: Option<u64>,
+    main_screen: Option<u64>,
     pub vc_views: HashMap<u64, u64>,
     pub pending_alloc_class: HashMap<u64, String>,
     /// `NSArray` object id -> element object ids (from Array bridging).
@@ -289,6 +300,7 @@ pub struct FrameworkState {
     pub guest_instance_bump: u64,
     /// `swift_initStaticObject` cache: metadata -> stable singleton addr.
     pub static_objects: HashMap<u64, u64>,
+    volume_attributes: volume_attributes::State,
     /// Metadata + class_ro of the app delegate (for lifecycle dispatch).
     pub delegate_metadata: Option<u64>,
     pub delegate_ro: Option<u64>,
@@ -298,10 +310,17 @@ pub struct FrameworkState {
     pub dictionaries: HashMap<u64, Vec<(u64, u64)>>,
     pub decoded: HashMap<u64, Arc<image::RgbaImage>>,
     pub bitmaps: HashMap<u64, bitmap::Bitmap>,
+    metal: metal::State,
+    layer_geometry: layer_geometry::Layers,
     pub gl: HashMap<u64, gles::Context>,
     pub destructors: Vec<(u64, u64, u64)>,
     pub guest_classes: HashMap<String, u64>,
+    /// Only provisional guest metadata entries created by the Swift bridge.
+    provisional_class_ptrs: HashMap<u64, u64>,
+    pub loaded_bundles: HashMap<String,u64>,
+    framework_bundles: HashMap<u64,String>,
     display_links: HashMap<u64, display_link::Link>,
+    pending_main:std::collections::VecDeque<(std::time::Instant,ButtonAction,Option<Vec<u8>>)>,
     resource_phase_profile: resource_phase_profile::Profiler,
     main_run_loop: Option<u64>,
     reachability: system_reachability::Reachability,
@@ -314,7 +333,7 @@ impl FrameworkState {
         Self {
             objc: {
                 let mut objc = ObjcRuntime::new();
-                for name in ["CADisplayLink", "NSRunLoop"] {
+                for name in ["CADisplayLink", "NSRunLoop", "NSUserDefaults"] {
                     objc.register_class(name, Some("NSObject"), vec![]);
                 }
                 objc.register_class(
@@ -325,9 +344,11 @@ impl FrameworkState {
                         "fileExistsAtPath:".into(),
                         "fileExistsAtPath:isDirectory:".into(),
                         "isReadableFileAtPath:".into(),
+                        "attributesOfFileSystemForPath:error:".into(),
                     ],
                 );
                 audio_session::register_class(&mut objc);
+                layer_geometry::register(&mut objc);
                 objc
             },
             ..Default::default()
@@ -417,6 +438,33 @@ impl FrameworkState {
         }
     }
 
+    fn view_scale_message(&mut self, id: u64, selector: &str, fp0: u64) -> Option<StubOutcome> {
+        if !matches!(selector, "contentScaleFactor" | "setContentScaleFactor:") {
+            return None;
+        }
+        self.ensure_view(id)?;
+        if selector == "contentScaleFactor" {
+            let scale = self.view_scales.get(&id).copied().unwrap_or_else(|| self.display_scale());
+            if touch::trace_is_active(self) {
+                eprintln!("[wineglass:touch-probe] view={id:#x} contentScaleFactor={scale}");
+            }
+            return Some(StubOutcome::ReturnFloat(scale.to_bits()));
+        }
+        let scale = f64::from_bits(fp0);
+        if scale.is_finite() && scale >= 0.0 {
+            let effective = if scale == 0.0 { self.display_scale() } else { scale };
+            self.view_scales.insert(id, effective);
+        }
+        Some(StubOutcome::Return(0))
+    }
+
+    fn main_screen_object(&mut self) -> u64 {
+        if let Some(screen) = self.main_screen { return screen; }
+        let screen = self.objc.alloc_object("UIScreen");
+        self.main_screen = Some(screen);
+        screen
+    }
+
     pub fn screen(&self) -> (f32, f32) {
         self.display_profile.dimensions(self.landscape)
     }
@@ -462,6 +510,7 @@ impl FrameworkState {
     }
 
     pub fn to_scene_and_actions(&self) -> Option<(SceneNode, HashMap<String, ButtonAction>)> {
+        if let Some(surface)=self.metal.render.front.clone(){return Some((surface,HashMap::new()))}
         let win_id = self.key_window?;
         let mut actions = HashMap::new();
         if let Some(surface) = self
@@ -723,7 +772,66 @@ impl FrameworkState {
     }
 }
 
-/// Install Foundation / UIKit / ObjC stubs into a registry.
+/// Realize an indirect UIKit superclass before an instance is classified. Only
+/// indexed guest classes in a complete chain to a known UIKit base qualify.
+fn register_uikit_ancestors(
+    g: &mut FrameworkState,
+    mem: &GuestMemory,
+    addr_names: &HashMap<u64, String>,
+    class: u64,
+) {
+    let mut pending = Vec::new();
+    let mut child = class;
+    let mut base = loop {
+        let Some(ptr) = child.checked_add(8).and_then(|a| mem.read_u64(a).ok()).map(mask48) else {
+            return;
+        };
+        let Some(name) = resolve_class_name_from_value(&g.objc, mem, addr_names, ptr) else {
+            return;
+        };
+        if g.objc.is_subclass_of(&name, "UIView") || g.objc.is_subclass_of(&name, "UIViewController") {
+            break name;
+        }
+        // Never reinterpret a framework class, an unrelated hierarchy, or a cycle.
+        let registered_elsewhere = g.objc.class_handle(&name)
+            .is_some_and(|handle| g.provisional_class_ptrs.get(&handle) != Some(&ptr)
+                && g.class_metadata.get(&ptr) != Some(&name));
+        if registered_elsewhere || g.guest_classes.get(&name) != Some(&ptr)
+            || ptr == class || pending.len() >= 14 || pending.iter().any(|(p, _, _)| *p == ptr)
+        {
+            return;
+        }
+        let (_, ro) = guest_objc_class_name(mem, ptr);
+        if ro == 0 {
+            return;
+        }
+        pending.push((ptr, name, ro));
+        child = ptr;
+    };
+    for (ptr, name, ro) in pending.into_iter().rev() {
+        let handle = g.objc.register_class(&name, Some(&base), vec![]);
+        resolve_uikit_placeholder(g, handle, ptr, &base);
+        if g.objc.class_info(&name).and_then(|c| c.superclass.as_deref()) != Some(base.as_str()) {
+            return;
+        }
+        g.class_metadata.insert(ptr, name.clone());
+        for (selector, imp) in parse_guest_method_list(mem, ro) {
+            let sid = g.objc.intern_selector(&selector);
+            g.objc.add_method(handle, sid, imp);
+        }
+        base = name;
+    }
+}
+
+fn resolve_uikit_placeholder(g: &mut FrameworkState, handle: u64, ptr: u64, base: &str) {
+    if g.provisional_class_ptrs.get(&handle) == Some(&ptr)
+        && (g.objc.is_subclass_of(base, "UIView") || g.objc.is_subclass_of(base, "UIViewController"))
+        && g.objc.resolve_placeholder_parent(handle, base)
+    {
+        g.provisional_class_ptrs.remove(&handle);
+    }
+}
+
 // Guest Objective-C classes require mapped ivar storage and their real isa.
 fn allocate_objc_instance(
     g: &mut FrameworkState,
@@ -734,12 +842,16 @@ fn allocate_objc_instance(
     let class = g.guest_classes.get(cls_name).copied();
     let mut size = 512usize;
     if let Some(ptr) = class.filter(|_| !cls_name.starts_with("_TtC")) {
+        register_uikit_ancestors(g, mem, addr_names, ptr);
         let (_, ro) = guest_objc_class_name(mem, ptr);
         let parent = ptr
             .checked_add(8)
             .and_then(|addr| mem.read_u64(addr).ok())
             .and_then(|v| resolve_class_name_from_value(&g.objc, mem, addr_names, mask48(v)));
         let handle = g.objc.register_class(cls_name, parent.as_deref(), vec![]);
+        if let Some(base) = parent.as_deref() {
+            resolve_uikit_placeholder(g, handle, ptr, base);
+        }
         g.class_metadata.insert(ptr, cls_name.to_owned());
         for (sel, imp) in parse_guest_method_list(mem, ro) {
             let sid = g.objc.intern_selector(&sel);
@@ -1003,9 +1115,25 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
     let close = file_descriptors.wrap_close(prior);
     registry.register("close", close.clone());
     registry.register("close$NOCANCEL", close);
+    posix_bundle_io::temporary::install(registry);
     bitmap::install(registry, state.clone());
     system_reachability::install(registry, state.clone());
+    volume_attributes::install(registry, &state);
     gles::install(registry, state.clone());
+    security_random::install(registry);
+    registry.register("arc4random_buf", stub_handler(|a, mem, _| {
+        let [base, len, ..] = a.args;
+        if len != 0 && !mem.is_mapped(base, len) { return StubOutcome::Exit(134); }
+        let mut bytes = [0; 4096];
+        for offset in (0..len).step_by(bytes.len()) {
+            let n = (len - offset).min(bytes.len() as u64) as usize;
+            if getrandom::fill(&mut bytes[..n]).is_err() || mem.write_bytes(base + offset, &bytes[..n]).is_err() {
+                return StubOutcome::Exit(134);
+            }
+        }
+        StubOutcome::Return(0)
+    }));
+    metal::install(registry, state.clone());
     let dirs = state.clone();
     registry.register(
         "NSSearchPathForDirectoriesInDomains",
@@ -1081,6 +1209,38 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
             stub_handler(|_, _, _| StubOutcome::Return((-50i32) as u32 as u64)),
         );
     }
+    {
+        let st = state.clone();
+        registry.register("NSLogv", stub_handler(move |a, mem, _| {
+            let mut g = st.lock().unwrap();
+            let fmt = g.resolve_string_arg(a.args[0], mem);
+            let mut text = String::new();
+            let mut chars = fmt.chars();
+            let mut cursor = a.args[1];
+            while let Some(c) = chars.next() {
+                if c != '%' { text.push(c); continue; }
+                let Some(spec) = chars.next() else { text.push('%'); break; };
+                if spec == '%' { text.push('%'); continue; }
+                if !matches!(spec, '@' | 's' | 'd' | 'i' | 'u') {
+                    text.push('%'); text.push(spec); text.extend(chars); break;
+                }
+                let word = mem.read_u64(cursor).unwrap_or_default();
+                cursor = cursor.saturating_add(8);
+                let value = match spec {
+                    '@' => g.resolve_string_arg(word, mem),
+                    's' => mem.read_cstring(word, 8192).unwrap_or_default(),
+                    'd' | 'i' => (word as i32).to_string(),
+                    _ => (word as u32).to_string(),
+                };
+                text.push_str(&value);
+                if text.len() > 8192 { break; }
+            }
+            eprintln!("[NSLogv] {text}");
+            g.last_nslog = Some(text);
+            StubOutcome::Return(0)
+        }));
+    }
+
     // ---- NSLog -----------------------------------------------------------
     {
         let st = state.clone();
@@ -1102,6 +1262,13 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
         );
     }
 
+    registry.register(
+        "CGRectOffset",
+        stub_handler(|a, _, _| {
+            let f = a.fp.map(f64::from_bits);
+            StubOutcome::ReturnRect([(f[0]+f[4]).to_bits(), (f[1]+f[5]).to_bits(), a.fp[2], a.fp[3]])
+        }),
+    );
     registry.register(
         "CAFrameRateRangeMake",
         stub_handler(|a, _, _| {
@@ -1220,13 +1387,23 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
             }),
         );
     }
+    {
+        let st = state.clone();
+        registry.register("objc_opt_isKindOfClass", stub_handler(move |a, mem, _| {
+            let g = st.lock().unwrap();
+            let target = resolve_class_name_from_value(&g.objc, mem, &a.addr_names, a.args[1]);
+            let found = g.objc.object_class(a.args[0]).zip(target.as_deref())
+                .is_some_and(|(c, t)| c == t || g.objc.is_subclass_of(c, t));
+            StubOutcome::Return(found as u64)
+        }));
+    }
     for name in ["objc_retainAutorelease", "objc_retainBlock"] {
         registry.register(name, stub_handler(|a, _, _| StubOutcome::Return(a.args[0])));
     }
     for name in ["objc_autoreleasePoolPush", "objc_autoreleasePoolPop"] {
         registry.register(name, stub_handler(|_, _, _| StubOutcome::Return(0)));
     }
-    for allocation in ["objc_allocWithZone", "objc_alloc", "objc_alloc_init"] {
+    for allocation in ["objc_allocWithZone", "objc_alloc", "objc_alloc_init", "objc_opt_new"] {
         let st = state.clone();
         registry.register(
             allocation,
@@ -1247,7 +1424,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     a.call_site
                 );
                 if obj != 0 {
-                    let init = (allocation == "objc_alloc_init")
+                    let init = matches!(allocation, "objc_alloc_init" | "objc_opt_new")
                         .then(|| g.objc.lookup_guest_imp(&cls_name, "init")).flatten();
                     let ctor = g.objc.lookup_guest_imp(&cls_name, ".cxx_construct");
                     if let Some(first) = ctor.or(init) {
@@ -1341,6 +1518,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
         "objc_autorelease",
         "objc_autoreleaseReturnValue",
         "objc_retainAutoreleasedReturnValue",
+        "objc_unsafeClaimAutoreleasedReturnValue",
         "objc_retainAutoreleaseReturnValue",
     ] {
         registry.register(
@@ -1375,6 +1553,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
     for name in [
         "objc_setProperty_nonatomic_copy",
         "objc_setProperty_nonatomic",
+        "objc_setProperty_atomic",
     ] {
         registry.register(
             name,
@@ -1464,6 +1643,16 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     "[wineglass:objc] objc_msgSendSuper2(recv=0x{receiver:x}, super={super_class:?} (defining={defining_class:?}), sel={sel_name:?}) call_site=0x{:x}",
                     a.call_site
                 );
+                if sel_name == "layerClass" && g.objc.object_class(receiver).is_none() {
+                    let is_guest_meta = defining_class.as_deref().and_then(|name| g.guest_classes.get(name))
+                        .is_some_and(|&ptr| mem.read_u64(ptr).is_ok_and(|meta| mask48(meta) == super_val));
+                    let start = if is_guest_meta {
+                        defining_class.as_deref().and_then(|name| g.objc.class_info(name)).and_then(|c| c.superclass.as_deref())
+                    } else { super_class.as_deref() };
+                    if let Some(sc) = start.filter(|name| g.objc.is_subclass_of(name, "UIView")) {
+                        return layer_geometry::class_message(&g, mem, sc, receiver, a.args[1]);
+                    }
+                }
                 if let Some(sc) = &super_class {
                     if let Some(imp) = g.objc.lookup_guest_imp(sc, &sel_name) {
                         let sid = g.objc.intern_selector(&sel_name);
@@ -1472,6 +1661,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         args[1] = sid;
                         args[2..].copy_from_slice(&a.args[2..]);
                         return StubOutcome::CallGuestWithArgs(imp, args);
+                    }
+                    if g.objc.is_subclass_of(sc, "UIView") {
+                        if let Some(result) = g.view_scale_message(receiver, &sel_name, a.fp[0]) {
+                            return result;
+                        }
                     }
                 }
                 match sel_name.as_str() {
@@ -1525,10 +1719,37 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                 };
 
                 if std::env::var_os("WINEGLASS_MESSAGES").is_some(){eprintln!("[wineglass:message] {receiver:#x} {sel_name}");}
+                if matches!(sel_name.as_str(),"nextDrawable"|"commandBuffer"|"commandBufferWithDescriptor:"|"commit"|"presentDrawable:"|"addCompletedHandler:"|"renderCommandEncoderWithDescriptor:"|"commandBufferWithUnretainedReferences") && std::env::var_os("WINEGLASS_METAL_TRACE").is_some(){
+                    eprintln!("[gpu] {receiver:#x} {sel_name} arg={:#x} at={:#x}",a.args[2],a.call_site);
+                }
                 if receiver == 0 {
                     return StubOutcome::Return(0);
                 }
 
+                if matches!(sel_name.as_str(),"initWithBytes:length:encoding:"|"initWithBytesNoCopy:length:encoding:freeWhenDone:") && g.objc.object_class(receiver)==Some("NSString") {
+                    let [_,_,ptr,len,encoding,..]=a.args;
+                    if len<=16*1024*1024 && matches!(encoding,1|4){
+                        if let Ok(bytes)=mem.read_bytes(ptr,len as usize) {
+                            if let Ok(text)=String::from_utf8(bytes){
+                                g.strings.insert(receiver,text);
+                                return StubOutcome::Return(receiver);
+                            }
+                        }
+                    }
+                    return StubOutcome::Return(0);
+                }
+                if g.metal.device.is_some() {
+                    if let Some(result)=metal::indexed_with_base(&mut g,&sel_name,a.args,a.sp,mem){return result}
+                    if let Some(result)=metal::render::send(&mut g,&sel_name,a.args,a.fp,mem){return result}
+                    if sel_name=="newLibraryWithSource:options:error:" && std::env::var_os("WINEGLASS_METAL_TRACE").is_some(){
+                        let src=g.get_string(a.args[2]).unwrap_or("");
+                        if std::env::var_os("WINEGLASS_TRACE_MSL").is_some() && src.len()<4096 {eprintln!("[msl] {src}");}
+                        eprintln!("[metal] library bytes={} entries={:?}",src.len(),src.lines().filter(|l|l.contains("vertex ")||l.contains("fragment ")).take(4).map(|s|s.chars().take(100).collect::<String>()).collect::<Vec<_>>());
+                    }
+                }
+                if let Some(result) = metal::message(&mut g, &sel_name, a.args, mem) {
+                    return result;
+                }
                 // Is the receiver a Class handle (or a loader stub address
                 // standing in for a `_OBJC_CLASS_$_*` data symbol)?
                 let cls_name_opt = g
@@ -1539,6 +1760,15 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         resolve_class_name_from_value(&g.objc, mem, &a.addr_names, receiver)
                     });
                 if let Some(cls_name) = cls_name_opt {
+                    if cls_name=="MTLVertexDescriptor" && sel_name=="vertexDescriptor" {
+                        return StubOutcome::Return(g.objc.alloc_object("MTLVertexDescriptor"));
+                    }
+                    if cls_name=="MTLRenderPassDescriptor" && sel_name=="renderPassDescriptor" {
+                        return StubOutcome::Return(g.objc.alloc_object("MTLRenderPassDescriptor"));
+                    }
+                    if cls_name == "MTLTextureDescriptor" && sel_name == "texture2DDescriptorWithPixelFormat:width:height:mipmapped:" {
+                        return StubOutcome::Return(metal::descriptor_2d(&mut g, a.args));
+                    }
                     if cls_name == "FIRAnalytics" && sel_name.starts_with("logEvent")
                         && g.container.as_ref().is_some_and(|c| c.id == "com.mediocre.smashhit")
                     {
@@ -1555,6 +1785,22 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                                 return StubOutcome::CallGuest(imp);
                             }
                         }
+                    }
+                    if cls_name == "NSThread" && sel_name == "isMainThread"
+                        && !g.guest_classes.contains_key(&cls_name)
+                    {
+                        return StubOutcome::Return(u64::from(a.on_main_thread));
+                    }
+                    if cls_name == "NSUserDefaults" && sel_name == "standardUserDefaults" {
+                        return StubOutcome::Return(user_defaults::standard(&mut g));
+                    }
+                    if let Some(value) = firebase_options::class_message(&mut g, &cls_name, &sel_name, a, mem) {
+                        return StubOutcome::Return(value);
+                    }
+                    if cls_name == "FIROptions" && sel_name == "defaultOptions"
+                        && g.offline && !g.guest_classes.contains_key(&cls_name)
+                    {
+                        return StubOutcome::Return(firebase_options::default_object(&mut g));
                     }
                     let framework = &mut *g;
                     if let Some(result) = bundle_file_manager::class_message(
@@ -1684,7 +1930,17 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                             return StubOutcome::Return(1);
                         }
                         "currentContext" if cls_name=="EAGLContext" => return StubOutcome::Return(g.current_context),
+                        "layerClass" if g.objc.is_subclass_of(&cls_name, "UIView") => {
+                            return layer_geometry::class_message(&g, mem, &cls_name, receiver, sel_arg);
+                        }
                         "class"=>return StubOutcome::Return(receiver),
+                        "bundleWithPath:" if cls_name=="NSBundle"=>{
+                            let Some(path)=bundle_file_manager::path_string(&g,a,mem,a.args[2]).map(|s|s.into_owned()) else{return StubOutcome::Return(0);};
+                            if !g.loaded_bundles.contains_key(&path){return StubOutcome::Return(0);}
+                            let obj=g.objc.alloc_object("NSBundle");
+                            g.framework_bundles.insert(obj,path);
+                            return StubOutcome::Return(obj);
+                        }
                         "mainBundle" => return StubOutcome::Return(g.objc.alloc_object("NSBundle")),
                         "dictionaryWithContentsOfFile:"=>{
                             let path=g.resolve_string_arg(a.args[2],mem);
@@ -1731,9 +1987,17 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                             g.data_blobs.insert(obj,data);
                             return StubOutcome::Return(obj);
                         }
-                        "mainScreen" => {
-                            let scr = g.objc.alloc_object("UIScreen");
-                            return StubOutcome::Return(scr);
+                        "mainScreen" | "screens" if cls_name == "UIScreen" => {
+                            let scr = g.main_screen_object();
+                            if sel_name == "mainScreen" { return StubOutcome::Return(scr); }
+                            let array = g.objc.alloc_object("NSArray");
+                            g.arrays.insert(array, vec![scr]);
+                            return StubOutcome::Return(array);
+                        }
+                        "mapTableWithKeyOptions:valueOptions:" if cls_name == "NSMapTable" => {
+                            let table = g.objc.alloc_object("NSMapTable");
+                            g.dictionaries.insert(table, Vec::new());
+                            return StubOutcome::Return(table);
                         }
                         "activateConstraints:" => {
                             if let Some(elems) = g.arrays.get(&a.args[2]).cloned() {
@@ -1819,6 +2083,15 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     }
                 }
 
+                if let Some(value) = g.firebase_options.property(receiver, &sel_name) {
+                    return StubOutcome::Return(value);
+                }
+                if let Some(result) = user_defaults::message(&mut g, receiver, &sel_name, a, mem) {
+                    return result;
+                }
+                if let Some(value) = firebase_options::instance_message(&mut g, receiver, &sel_name, a, mem) {
+                    return StubOutcome::Return(value);
+                }
                 if let Some(result) = audio_session::instance_message(&mut g, receiver, &sel_name, a, mem) {
                     return result;
                 }
@@ -1826,6 +2099,12 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     return result;
                 }
                 if let Some(result) = touch::instance_message(&mut g, receiver, &sel_name, a, mem) {
+                    return result;
+                }
+                if let Some(result) = g.view_scale_message(receiver, &sel_name, a.fp[0]) {
+                    return result;
+                }
+                if let Some(result) = layer_geometry::message(&mut g, receiver, &sel_name, a) {
                     return result;
                 }
                 // Built-in UIKit / Foundation instance methods.
@@ -1837,10 +2116,25 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         return StubOutcome::Return(g.uikit_application_delegate(receiver).unwrap_or(0));
                     }
                 }
+                if let Some(result) = volume_attributes::message(&mut g, receiver, &sel_name, a, mem) {
+                    return result;
+                }
                 if let Some(result) = bundle_file_manager::instance_message(&g, receiver, &sel_name, a, mem) {
                     return result;
                 }
                 match sel_name.as_str() {
+                    "performSelector:withObject:afterDelay:" => {
+                        let name=g.objc.selector_name(a.args[2]).map(str::to_owned).or_else(||mem.read_cstring(a.args[2],256).ok());
+                        let delay=f64::from_bits(a.fp[0]);
+                        if let Some(imp)=name.and_then(|n|g.objc.lookup_guest_imp(g.objc.object_class(receiver)?,&n)){
+                            if delay.is_finite() && g.pending_main.len()<256 {
+                                if let Some(due)=std::time::Duration::try_from_secs_f64(delay.max(0.)).ok().and_then(|d|std::time::Instant::now().checked_add(d)){
+                                    g.pending_main.push_back((due, ButtonAction{sender:a.args[3],target:receiver,selector:a.args[2],imp},None));
+                                }
+                            }
+                        }
+                        StubOutcome::Return(0)
+                    }
                     "initWithAPI:" if g.objc.object_class(receiver)==Some("EAGLContext") => {
                         if a.args[2]!=2 { return StubOutcome::Return(0); }
                         g.eagl_contexts.insert(receiver,a.args[2]);
@@ -1867,6 +2161,23 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         let class=g.objc.object_class(receiver);
                         StubOutcome::Return(class.zip(target.as_deref()).is_some_and(|(c,t)|if sel_name=="isMemberOfClass:"{c==t}else{g.objc.is_subclass_of(c,t)}) as u64)
                     }
+                    "setObject:forKey:" if g.objc.object_class(receiver) == Some("NSMapTable") => {
+                        let entries = g.dictionaries.entry(receiver).or_default();
+                        entries.retain(|pair| pair.0 != a.args[3]);
+                        if a.args[2] != 0 { entries.push((a.args[3], a.args[2])); }
+                        StubOutcome::Return(0)
+                    }
+                    "removeObjectForKey:" if g.objc.object_class(receiver) == Some("NSMapTable") => {
+                        g.dictionaries.entry(receiver).or_default().retain(|pair| pair.0 != a.args[2]);
+                        StubOutcome::Return(0)
+                    }
+                    "objectForKey:" if g.objc.object_class(receiver) == Some("NSMapTable") => {
+                        let value = g.dictionaries.get(&receiver).and_then(|items| items.iter()
+                            .find(|pair| pair.0 == a.args[2])).map_or(0, |pair| pair.1);
+                        StubOutcome::Return(value)
+                    }
+                    "rootViewController" if g.objc.object_class(receiver) == Some("UIWindow") =>
+                        StubOutcome::Return(g.root_view_controller.unwrap_or(0)),
                     "objectForKey:"|"objectForKeyedSubscript:" if g.dictionaries.contains_key(&receiver)=>{
                         let key=g.resolve_string_arg(a.args[2],mem);
                         StubOutcome::Return(g.dictionaries[&receiver].iter().find(|(k,_)|g.strings.get(k)==Some(&key)).map_or(0,|(_,v)|*v))
@@ -1920,6 +2231,18 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         let absolute = bundle_file_manager::path_string(&g, a, mem, receiver)
                             .is_some_and(|path| path.starts_with(['/', '~']));
                         StubOutcome::Return(u64::from(absolute))
+                    }
+                    "stringByAppendingString:"=>{
+                        let Some(lhs)=bundle_file_manager::path_string(&g,a,mem,receiver) else{return StubOutcome::Return(0);};
+                        let Some(rhs)=bundle_file_manager::path_string(&g,a,mem,a.args[2]) else{return StubOutcome::Return(0);};
+                        let text=format!("{lhs}{rhs}");
+                        StubOutcome::Return(g.ns_string(text))
+                    }
+                    "isLoaded"|"load" if g.framework_bundles.contains_key(&receiver)=>StubOutcome::Return(1),
+                    "principalClass" if g.framework_bundles.contains_key(&receiver)=>StubOutcome::Return(g.loaded_bundles[&g.framework_bundles[&receiver]]),
+                    "resourcePath"|"bundlePath" if g.framework_bundles.contains_key(&receiver)=>{
+                        let path=g.framework_bundles[&receiver].clone();
+                        StubOutcome::Return(g.ns_string(path))
                     }
                     "stringByAppendingPathComponent:" if g.strings.contains_key(&receiver)=>{
                         let component=g.resolve_string_arg(a.args[2],mem);
@@ -2007,28 +2330,31 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         StubOutcome::Return(receiver)
                     },
                     "release" => StubOutcome::Return(0),
+                    "screen" if g.objc.object_class(receiver).is_some_and(|c|
+                        g.objc.is_subclass_of(c, "UIWindow") || g.objc.is_subclass_of(c, "UIWindowScene")) => {
+                        StubOutcome::Return(g.main_screen_object())
+                    }
+                    "initWithWindowScene:" if g.objc.object_class(receiver).is_some_and(|c| g.objc.is_subclass_of(c, "UIWindow")) => {
+                        let (w, h) = g.screen();
+                        if let Some(window) = g.ensure_view(receiver) {
+                            window.frame = Rect { x: 0.0, y: 0.0, width: w as f32, height: h as f32 };
+                        }
+                        StubOutcome::Return(receiver)
+                    }
                     "initWithFrame:" => {
                         g.set_view_frame_from_fp(receiver, a.fp);
                         StubOutcome::Return(receiver)
                     }
-                    "scale" if g.objc.object_class(receiver) == Some("UIScreen") => {
+                    "nativeBounds" if g.objc.object_class(receiver) == Some("UIScreen") => {
+                        let (width, height) = g.display_profile.dimensions(false);
+                        let scale = g.display_scale();
+                        StubOutcome::ReturnRect([0, 0, (f64::from(width) * scale).to_bits(), (f64::from(height) * scale).to_bits()])
+                    }
+                    "scale" | "nativeScale" if g.objc.object_class(receiver) == Some("UIScreen") => {
                         StubOutcome::ReturnFloat(g.display_scale().to_bits())
                     }
-                    "contentScaleFactor" if g.ensure_view(receiver).is_some() => {
-                        let scale = g.view_scales.get(&receiver).copied().unwrap_or_else(|| g.display_scale());
-                        if touch::trace_is_active(&g) { eprintln!("[wineglass:touch-probe] view={receiver:#x} contentScaleFactor={scale}"); }
-                        StubOutcome::ReturnFloat(scale.to_bits())
-                    }
-                    "setContentScaleFactor:" if g.ensure_view(receiver).is_some() => {
-                        let scale = f64::from_bits(a.fp[0]);
-                        if scale.is_finite() && scale >= 0.0 {
-                            let effective = if scale == 0.0 { g.display_scale() } else { scale };
-                            g.view_scales.insert(receiver, effective);
-                        }
-                        StubOutcome::Return(0)
-                    }
 
-                    "currentMode" if g.objc.object_class(receiver) == Some("UIScreen") => {
+                    "currentMode" | "preferredMode" if g.objc.object_class(receiver) == Some("UIScreen") => {
                         StubOutcome::Return(g.objc.alloc_object("UIScreenMode"))
                     }
                     "size" if g.objc.object_class(receiver) == Some("UIScreenMode") => {
@@ -2048,6 +2374,8 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     "allObjects" if Some(receiver) == g.scene_list => StubOutcome::Return(receiver),
                     "interfaceOrientation" if g.objc.object_class(receiver) == Some("UIWindowScene") =>
                         StubOutcome::Return(if g.landscape { 4 } else { 1 }),
+                    // The emulated full-screen surface has no system cutouts.
+                    "safeAreaInsets" => StubOutcome::ReturnRect([0; 4]),
                     "bounds" => {
                         let cls = g.objc.object_class(receiver).unwrap_or("").to_string();
                         let (w, h) = if cls == "UIScreen" {
@@ -2495,14 +2823,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         }
                         StubOutcome::Return(0)
                     }
-                    "layer" => {
-                        if let Some((&lid, _)) = g.layers.iter().find(|(_, &vid)| vid == receiver) {
-                            return StubOutcome::Return(lid);
-                        }
-                        let lid = g.objc.alloc_object("CALayer");
-                        g.layers.insert(lid, receiver);
-                        StubOutcome::Return(lid)
-                    }
+                    "layer" => layer_geometry::backing_layer(&mut g, &st, a, mem),
                     "setDrawableProperties:" if g.layers.contains_key(&receiver) => {
                         g.eagl_layers.insert(receiver);
                         StubOutcome::Return(0)
@@ -2667,6 +2988,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                 let (name, ro) = guest_objc_class_name(mem, metadata);
                 let super_raw = mem.read_u64(metadata + 8).unwrap_or(0);
                 let mut super_name = guest_objc_class_name(mem, mask48(super_raw)).0;
+                let guest_super = !super_name.is_empty();
                 if super_name.is_empty() {
                     // Superclass field may hold a loader stub address for
                     // `_OBJC_CLASS_$_<Super>`; resolve via the import map.
@@ -2699,7 +3021,12 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                 } else {
                     // Register the superclass first so the chain resolves.
                     let sname = super_name.clone();
-                    g.objc.register_class(&sname, Some("NSObject"), Vec::new());
+                    if !g.objc.has_class(&sname) {
+                        let handle = g.objc.register_class(&sname, Some("NSObject"), Vec::new());
+                        if guest_super {
+                            g.provisional_class_ptrs.insert(handle, mask48(super_raw));
+                        }
+                    }
                     // Leak-free path: use the name string via a second lookup below.
                     ""
                 };
@@ -2928,6 +3255,22 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
             }),
         );
     }
+    // Keep a private copy of the block until the next turn of the main run loop.
+    {
+        let st=state.clone();
+        registry.register("dispatch_async",stub_handler(move |a,mem,_|{
+            let queue=a.args[0];
+            if a.addr_names.get(&queue).is_some_and(|s|s.trim_start_matches('_')=="dispatch_main_q"){
+                let mut g=st.lock().unwrap();
+                if g.pending_main.len()<256 {
+                    if let Some((imp,bytes))=metal::copy_callback(mem,a.args[1]){
+                        g.pending_main.push_back((std::time::Instant::now(),ButtonAction{sender:0,target:0,selector:0,imp},Some(bytes)));
+                    }
+                }
+            }
+            StubOutcome::Return(0)
+        }));
+    }
     // Block form of dispatch_once. The invoke function takes the block itself.
     registry.register(
         "dispatch_once",
@@ -2944,9 +3287,10 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
         }),
     );
     // libdispatch `dispatch_once_f(pred, context, fn)`: run fn(context)
-    // exactly once per token.
+    // Darwin libc++ __call_once uses the same argument order and done token.
+    for once in ["dispatch_once_f","__ZNSt3__111__call_onceERVmPvPFvS2_E"] {
     registry.register(
-        "dispatch_once_f",
+        once,
         stub_handler(|a, mem, _o| {
             let (pred, ctx, f) = (a.args[0], a.args[1], a.args[2]);
             let cur = mem.read_u64(pred).unwrap_or(1);
@@ -2962,6 +3306,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
         }),
     );
 
+    }
     // `__availability_version_check(platform, major, ...) -> bool`:
     // report the host as new enough (modern API path).
     registry.register(
@@ -4221,6 +4566,35 @@ mod tests {
         assert_eq!(state.lock().unwrap().guest_instance_bump, limit);
     }
     #[test]
+    fn screen_identity_survives_map_lookup_and_enumeration() {
+        let state = Arc::new(Mutex::new(FrameworkState::new()));
+        let mut reg = StubRegistry::with_builtins();
+        install_framework_stubs(&mut reg, state.clone());
+        let mut mem = GuestMemory::new();
+        let (screen, map) = {
+            let mut s = state.lock().unwrap();
+            (s.objc.register_class("UIScreen",Some("NSObject"),vec![]),
+             s.objc.register_class("NSMapTable",Some("NSObject"),vec![]))
+        };
+        let mut send = |id, name: &str, a, b| {
+            let selector = state.lock().unwrap().objc.intern_selector(name);
+            let args = [id, selector, a, b, 0, 0, 0, 0];
+            let Some(StubOutcome::Return(value)) = reg.dispatch("objc_msgSend",args,0,0,0,&mut mem) else { panic!("{name}") };
+            value
+        };
+        let main = send(screen, "mainScreen", 0, 0);
+        assert_ne!(main, 0);
+        let table = send(map, "mapTableWithKeyOptions:valueOptions:", 0, 0);
+        send(table, "setObject:forKey:", 42, main);
+        let screens = send(screen, "screens", 0, 0);
+        let first = send(screens, "firstObject", 0, 0);
+        assert_eq!(main, first);
+        assert_eq!(send(table, "objectForKey:", first, 0), 42);
+        send(table, "removeObjectForKey:", main, 0);
+        assert_eq!(send(table, "objectForKey:", first, 0), 0);
+    }
+
+    #[test]
     fn guest_super_init_with_frame_preserves_drawable_bounds_and_scale() {
         let state = Arc::new(Mutex::new(FrameworkState::new()));
         let mut reg = StubRegistry::with_builtins();
@@ -4358,6 +4732,30 @@ mod tests {
             send(&mut reg, &mut mem, [link, timestamp, 0, 0, 0, 0, 0, 0]),
             StubOutcome::ReturnFloat(0.0f64.to_bits())
         );
+    }
+
+    #[test]
+    fn prelinked_bundle_exposes_its_principal_class_only_at_the_registered_path(){
+        let state=Arc::new(Mutex::new(FrameworkState::new()));
+        let mut reg=StubRegistry::with_builtins();
+        install_framework_stubs(&mut reg,state.clone());
+        let mut mem=GuestMemory::new();
+        let (bundle,root,relative)={
+            let mut s=state.lock().unwrap();
+            s.loaded_bundles.insert("/app/Frameworks/Test.framework".into(),0x1700);
+            (s.objc.class_handle("NSBundle").unwrap(),s.ns_string("/app".into()),s.ns_string("/Frameworks/Test.framework".into()))
+        };
+        let mut send=|receiver,selector:&str,arg|{
+            let sel=state.lock().unwrap().objc.intern_selector(selector);
+            let Some(StubOutcome::Return(value))=reg.dispatch("objc_msgSend",[receiver,sel,arg,0,0,0,0,0],0,0,0,&mut mem) else {panic!("unexpected outcome for {selector}")};
+            value
+        };
+        let path=send(root,"stringByAppendingString:",relative);
+        assert_eq!(send(bundle,"bundleWithPath:",relative),0);
+        let object=send(bundle,"bundleWithPath:",path);
+        assert_ne!(object,0);
+        assert_eq!(send(object,"isLoaded",0),1);
+        assert_eq!(send(object,"principalClass",0),0x1700);
     }
 
     #[test]

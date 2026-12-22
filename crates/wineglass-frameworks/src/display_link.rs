@@ -185,6 +185,16 @@ pub(super) fn instance_message(
 }
 
 impl FrameworkState {
+    pub fn take_main_work(&mut self)->Vec<(ButtonAction,Option<Vec<u8>>)>{
+        let now=std::time::Instant::now();
+        let mut work=Vec::new();
+        for _ in 0..self.pending_main.len() {
+            if let Some((due,call,bytes))=self.pending_main.pop_front(){
+                if due<=now {work.push((call,bytes))} else {self.pending_main.push_back((due,call,bytes))}
+            }
+        }
+        work
+    }
     /// Resolve due guest IMPs and advance display time before invoking them.
     /// The caller must drop the framework lock before entering guest code.
     pub fn next_display_callbacks(&mut self, now: f64) -> Vec<ButtonAction> {
@@ -250,6 +260,9 @@ impl FrameworkState {
     }
 
     pub fn guest_draw_batches(&self) -> usize {
+        if let Some(SceneNode::Surface { draws, .. }) = &self.metal.render.front {
+            return draws.len();
+        }
         self.gl
             .values()
             .filter_map(|gl| match &gl.front {
