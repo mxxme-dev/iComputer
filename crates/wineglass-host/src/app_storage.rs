@@ -98,6 +98,75 @@ pub fn atomic_write(root: &Path, path: &str, data: &[u8]) -> io::Result<()> {
     }
 }
 
+/// Total and caller-available bytes on a known guest app directory's real
+/// backing volume. Never interpret a guest-supplied path as a host path.
+pub fn volume_capacity(root: &Path, guest: &str) -> io::Result<(u64, u64)> {
+    let dirs: &[&str] = match guest.trim_end_matches('/') {
+        "/home" => &[],
+        "/home/Documents" => &["Documents"],
+        "/home/Library" => &["Library"],
+        "/home/Library/Preferences" => &["Library", "Preferences"],
+        "/home/Library/Caches" => &["Library", "Caches"],
+        "/home/Library/Application Support" => &["Library", "Application Support"],
+        "/home/tmp" => &["tmp"],
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    #[cfg(windows)]
+    {
+        windows::volume_capacity(root, dirs)
+    }
+    #[cfg(unix)]
+    {
+        use std::{
+            ffi::CString,
+            fs::File,
+            os::fd::{AsRawFd, FromRawFd},
+            os::unix::fs::OpenOptionsExt,
+        };
+        // Work from an open directory handle. Reject symlinks for the supplied
+        // root and each fixed guest component, and use fstatvfs on that handle.
+        let mut dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(root)?;
+        for component in dirs {
+            let name = CString::new(*component).map_err(|_| io::ErrorKind::InvalidInput)?;
+            let fd = unsafe {
+                libc::openat(
+                    dir.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            dir = unsafe { File::from_raw_fd(fd) };
+        }
+        let mut raw = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        if unsafe { libc::fstatvfs(dir.as_raw_fd(), raw.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fs = unsafe { raw.assume_init() };
+        let unit = if fs.f_frsize == 0 {
+            fs.f_bsize
+        } else {
+            fs.f_frsize
+        } as u64;
+        let capacity = |blocks: u64| {
+            blocks
+                .checked_mul(unit)
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+        };
+        Ok((capacity(fs.f_blocks as u64)?, capacity(fs.f_bavail as u64)?))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (root, dirs);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
 #[cfg(windows)]
 mod windows {
     use super::*;
@@ -155,6 +224,12 @@ mod windows {
 
     #[link(name = "kernel32")]
     extern "system" {
+        fn GetDiskFreeSpaceExW(
+            path: *const u16,
+            available: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
         fn GetFileType(file: RawHandle) -> u32;
         fn GetFileInformationByHandle(file: RawHandle, info: *mut FileInformation) -> i32;
         fn SetFileInformationByHandle(
@@ -226,6 +301,31 @@ mod windows {
             pins.push(pin(&path)?);
         }
         Ok(PinnedDirectory { path, _pins: pins })
+    }
+
+    pub(super) fn volume_capacity(root: &Path, dirs: &[&str]) -> io::Result<(u64, u64)> {
+        let directory = pinned_directory(root, dirs)?;
+        // pinned_directory holds the chain open and rejects reparse points.
+        let path: Vec<u16> = directory
+            .path
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let mut available = 0u64;
+        let mut total = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                path.as_ptr(),
+                &mut available,
+                &mut total,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((total, available))
     }
 
     pub(super) fn read(root: &Path, dirs: &[&str], leaf: &str) -> io::Result<Vec<u8>> {

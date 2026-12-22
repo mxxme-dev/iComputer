@@ -11,6 +11,7 @@ pub mod audio_wasapi;
 #[cfg(windows)]
 pub mod audio_windows;
 pub mod battery;
+pub mod calendar;
 pub mod link;
 pub mod net;
 pub mod time;
@@ -20,6 +21,7 @@ pub use link::{list_links, primary_link, LinkInfo, LinkKind};
 pub use net::{HttpRequest, HttpResponse, NetworkError, NetworkPolicy, SocketTable};
 pub use time::{local_time, monotonic_nanos, unix_time, unix_time_f64, LocalTimeInfo, UnixTime};
 
+pub mod process_usage;
 pub mod reachability;
 
 pub mod app_storage;
