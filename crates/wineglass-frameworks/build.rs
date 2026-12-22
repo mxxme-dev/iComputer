@@ -45,6 +45,10 @@ fn main() {
     // build. Reuse that one known epoch, never any arbitrary older cache.
     let epoch = if !valid {
         "unavailable".into()
+    } else if h == 0x982e6c79489db5c8 {
+        // Only the optional between-frame worker pump and its tests were added
+        // to the tracked sources. Decoder, memory and pixel checks are unchanged.
+        "48e0cb640e08da0f".into()
     } else if h == 0x1526150f143ba7ed {
         "72290a6c20cc6698".into()
     } else if h == 0x1ee7d8da9b574dfa {

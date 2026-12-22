@@ -1,7 +1,7 @@
 //! Metal resource and descriptor snapshots for the software canvas pipeline.
 //! Inline bytes are captured at encoding; buffer contents and texture planes are
 //! read at execution, after prior blits in the same command buffer.
-use super::{ColorState, Stage};
+use super::{mesh, ColorState, Stage};
 use crate::metal::{
     render::UiPass, texture::Store, ui_geometry as geo, ui_shader as sh, Blit, FrameworkState,
     GuestMemory, StubOutcome,
@@ -19,7 +19,7 @@ pub(super) struct Catalog {
 }
 #[derive(Clone, Debug)]
 struct Pipeline {
-    attrs: [Attribute; 3],
+    attrs: Vec<Attribute>,
     shader: geo::FragmentOp,
     color: ColorState,
     blend: geo::Blend,
@@ -195,7 +195,7 @@ impl Draw {
         mem: &GuestMemory,
     ) -> Option<()> {
         let pass = self.enc.pass?;
-        if store.format(pass.color) != Some(self.pipeline.color.format)
+        if store.format(pass.color).unwrap_or(0) != self.pipeline.color.format
             || store.format(pass.depth).unwrap_or(0) != self.pipeline.depth
             || store.format(pass.stencil).unwrap_or(0) != self.pipeline.stencil
         {
@@ -206,13 +206,78 @@ impl Draw {
         // Keep these as distinct compiled vertex/fragment programs; the sampler's
         // dynamic mip bias belongs to this draw, never to the shared descriptor.
         enum BoundVertex {
+            Mesh(mesh::Transform),
             Canvas(sh::VertexUniforms),
             Splash(crate::metal::sprite_shader::SpriteUniforms),
         }
         let fs = self.pipeline.shader;
         let mut sampler = self.sampler;
-        let f0 = self.enc.f.get(&0)?;
+        let f0 = self.enc.f.get(&0);
         let (vu, fu) = match fs {
+            geo::FragmentOp::ColorLerp => {
+                // This pass generates a triangle from vertex IDs and uses integer texture reads.
+                let pr = self.primitive;
+                if pr.mode != 3 || pr.count != 3 || pr.start != 0 || pr.indices.is_some() {
+                    return None;
+                }
+                let flip = f32::from_le_bytes(
+                    self.enc
+                        .v
+                        .get(&0)?
+                        .read(buffers, mem, 160, 4)?
+                        .as_slice()
+                        .try_into()
+                        .ok()?,
+                );
+                let screen = f0?.read(buffers, mem, 0, 8)?;
+                let mat = self.enc.f.get(&1)?.read(buffers, mem, 0, 20)?;
+                let scalar = |b: &[u8]| f32::from_le_bytes(b.try_into().unwrap());
+                let add = mesh::vector(&mat[..16])?;
+                let clip = [
+                    scalar(&mat[16..20]),
+                    scalar(&screen[..4]),
+                    scalar(&screen[4..8]),
+                    0.,
+                ];
+                if !flip.is_finite()
+                    || !clip.iter().chain(&add).all(|x| x.is_finite())
+                    || clip[1] <= 0.
+                    || clip[2] <= 0.
+                {
+                    return None;
+                }
+                let vertices = [[0., 0.], [2., 0.], [0., 2.]].map(|[u, v]| sh::Vertex {
+                    pos: [2. * u - 1., 2. * v - 1., 1., 1.],
+                    uv: [u, if flip < 0.5 { 1. - v } else { v }],
+                    color: [1.; 4],
+                    mask: [0.; 4],
+                });
+                return store.ui_draw(
+                    self.enc.src,
+                    pass,
+                    sampler,
+                    self.enc.state,
+                    fs,
+                    &sh::FragUniforms { add, clip },
+                    &vertices,
+                    &[0, 1, 2],
+                );
+            }
+            geo::FragmentOp::Mesh(layout, op) => {
+                let (object, camera, offset) = layout.slots();
+                let matrix = |slot, start| self.enc.v.get(&slot)?.read(buffers, mem, start, 64);
+                let transform =
+                    mesh::Transform::read(layout, &matrix(object, 0)?, &matrix(camera, offset)?)?;
+                let add = if let Some(start) = op.offset() {
+                    mesh::vector(&f0?.read(buffers, mem, start, 16)?)?
+                } else {
+                    [0.; 4]
+                };
+                (
+                    BoundVertex::Mesh(transform),
+                    sh::FragUniforms { add, clip: [0.; 4] },
+                )
+            }
             geo::FragmentOp::Canvas(f) => (
                 BoundVertex::Canvas(sh::VertexUniforms::read(
                     &vs(0, 56)?,
@@ -220,7 +285,7 @@ impl Draw {
                     &vs(2, 64)?,
                     &vs(3, 336)?,
                 )?),
-                f.uniforms(&f0.read(buffers, mem, 0, if f.mask { 32 } else { 16 })?)?,
+                f.uniforms(&f0?.read(buffers, mem, 0, if f.mask { 32 } else { 16 })?)?,
             ),
             geo::FragmentOp::Splash => {
                 let v = crate::metal::sprite_shader::SpriteUniforms::read(
@@ -229,7 +294,7 @@ impl Draw {
                     &vs(2, 16)?,
                 )?;
                 sampler.lod_bias +=
-                    crate::metal::sprite_shader::bias(&f0.read(buffers, mem, 0, 8)?)?;
+                    crate::metal::sprite_shader::bias(&f0?.read(buffers, mem, 0, 8)?)?;
                 if !sampler.lod_bias.is_finite() {
                     return None;
                 }
@@ -299,16 +364,18 @@ impl Draw {
             let index = if let Some(&v) = unique.get(&n) {
                 v
             } else {
-                let [a0, a1, a2] = self.pipeline.attrs;
+                let attrs = &self.pipeline.attrs;
+                let (a0, a1) = (attrs[0], attrs[1]);
                 let read = |attr| fetch(attr, n, &self.enc.v, buffers, mem);
                 let vertex = match &vu {
+                    BoundVertex::Mesh(v) => v.shade(read(a0)?, read(a1)?),
                     BoundVertex::Canvas(v) => {
-                        let uv = read(a2)?;
+                        let uv = read(attrs[2])?;
                         v.shade(read(a0)?, read(a1)?, [uv[0], uv[1]])
                     }
                     BoundVertex::Splash(v) => {
                         let uv = read(a1)?;
-                        v.shade(read(a0)?, read(a2)?, [uv[0], uv[1]])
+                        v.shade(read(a0)?, read(attrs[2])?, [uv[0], uv[1]])
                     }
                 };
                 let v = u32::try_from(vertices.len()).ok()?;
@@ -419,6 +486,12 @@ pub(super) fn send(
         let v = p.functions.get(&d.functions[0])?.1;
         let fs = p.functions.get(&d.functions[1])?.1;
         let shader = match (v, fs) {
+            (Stage::LerpVertex, Stage::LerpFragment) => geo::FragmentOp::ColorLerp,
+            (Stage::LerpVertex, _) | (_, Stage::LerpFragment) => return ret(0),
+            (Stage::MeshVertex(layout), Stage::MeshFragment(op)) if layout.compatible(op) => {
+                geo::FragmentOp::Mesh(layout, op)
+            }
+            (Stage::MeshVertex(_), _) | (_, Stage::MeshFragment(_)) => return ret(0),
             (Stage::UiVertex, Stage::UiFragment(f)) => geo::FragmentOp::Canvas(f),
             (Stage::SplashVertex, Stage::SplashFragment) => geo::FragmentOp::Splash,
             (Stage::UiVertex | Stage::SplashVertex, _)
@@ -426,19 +499,25 @@ pub(super) fn send(
             _ => return None,
         };
         let prop = p.ui.props.pipe.get(&a).copied().unwrap_or_default();
-        let Some(color_ids) = p.arrays.get(&d.colors) else {
-            if probe {
-                eprintln!("[ui-trace] PSO reject: missing color descriptor array");
-            }
-            return ret(0);
+        let color_ids = if d.colors == 0 {
+            &[0; 8]
+        } else {
+            p.arrays.get(&d.colors)?
         };
-        let Some(color) = p.attachments.get(&color_ids[0]).copied() else {
-            if probe {
-                eprintln!("[ui-trace] PSO reject: missing first color descriptor");
-            }
-            return ret(0);
-        };
-        if !matches!(color.format, 70 | 71 | 80 | 81 | 92)
+        let mut color = p
+            .attachments
+            .get(&color_ids[0])
+            .copied()
+            .unwrap_or_default();
+        let depth_only = color.format == 0
+            && !shader.textured()
+            && matches!(prop.depth, 250 | 252)
+            && prop.stencil == 0;
+        if depth_only {
+            color.mask = 0;
+            color.blend = false;
+        }
+        if (!depth_only && !matches!(color.format, 70 | 71 | 80 | 81 | 92))
             || color_ids[1..]
                 .iter()
                 .any(|id| p.attachments.get(id).is_some_and(|x| x.format != 0))
@@ -480,7 +559,12 @@ pub(super) fn send(
             }
             return ret(0);
         }
-        let Some(attrs) = p.ui.props.attributes(prop.vd) else {
+        let Some(attrs) = (if matches!(shader, geo::FragmentOp::ColorLerp) {
+            Some(Vec::new())
+        } else {
+            p.ui.props
+                .attributes(prop.vd, if shader.textured() { 3 } else { 2 })
+        }) else {
             if probe {
                 eprintln!("[ui-trace] PSO reject: missing/incompatible attribute layout");
             }
@@ -506,7 +590,10 @@ pub(super) fn send(
             },
         );
         if probe {
-            eprintln!("[ui-trace] PSO accepted id={obj:#x} format={} attributes={attrs:?} blend={blend:?}",color.format);
+            eprintln!(
+                "[ui-trace] PSO accepted id={obj:#x} format={} attributes={:?} blend={blend:?}",
+                color.format, p.ui.psos[&obj].attrs
+            );
         }
         return ret(obj);
     }
@@ -659,7 +746,13 @@ pub(super) fn send(
                 if !matches!(pr.mode, 3 | 4) || pr.count > 262144 {
                     return None;
                 }
-                let sampler = p.ui.props.samplers.get(&enc.sampler)?.valid()?;
+                let sampler = if pipeline.shader.textured()
+                    && !matches!(pipeline.shader, geo::FragmentOp::ColorLerp)
+                {
+                    p.ui.props.samplers.get(&enc.sampler)?.valid()?
+                } else {
+                    geo::Sampler::default()
+                };
                 let depth = if enc.depth == 0 {
                     Depth::default()
                 } else {

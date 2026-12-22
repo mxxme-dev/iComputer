@@ -4,6 +4,8 @@
 mod guest_wait;
 mod mach_semaphore;
 mod sleep;
+#[cfg(test)]
+mod worker_slice_tests;
 
 use super::{CpuState, ExecError, Machine, EXIT_SENTINEL};
 use crate::stubs::{pthread_attrs, StubOutcome};
@@ -1063,6 +1065,23 @@ impl Machine {
         }
     }
 
+    /// Run ready workers while the guest main thread is between display callbacks.
+    /// No main instructions execute here. Stop as soon as the ready queue empties.
+    pub fn service_idle_workers(&mut self, rounds: u32) -> Result<(), ExecError> {
+        if self.threads.active != MAIN || self.threads.main_waiting() {
+            return Err(ExecError::Pthread(
+                "idle scheduling requires an idle main thread",
+            ));
+        }
+        for _ in 0..rounds.min(512) {
+            self.pump_pthreads()?;
+            if self.threads.ready.is_empty() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn pump_pthreads(&mut self) -> Result<(), ExecError> {
         if self.threads.active != MAIN {
             return Err(ExecError::Pthread("recursive scheduling is unsupported"));
@@ -1088,7 +1107,12 @@ impl Machine {
             // a stub that just blocked it. The answer cannot change without a
             // wait-queue mutation; unrelated parked threads are common.
             let mut observed = self.threads.blocked.generation.wrapping_sub(1);
-            for _ in 0..SLICE {
+            let batch = self.fast_instruction_slice && self.fast_worker_slice;
+            let mut left = SLICE;
+            while left != 0 {
+                // One original scheduler slot, even for an import or TLS destructor
+                // which retires zero ARM instructions. No quantum or park/wake change.
+                left -= 1;
                 let current = self.threads.blocked.generation;
                 if observed != current {
                     if self.threads.waiting(id) {
@@ -1103,6 +1127,19 @@ impl Machine {
                         Err(error) => result = Err(error),
                     }
                     break;
+                }
+                if batch {
+                    match self.try_unobserved_core::<true>((left + 1).min(256) as u32) {
+                        Ok(0) => {} // special entry or observation: run exactly one scalar slot
+                        Ok(n) => {
+                            left -= (n - 1) as usize;
+                            continue;
+                        }
+                        Err(error) => {
+                            result = Err(error);
+                            break;
+                        }
+                    }
                 }
                 match self.step_with_memory_fault_pc() {
                     Ok(None) => {}
@@ -1133,11 +1170,18 @@ impl Machine {
                 if let Some(status) = self.threads.main_status.take() {
                     self.cpu.x[0] = status;
                 }
-                return Err(ExecError::GuestWorkerFault {
+                let terminating = matches!(&error, ExecError::GuestProcessExit { .. });
+                let fault = ExecError::GuestWorkerFault {
                     thread: id,
                     entry,
                     error: Box::new(error),
-                });
+                };
+                if terminating {
+                    // Preserve the issuing worker's identity on later attempts,
+                    // unlike a recoverable fault local to one abandoned worker.
+                    self.process_termination = Some(Box::new(fault.clone()));
+                }
+                return Err(fault);
             }
             if let Some(value) = finished {
                 self.pthread_finish_worker(id, value)?;
@@ -1232,6 +1276,27 @@ mod tests {
         assert_eq!(m.cpu.x[0], 0);
         m.next_thread_slice = 0;
         m
+    }
+
+    #[test]
+    fn idle_worker_quantum_is_bounded_and_preserves_main_registers() {
+        let mut m = worker_fault_fixture();
+        m.memory.write_u32(0x1040, 0x1400_0000).unwrap(); // B .
+        m.cpu.x[0] = 123;
+        let initial = m.steps;
+        m.service_idle_workers(0).unwrap();
+        assert_eq!(m.steps, initial);
+        m.service_idle_workers(2).unwrap();
+        assert_eq!(m.steps - initial, (2 * SLICE) as u64);
+        assert_eq!((m.cpu.pc, m.cpu.x[0]), (0x1000, 123));
+        assert_eq!(m.threads.active, MAIN);
+    }
+
+    #[test]
+    fn idle_worker_fault_propagates_and_does_not_poison_main() {
+        let mut m = worker_fault_fixture();
+        assert!(m.service_idle_workers(1).is_err());
+        assert_eq!(m.call_guest_callback(0x1000, &[], &[], 20), Ok(42));
     }
 
     #[test]

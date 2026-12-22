@@ -1007,6 +1007,25 @@ impl StubRegistry {
             }),
         );
         self.register(
+            "modff",
+            stub_handler(|a, mem, _| {
+                // AArch64 passes the float in s0 and the output pointer in x0.
+                let x = f32::from_bits(a.fp[0] as u32);
+                let dst = a.args[0];
+                if dst == 0
+                    || !mem.is_mapped(dst, 4)
+                    || mem.write_u32(dst, x.trunc().to_bits()).is_err()
+                {
+                    return StubOutcome::ReturnFloatWithErrno {
+                        bits: u64::from(f32::NAN.to_bits()),
+                        errno: 14,
+                    };
+                }
+                let frac = if x.is_infinite() { 0.0 } else { x.fract() };
+                StubOutcome::ReturnFloat(u64::from(frac.copysign(x).to_bits()))
+            }),
+        );
+        self.register(
             "modf",
             stub_handler(|a, mem, _| {
                 let x = f64::from_bits(a.fp[0]);
@@ -1322,6 +1341,9 @@ impl StubRegistry {
                 }
                 if align_failures == 1 {
                     let frames = vm_failure_frames(mem, a.sp, a.all_regs[29]);
+                    let tail = HEAP_BASE + HEAP_SIZE - 0x3000 - heap.bump;
+                    let free = heap.freed.iter().map(|&(_, n)| n).sum::<u64>() + tail;
+                    eprintln!("[wineglass:vm] heap free={free} largest={} live_blocks={}", heap.free_upper_bound.max(tail), heap.live.len());
                     eprintln!("[wineglass:vm] first ENOMEM guest_sp={:#x} (frame,return_pc)={frames:x?}", a.sp);
                 }
                 return StubOutcome::Return(12);
@@ -1823,27 +1845,57 @@ impl HeapState {
         self.live.insert(ptr, size);
         ptr
     }
+    // Keep FIFO first-fit on the hot path. At the high-water mark, combine
+    // adjacent holes and return the free tail to the bump allocator. Never
+    // relocate a live guest allocation: native code can hold interior pointers.
+    fn reclaim_free_ranges(&mut self) {
+        let spans = self.freed.make_contiguous();
+        spans.sort_unstable_by_key(|&(base, _)| base);
+        let mut count = 0;
+        for i in 0..spans.len() {
+            let (base, len) = spans[i];
+            if count > 0 && spans[count - 1].0 + spans[count - 1].1 == base {
+                spans[count - 1].1 += len;
+            } else {
+                spans[count] = (base, len);
+                count += 1;
+            }
+        }
+        self.freed.truncate(count);
+        if let Some(&(base, len)) = self.freed.back() {
+            if base + len == self.bump {
+                self.bump = base;
+                self.freed.pop_back();
+            }
+        }
+        self.free_upper_bound = self.freed.iter().map(|&(_, n)| n).max().unwrap_or(0);
+    }
+
     pub fn alloc(&mut self, size: u64) -> u64 {
         if size > HEAP_SIZE {
             return 0;
         }
         let want = Self::round16(size);
-        if let Some(pos) = self.first_fit(want) {
+        let limit = HEAP_BASE + HEAP_SIZE - 0x3000;
+        let mut fit = self.first_fit(want);
+        if fit.is_none() && want > limit - self.bump && !self.freed.is_empty() {
+            self.reclaim_free_ranges();
+            fit = self.first_fit(want);
+        }
+        let ptr = if let Some(pos) = fit {
             let (ptr, sz) = self.freed.remove(pos).expect("first-fit index");
-            if sz > want + 16 {
+            if sz > want {
                 self.push_free(ptr + want, sz - want);
             }
-            self.live.insert(ptr, size);
-            return ptr;
-        }
-        let ptr = self.bump;
-        if ptr
-            .checked_add(want)
-            .map_or(true, |end| end > HEAP_BASE + HEAP_SIZE - 0x3000)
-        {
-            return 0;
-        }
-        self.bump += want;
+            ptr
+        } else {
+            if want > limit - self.bump {
+                return 0;
+            }
+            let ptr = self.bump;
+            self.bump += want;
+            ptr
+        };
         self.live.insert(ptr, size);
         ptr
     }
@@ -1892,6 +1944,44 @@ fn heap_first_fit_keeps_free_order_and_skips_repeated_impossible_scans() {
     heap.free(largest);
     assert_eq!(heap.alloc(32), largest);
     assert_eq!(heap.alloc(32), largest + 32);
+}
+
+#[cfg(test)]
+#[test]
+fn heap_recovers_serialization_request_without_moving_live_blocks() {
+    let mut heap = HeapState::new();
+    let chunk = 9 * 1024 * 1024;
+    let a = heap.alloc(chunk);
+    let b = heap.alloc(chunk);
+    let c = heap.alloc(chunk);
+    let guard = heap.alloc(16);
+    let tail = heap.alloc(HEAP_BASE + HEAP_SIZE - 0x3000 - heap.bump);
+    assert_ne!(tail, 0);
+    heap.free(c);
+    heap.free(a);
+    heap.free(b);
+    let size = 26_214_423;
+    assert_eq!(heap.alloc_aligned(size, 16), a);
+    assert_eq!(heap.live[&guard], 16);
+    assert!(heap.live.contains_key(&tail));
+    assert_eq!(heap.alloc(chunk), 0);
+    heap.free(a);
+    assert_eq!(heap.alloc(3 * chunk), a);
+}
+
+#[cfg(test)]
+#[test]
+fn heap_reuses_last_quantum_and_joins_tail_with_unused_space() {
+    let mut heap = HeapState::new();
+    let start = heap.alloc(48);
+    heap.free(start);
+    assert_eq!(heap.alloc(32), start);
+    assert_eq!(heap.alloc(16), start + 32);
+    let tail = heap.alloc(4096);
+    let limit = HEAP_BASE + HEAP_SIZE - 0x3000;
+    heap.free(tail);
+    assert_eq!(heap.alloc(limit - tail), tail);
+    assert_eq!(heap.alloc(1), 0);
 }
 
 fn guest_strlen(mem: &GuestMemory, ptr: u64) -> Option<u64> {
@@ -3092,6 +3182,23 @@ mod tests {
             call("_frexp", 0x1044, (-12.0f64).to_bits()),
             StubOutcome::ReturnFloat((-0.75f64).to_bits())
         );
+        for (addr, x, fraction) in [
+            (0x1060, -12.75f32, -0.75f32),
+            (0x1064, f32::NEG_INFINITY, -0.0),
+            (0x1068, -0.0, -0.0),
+        ] {
+            assert_eq!(
+                call("_modff", addr, u64::from(x.to_bits())),
+                StubOutcome::ReturnFloat(u64::from(fraction.to_bits()))
+            );
+        }
+        assert!(matches!(
+            call("_modff", 0x10fe, 0),
+            StubOutcome::ReturnFloatWithErrno { errno: 14, .. }
+        ));
+        assert_eq!(mem.read_u32(0x1060).unwrap(), (-12f32).to_bits());
+        assert_eq!(mem.read_u32(0x1064).unwrap(), f32::NEG_INFINITY.to_bits());
+        assert_eq!(mem.read_u32(0x1068).unwrap(), (-0.0f32).to_bits());
         assert_eq!(mem.read_u64(0x1050).unwrap(), (-12.0f64).to_bits());
         assert_eq!(mem.read_u64(0x1058).unwrap(), f64::NEG_INFINITY.to_bits());
         assert_eq!(mem.read_u32(0x1044).unwrap(), 4);

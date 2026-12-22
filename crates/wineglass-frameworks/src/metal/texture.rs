@@ -134,6 +134,9 @@ pub(super) fn send(
         return Some(0);
     }
     let desc = *store.images.get(&id)?;
+    if sel == "isFramebufferOnly" {
+        return Some(0); // Software planes remain CPU-readable.
+    }
     if let Some(value) = property(desc, sel) {
         return Some(value);
     }
@@ -604,4 +607,143 @@ fn packed_float_rgb_present() {
     assert!(store.clear(1, [255, 0, 0, 0]));
     assert!(store.fullscreen(1, 2, [1., -1., 0., 1.], false));
     assert_eq!(store.rgba(2).unwrap().1, [255, 0, 0, 255].repeat(390 * 844));
+}
+
+/// Snapshot indirect MTLOrigin and MTLSize arguments at encoding, then read
+/// the actual pixels at execution so earlier writes in this command are visible.
+#[derive(Clone, Debug)]
+pub(super) struct RegionCopy {
+    src: (u64, u64, u64),
+    dst: (u64, u64, u64),
+    from: [u64; 3],
+    to: [u64; 3],
+    size: [u64; 3],
+}
+
+impl RegionCopy {
+    pub(super) fn decode(args: [u64; 8], sp: u64, mem: &GuestMemory) -> Option<Self> {
+        let [_, _, src, slice, level, origin, size, dst] = args;
+        let triple = |p: u64| -> Option<[u64; 3]> {
+            if p == 0 {
+                return None;
+            }
+            Some([
+                mem.read_u64(p).ok()?,
+                mem.read_u64(p.checked_add(8)?).ok()?,
+                mem.read_u64(p.checked_add(16)?).ok()?,
+            ])
+        };
+        let [ds, dl, to] = triple(sp)?;
+        Some(Self {
+            src: (src, level, slice),
+            dst: (dst, dl, ds),
+            from: triple(origin)?,
+            to: triple(to)?,
+            size: triple(size)?,
+        })
+    }
+
+    pub(super) fn execute(&self, store: &mut Store) -> Option<()> {
+        let [w, h, depth] = self.size;
+        if w == 0 || h == 0 || depth != 1 {
+            return None;
+        }
+        let layout = |(id, level, slice): (u64, u64, u64), [x, y, z]: [u64; 3]| {
+            let d = *store.images.get(&id)?;
+            let faces = if matches!(d.kind, 5 | 6) { 6 } else { 1 };
+            if z != 0
+                || d.kind == 7
+                || slice >= faces * d.layers
+                || level >= d.levels
+                || level >= 64
+            {
+                return None;
+            }
+            let width = (d.width >> level).max(1);
+            let height = (d.height >> level).max(1);
+            if x.checked_add(w)? > width || y.checked_add(h)? > height {
+                return None;
+            }
+            let bpp = d.bpp()?;
+            let stride = width.checked_mul(bpp)?;
+            let len = usize::try_from(stride.checked_mul(height)?).ok()?;
+            Some((
+                d.format,
+                (y * stride + x * bpp) as usize,
+                stride as usize,
+                len,
+                (w * bpp) as usize,
+            ))
+        };
+        let (sf, a, ss, sl, row) = layout(self.src, self.from)?;
+        let (df, b, ds, dl, _) = layout(self.dst, self.to)?;
+        if sf != df || store.planes.get(&self.src)?.len() != sl {
+            return None;
+        }
+        if self.src == self.dst {
+            let [x, y, _] = self.from;
+            let [u, v, _] = self.to;
+            if x.abs_diff(u) < w && y.abs_diff(v) < h {
+                return None;
+            }
+            let plane = store.planes.get_mut(&self.src)?;
+            for i in 0..h as usize {
+                let start = a + i * ss;
+                plane.copy_within(start..start + row, b + i * ds);
+            }
+            return Some(());
+        }
+        if !store.planes.contains_key(&self.dst) {
+            let total = store.allocated.checked_add(dl)?;
+            if total > 256 * 1024 * 1024 {
+                return None;
+            }
+            store.planes.insert(self.dst, vec![0; dl]);
+            store.allocated = total;
+        }
+        let [Some(src), Some(dst)] = store.planes.get_disjoint_mut([&self.src, &self.dst]) else {
+            return None;
+        };
+        if dst.len() != dl {
+            return None;
+        }
+        for i in 0..h as usize {
+            let start = a + i * ss;
+            let out = b + i * ds;
+            dst[out..out + row].copy_from_slice(&src[start..start + row]);
+        }
+        Some(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn copy_region_captures_indirect_arguments_and_reads_late_pixels() {
+    let mut store = Store::default();
+    store.drawable(1, 3, 2, 70);
+    store.drawable(2, 4, 3, 70);
+    let mut mem = GuestMemory::new();
+    mem.map_region(0x1000, 0x1000);
+    for (p, value) in [
+        (0x1000, 1),
+        (0x1020, 2),
+        (0x1028, 2),
+        (0x1030, 1),
+        (0x1040, 2),
+        (0x1048, 1),
+        (0x1070, 0x1040),
+    ] {
+        mem.write_u64(p, value).unwrap();
+    }
+    let mut copy = RegionCopy::decode([3, 0, 1, 0, 0, 0x1000, 0x1020, 2], 0x1060, &mem).unwrap();
+    mem.write_u64(0x1040, 99).unwrap();
+    assert!(store.clear(1, [1, 2, 3, 4]));
+    copy.execute(&mut store).unwrap();
+    let mut expected = vec![0; 48];
+    expected[24..32].copy_from_slice(&[1, 2, 3, 4].repeat(2));
+    expected[40..48].copy_from_slice(&[1, 2, 3, 4].repeat(2));
+    assert_eq!(store.planes[&(2, 0, 0)], expected);
+    copy.to[0] = u64::MAX;
+    assert!(copy.execute(&mut store).is_none());
+    assert_eq!(store.planes[&(2, 0, 0)], expected);
 }

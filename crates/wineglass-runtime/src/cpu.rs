@@ -10,6 +10,8 @@ mod int_bitops;
 mod memory_perf_tests;
 mod pc_bins;
 mod performance;
+#[cfg(test)]
+mod process_exit_tests;
 mod pthreads;
 mod scalar_fp_route;
 mod scalar_lane;
@@ -50,6 +52,11 @@ pub use performance::SlowCallbackReport;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecError {
     StartupCancelled,
+    /// Explicit guest process termination, not a callback's return register.
+    GuestProcessExit {
+        status: i64,
+        call_site: u64,
+    },
     GuestAssertion {
         function: String,
         file: String,
@@ -106,6 +113,9 @@ pub enum ExecError {
 impl fmt::Display for ExecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::GuestProcessExit { status, call_site } => write!(
+                f, "guest process exited with status {status} at call site {call_site:#x}"
+            ),
             Self::GuestAssertion {
                 function,
                 file,
@@ -328,6 +338,9 @@ pub struct Machine {
     stub_range: std::ops::RangeInclusive<u64>,
     stub_map: BTreeMap<u64, std::sync::Arc<ResolvedImport>>,
     pub steps: u64,
+    // Set on an explicit termination only. A function may legitimately return
+    // any X0 value, including 0 or 134, to EXIT_SENTINEL without setting this.
+    process_termination: Option<Box<ExecError>>,
     /// When true, log every executed instruction (debugging aid).
     pub trace: bool,
     instruction_observer: Option<InstructionObservation>,
@@ -344,6 +357,7 @@ pub struct Machine {
     fast_scalar_fp_memory: bool,
     pub startup_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     fast_instruction_slice: bool,
+    fast_worker_slice: bool,
     pub auto_stub: bool,
     auto_stub_calls: BTreeMap<u64, u64>,
 }
@@ -367,6 +381,7 @@ impl Machine {
                 ..=stub_map.keys().next_back().copied().unwrap_or(0),
             stub_map,
             steps: 0,
+            process_termination: None,
             trace: false,
             instruction_observer: None,
             display_profile: None,
@@ -382,6 +397,8 @@ impl Machine {
                 == Some(std::ffi::OsStr::new("1")),
             startup_cancel: None,
             fast_instruction_slice: std::env::var_os("WINEGLASS_FAST_INSTRUCTION_SLICE").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
+            fast_worker_slice: std::env::var_os("WINEGLASS_FAST_WORKER_SLICE").as_deref()
                 == Some(std::ffi::OsStr::new("1")),
             fast_scalar_fp_memory: std::env::var_os("WINEGLASS_FAST_SCALAR_FP_MEMORY").as_deref()
                 == Some(std::ffi::OsStr::new("1")),
@@ -521,14 +538,26 @@ impl Machine {
     }
 
     pub fn run_unlimited(&mut self) -> Result<RunOutcome, ExecError> {
-        let code = self.run_to_exit_with_budget(None, None)?;
-        Ok(self.outcome(code))
+        let result = self.run_to_exit_with_budget(None, None);
+        self.top_level_outcome(result)
     }
 
     pub fn run(&mut self, max_steps: u64) -> Result<RunOutcome, ExecError> {
         let start_steps = self.steps;
-        let code = self.run_to_exit(start_steps.saturating_add(max_steps))?;
-        Ok(self.outcome(code))
+        let result = self.run_to_exit(start_steps.saturating_add(max_steps));
+        self.top_level_outcome(result)
+    }
+
+    // A whole-process runner reports a main thread's explicit exit status in
+    // its usual RunOutcome. A host-invoked function, in contrast, never
+    // returned if the process exited. Keep worker errors contextualized.
+    fn top_level_outcome(&self, result: Result<i64, ExecError>) -> Result<RunOutcome, ExecError> {
+        match result {
+            Ok(code) | Err(ExecError::GuestProcessExit { status: code, .. }) => {
+                Ok(self.outcome(code))
+            }
+            Err(other) => Err(other),
+        }
     }
 
     fn outcome(&self, code: i64) -> RunOutcome {
@@ -557,6 +586,11 @@ impl Machine {
         step_limit: Option<u64>,
         timeout: Option<Duration>,
     ) -> Result<i64, ExecError> {
+        // This is reached once per requested run/callback, not once per
+        // instruction. Never resume any guest work after a process exit.
+        if let Some(error) = &self.process_termination {
+            return Err((**error).clone());
+        }
         let result =
             self.run_to_exit_inner(step_limit, timeout.map(|limit| (Instant::now(), limit)));
         if result.is_err() {
@@ -720,8 +754,16 @@ impl Machine {
 
     // In a diagnostic-free slice, thread callbacks and imports exit to the
     // scalar loop. Keep the same decoder, memory checks and fresh fetches.
-    #[inline(never)]
+    #[inline]
     fn try_unobserved_slice(&mut self, max_count: u32) -> Result<u32, ExecError> {
+        self.try_unobserved_core::<false>(max_count)
+    }
+
+    #[inline(never)]
+    fn try_unobserved_core<const WORKER: bool>(
+        &mut self,
+        max_count: u32,
+    ) -> Result<u32, ExecError> {
         if self.trace
             || self.instruction_observer.is_some()
             || self.display_profile.is_some()
@@ -739,6 +781,10 @@ impl Machine {
                 break;
             }
             if let Some((entry, bound, run)) = self.native_block {
+                // Workers never used the main-only native block translator.
+                if WORKER && pc == entry {
+                    break;
+                }
                 if pc == entry && max_count - done >= bound {
                     if let Some(n) = run(&mut self.cpu, &self.memory) {
                         assert!(n > 0 && n <= bound);
@@ -749,10 +795,27 @@ impl Machine {
                 }
             }
             let lr = self.cpu.x[30];
-            let word = self
-                .memory
-                .instruction(pc)
-                .map_err(|error| ExecError::GuestMemoryFault { pc, lr, error })?;
+            let word = match self.memory.instruction(pc) {
+                Ok(word) => word,
+                Err(error) => {
+                    // Scalar worker fetch faults record the pre-instruction PC/LR.
+                    if WORKER {
+                        memory_fault_trace::note(self, pc, lr, &error);
+                    }
+                    return Err(ExecError::GuestMemoryFault { pc, lr, error });
+                }
+            };
+            // Verified call-site hooks (including exact ASTC replay) still run once
+            // in the worker's existing scalar path, with the original register order.
+            if WORKER
+                && word & 0xfc00_0000 == 0x9400_0000
+                && self
+                    .native_calls
+                    .as_ref()
+                    .is_some_and(|(sites, _)| sites.contains(&pc))
+            {
+                break;
+            }
             // Existing bulk-loop fusions must retain their original bounds.
             if matches!(word, 0x54ff_ff81 | 0x54ff_ff61) {
                 break;
@@ -1163,7 +1226,11 @@ impl Machine {
                     self.cpu.pc = call_site;
                     return Ok(None);
                 }
-                Some(StubOutcome::Exit(code)) => return Ok(Some(code)),
+                Some(StubOutcome::Exit(status)) => {
+                    let end = ExecError::GuestProcessExit { status, call_site };
+                    self.process_termination = Some(Box::new(end.clone()));
+                    return Err(end);
+                }
                 None if res.name == "___assert_rtn" => {
                     let string = |i: usize| {
                         self.memory

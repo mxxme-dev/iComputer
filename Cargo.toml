@@ -24,3 +24,7 @@ debug = 1
 # Keep the interpreter hot loop fast even during framework development.
 [profile.dev.package.wineglass-runtime]
 opt-level = 2
+
+# The software Metal rasterizer runs per pixel on every Unity display frame.
+[profile.dev.package.wineglass-frameworks]
+opt-level = 2

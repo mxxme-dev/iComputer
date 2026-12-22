@@ -23,6 +23,7 @@ pub use audio_bridge::AudioBridge;
 mod bitmap;
 mod bundle_file_manager;
 mod c_strings;
+mod dispatch_main;
 mod display_link;
 mod display_profile;
 pub use display_profile::DisplayProfile;
@@ -33,6 +34,7 @@ mod firebase_options;
 mod foundation_data;
 mod foundation_format;
 mod foundation_http;
+mod foundation_json;
 mod gles;
 mod layer_geometry;
 mod metal;
@@ -42,6 +44,7 @@ mod objc_property;
 mod posix_bundle_io;
 mod resource_phase_profile;
 mod security_random;
+mod storekit_offline;
 mod streams;
 mod system_reachability;
 mod touch;
@@ -221,9 +224,14 @@ pub struct FrameworkState {
     pub display_density: u8,
     eagl_layers: std::collections::HashSet<u64>,
     pub container: Option<AppContainer>,
+    pub main_executable_path: Option<String>,
     bundle_file_manager: bundle_file_manager::BundleFileManager,
     firebase_options: firebase_options::State,
     user_defaults: user_defaults::Defaults,
+    foundation_json: foundation_json::JsonState,
+    storekit_offline: storekit_offline::State,
+    trace_objc_allocations: bool,
+    objc_allocation_counts: HashMap<u64, u8>,
     pub objc: ObjcRuntime,
     pub log: Vec<String>,
     pub app_launched: bool,
@@ -331,6 +339,9 @@ pub struct FrameworkState {
 impl FrameworkState {
     pub fn new() -> Self {
         Self {
+            storekit_offline: storekit_offline::State::from_env(),
+            trace_objc_allocations: std::env::var_os("WINEGLASS_TRACE_OBJC_ALLOC").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
             objc: {
                 let mut objc = ObjcRuntime::new();
                 for name in ["CADisplayLink", "NSRunLoop", "NSUserDefaults"] {
@@ -1121,6 +1132,22 @@ impl FrameworkState {
 }
 
 pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
+    // dyld reports one main image. Its name must remain readable for the
+    // process lifetime and match the path returned by the main NSBundle.
+    if let Some(path) = state.lock().unwrap().main_executable_path.clone() {
+        let st = state.clone();
+        registry.register(
+            "_dyld_get_image_name",
+            stub_handler(move |a, mem, _| {
+                if a.args[0] as u32 != 0 {
+                    return StubOutcome::Return(0);
+                }
+                let mut g = st.lock().unwrap();
+                StubOutcome::Return(g.c_strings.get(&path, mem).unwrap_or(0))
+            }),
+        );
+    }
+
     {
         let st = state.clone();
         registry.register(
@@ -1486,10 +1513,23 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     return StubOutcome::Return(0);
                 };
                 let obj = allocate_objc_instance(&mut g, mem, &a.addr_names, &cls_name).unwrap_or(0);
-                eprintln!(
-                    "[wineglass:objc] objc_allocWithZone({cls_name:?}) -> 0x{obj:x} call_site=0x{:x}",
-                    a.call_site
-                );
+                // Keep allocation failures visible; normal mode samples the
+                // first four allocations per call site instead of emitting
+                // tens of thousands of repeated NSString/Metal lines.
+                let log_alloc = if g.trace_objc_allocations || obj == 0 {
+                    true
+                } else if let Some(count) = g.objc_allocation_counts.get_mut(&a.call_site) {
+                    if *count < 4 { *count += 1; true } else { false }
+                } else if g.objc_allocation_counts.len() < 512 {
+                    g.objc_allocation_counts.insert(a.call_site, 1);
+                    true
+                } else { false };
+                if log_alloc {
+                    eprintln!(
+                        "[wineglass:objc] objc_allocWithZone({cls_name:?}) -> 0x{obj:x} call_site=0x{:x}",
+                        a.call_site
+                    );
+                }
                 if obj != 0 {
                     let init = matches!(allocation, "objc_alloc_init" | "objc_opt_new")
                         .then(|| g.objc.lookup_guest_imp(&cls_name, "init")).flatten();
@@ -1806,7 +1846,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     return StubOutcome::Return(0);
                 }
                 if g.metal.device.is_some() {
-                    if let Some(result)=metal::indexed_with_base(&mut g,&sel_name,a.args,a.sp,mem){return result}
+                    if let Some(result)=metal::message_with_stack(&mut g,&sel_name,a.args,a.sp,mem){return result}
                     if let Some(result)=metal::render::send(&mut g,&sel_name,a.args,a.fp,mem){return result}
                     if sel_name=="newLibraryWithSource:options:error:" && std::env::var_os("WINEGLASS_METAL_TRACE").is_some(){
                         let src=g.get_string(a.args[2]).unwrap_or("");
@@ -1857,6 +1897,20 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         && !g.guest_classes.contains_key(&cls_name)
                     {
                         return StubOutcome::Return(u64::from(a.on_main_thread));
+                    }
+                    if cls_name == "NSJSONSerialization" {
+                        if sel_name == "JSONObjectWithData:options:error:" {
+                            return StubOutcome::Return(foundation_json::read(&mut g, a, mem));
+                        }
+                        if sel_name == "dataWithJSONObject:options:error:" {
+                            return StubOutcome::Return(foundation_json::write(&mut g, a, mem));
+                        }
+                    }
+                    if let Some(value) = storekit_offline::class_message(&g, &cls_name, &sel_name) {
+                        return StubOutcome::Return(value);
+                    }
+                    if let Some(result) = foundation_json::class_message(&mut g, &cls_name, &sel_name, a) {
+                        return result;
                     }
                     if cls_name == "NSUserDefaults" && sel_name == "standardUserDefaults" {
                         return StubOutcome::Return(user_defaults::standard(&mut g));
@@ -2153,6 +2207,12 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                 if let Some(value) = g.firebase_options.property(receiver, &sel_name) {
                     return StubOutcome::Return(value);
                 }
+                if let Some(result) = storekit_offline::message(&mut g, receiver, &sel_name, a) {
+                    return result;
+                }
+                if let Some(result) = foundation_json::message(&mut g, receiver, &sel_name, a, mem) {
+                    return result;
+                }
                 if let Some(result) = user_defaults::message(&mut g, receiver, &sel_name, a, mem) {
                     return result;
                 }
@@ -2292,6 +2352,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         let text = &g.strings[&receiver];
                         StubOutcome::Return(g.c_strings.get(text, mem).unwrap_or(0))
                     }
+                    "UTF8String"|"fileSystemRepresentation" => {
+                        StubOutcome::Return(foundation_data::constant_utf8_string(&mut g, a, mem, receiver).unwrap_or(0))
+                    }
+                    "copy" if g.objc.object_class(receiver)==Some("NSString") && g.strings.contains_key(&receiver) => StubOutcome::Return(receiver),
+                    "copy" if foundation_data::constant_cfstring(a, mem, receiver).is_some() => StubOutcome::Return(receiver),
                     "isAbsolutePath" => {
                         // Foundation recognizes POSIX and tilde absolute paths
                         // lexically. No host lookup or tilde expansion occurs.
@@ -2319,6 +2384,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     "bundleIdentifier" => {
                         let id=g.container.as_ref().map(|c|c.id.clone());
                         StubOutcome::Return(id.map_or(0,|id|g.ns_string(id)))
+                    }
+                    "executablePath" if g.objc.object_class(receiver) == Some("NSBundle")
+                        && !g.framework_bundles.contains_key(&receiver) => {
+                        let path = g.main_executable_path.clone();
+                        StubOutcome::Return(path.map_or(0, |p| g.ns_string(p)))
                     }
                     "resourcePath" | "bundlePath" => StubOutcome::Return(g.ns_string("/app".into())),
                     "pathForResource:ofType:inDirectory:"
@@ -3322,37 +3392,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
             }),
         );
     }
-    // Keep a private copy of the block until the next turn of the main run loop.
-    {
-        let st = state.clone();
-        registry.register(
-            "dispatch_async",
-            stub_handler(move |a, mem, _| {
-                let queue = a.args[0];
-                if a.addr_names
-                    .get(&queue)
-                    .is_some_and(|s| s.trim_start_matches('_') == "dispatch_main_q")
-                {
-                    let mut g = st.lock().unwrap();
-                    if g.pending_main.len() < 256 {
-                        if let Some((imp, bytes)) = metal::copy_callback(mem, a.args[1]) {
-                            g.pending_main.push_back((
-                                std::time::Instant::now(),
-                                ButtonAction {
-                                    sender: 0,
-                                    target: 0,
-                                    selector: 0,
-                                    imp,
-                                },
-                                Some(bytes),
-                            ));
-                        }
-                    }
-                }
-                StubOutcome::Return(0)
-            }),
-        );
-    }
+    dispatch_main::install(registry, &state);
     // Block form of dispatch_once. The invoke function takes the block itself.
     registry.register(
         "dispatch_once",
@@ -4462,6 +4502,37 @@ mod tests {
                 "path {text:?}"
             );
         }
+    }
+
+    #[test]
+    fn dyld_main_image_and_bundle_share_a_readable_executable_path() {
+        let mut g = FrameworkState::new();
+        g.main_executable_path = Some("/app/Example".into());
+        let class = g.objc.class_handle("NSBundle").unwrap();
+        let main = g.objc.intern_selector("mainBundle");
+        let path = g.objc.intern_selector("executablePath");
+        let utf8 = g.objc.intern_selector("UTF8String");
+        let state = Arc::new(Mutex::new(g));
+        let mut reg = StubRegistry::with_builtins();
+        install_framework_stubs(&mut reg, state);
+        let mut mem = GuestMemory::new();
+        let mut call = |name: &str, a, b| {
+            let args = [a, b, 0, 0, 0, 0, 0, 0];
+            let Some(StubOutcome::Return(v)) = reg.dispatch(name, args, 0, 0, 0, &mut mem) else {
+                panic!("unexpected result from {name}");
+            };
+            v
+        };
+        assert_eq!(call("__dyld_image_count", 0, 0), 1);
+        let image = call("__dyld_get_image_name", 0, 0);
+        assert_ne!(image, 0);
+        assert_eq!(call("__dyld_get_image_name", 1, 0), 0);
+        let bundle = call("objc_msgSend", class, main);
+        let string = call("objc_msgSend", bundle, path);
+        let bytes = call("objc_msgSend", string, utf8);
+        assert_eq!(call("__dyld_get_image_name", 0, 0), image);
+        assert_eq!(mem.read_cstring(image, 128).unwrap(), "/app/Example");
+        assert_eq!(mem.read_cstring(bytes, 128).unwrap(), "/app/Example");
     }
 
     #[test]

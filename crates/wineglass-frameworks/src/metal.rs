@@ -1,4 +1,4 @@
-//! Synchronous guest-memory Metal buffer operations. No shader support yet.
+//! Guest-memory Metal operations and software rendering for supported shader stages.
 mod programs;
 pub(super) mod render;
 mod sprite_shader;
@@ -108,17 +108,31 @@ enum Blit {
     ClearUiDepthStencil(render::UiPass),
     Clear(u64, [u8; 4]),
     Copy(u64, u64, usize),
+    Region(texture::RegionCopy),
     Fill(u64, u8, usize),
 }
 
 pub(super) use texture::descriptor_2d;
-pub(super) fn indexed_with_base(
+pub(super) fn message_with_stack(
     g: &mut FrameworkState,
     sel: &str,
     args: [u64; 8],
     sp: u64,
     mem: &GuestMemory,
 ) -> Option<StubOutcome> {
+    if sel == "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"
+        && g.objc.object_class(args[0]) == Some("MTLBlitCommandEncoder")
+    {
+        let owner = g.metal.encoders.get(&args[0])?;
+        let command = g.metal.commands.get_mut(owner)?;
+        if command.status <= 1 {
+            match texture::RegionCopy::decode(args, sp, mem) {
+                Some(copy) => command.work.push(Blit::Region(copy)),
+                None => command.status = 5,
+            }
+        }
+        return Some(StubOutcome::Return(0));
+    }
     programs::ui_bridge::extended(g, sel, args, sp, mem)
 }
 
@@ -321,7 +335,7 @@ pub(super) fn message(
                     cmd.status = 5;
                     return Some(finish(id, cmd, mem));
                 }
-                let ok = cmd.work.drain(..).all(|op| match op {
+                let mut ok = cmd.work.drain(..).all(|op| match op {
                     Blit::ClearUiDepthStencil(pass) => g.metal.textures.clear_ui_ds(pass),
                     Blit::Canvas(draw) => {
                         draw.execute(&mut g.metal.textures, &g.metal.buffers, mem)
@@ -330,6 +344,7 @@ pub(super) fn message(
                         draw.execute(&mut g.metal.textures, &g.metal.buffers, mem)
                     }
                     Blit::Clear(tex, color) => g.metal.textures.clear(tex, color),
+                    Blit::Region(copy) => copy.execute(&mut g.metal.textures).is_some(),
                     Blit::Copy(src, dst, n) => mem
                         .read_bytes(src, n)
                         .and_then(|bytes| mem.write_bytes(dst, &bytes))
@@ -339,6 +354,7 @@ pub(super) fn message(
                 if ok {
                     if let Some(drawable) = cmd.present.take() {
                         let shown = g.metal.render.present(&g.metal.textures, drawable, screen);
+                        ok = shown;
                         if std::env::var_os("WINEGLASS_METAL_TRACE").is_some() {
                             eprintln!("[metal] present {drawable:#x} pixels={shown}");
                         }

@@ -14,7 +14,7 @@ pub(super) struct Programs {
     encoders: HashMap<u64, Bindings>,
     rejected_trace: RejectedTrace,
     ui_remaps: HashMap<u64, u32>,
-    ui_attribute_arrays: [u64; 4],
+    ui_attribute_arrays: [u64; 6],
     ui_attribute_indices: HashMap<u64, usize>,
     ui_trace_seen: u16,
 }
@@ -118,13 +118,29 @@ enum Stage {
     UiFragment(super::ui_shader::Fragment),
     SplashVertex,
     SplashFragment,
+    LerpVertex,
+    LerpFragment,
+    MeshVertex(mesh::Layout),
+    MeshFragment(mesh::Color),
 }
+pub(super) mod mesh;
 impl Stage {
     fn is_vertex(self) -> bool {
-        matches!(self, Self::Vertex | Self::UiVertex | Self::SplashVertex)
+        matches!(
+            self,
+            Self::LerpVertex
+                | Self::Vertex
+                | Self::UiVertex
+                | Self::SplashVertex
+                | Self::MeshVertex(_)
+        )
     }
     fn ui_trace_bit(self) -> u16 {
         match self {
+            Self::LerpVertex => 1 << 13,
+            Self::LerpFragment => 1 << 14,
+            Self::MeshVertex(_) => 1 << 11,
+            Self::MeshFragment(_) => 1 << 12,
             Self::UiVertex => 1,
             Self::SplashVertex => 1 << 9,
             Self::SplashFragment => 1 << 10,
@@ -327,19 +343,24 @@ pub(super) fn send(
         return ret(0);
     }
     if matches!(sel, "vertexAttributes" | "stageInputAttributes")
-        && g.metal
-            .programs
-            .functions
-            .get(&id)
-            .is_some_and(|(_, s)| matches!(s, Stage::UiVertex | Stage::SplashVertex))
+        && g.metal.programs.functions.get(&id).is_some_and(|(_, s)| {
+            matches!(
+                s,
+                Stage::UiVertex | Stage::SplashVertex | Stage::MeshVertex(_)
+            )
+        })
     {
-        let family = usize::from(g.metal.programs.functions[&id].1 == Stage::SplashVertex);
+        let family = match g.metal.programs.functions[&id].1 {
+            Stage::SplashVertex => 1,
+            Stage::MeshVertex(_) => 2,
+            _ => 0,
+        };
         let k = 2 * family + usize::from(sel == "stageInputAttributes");
         let mut array = g.metal.programs.ui_attribute_arrays[k];
         if array == 0 {
             array = g.objc.alloc_object("NSArray");
             let mut ids = Vec::with_capacity(3);
-            for i in 0..3 {
+            for i in 0..if family == 2 { 2 } else { 3 } {
                 let attr = g.objc.alloc_object(if k % 2 == 0 {
                     "MTLVertexAttribute"
                 } else {
@@ -366,11 +387,13 @@ pub(super) fn send(
                     "POSITION0",
                     "TEXCOORD0",
                     "COLOR0",
+                    "POSITION0",
+                    "COLOR0",
                 ][i]
                     .into(),
             )),
             "attributeIndex" => ret((i % 3) as u64),
-            "attributeType" => ret([6, 6, 4, 5, 4, 6][i]), // canvas position/color/UV; splash position/UV/color
+            "attributeType" => ret([6, 6, 4, 5, 4, 6, 5, 6][i]), // canvas position/color/UV; splash position/UV/color
             "isActive" => ret(1),
             "isPatchData" | "isPatchControlPointData" => ret(0),
             _ => None,
@@ -387,9 +410,14 @@ pub(super) fn send(
                 if name.as_ref() != Some(entry) {
                     return ret(0);
                 }
-                if matches!(stage, Stage::UiFragment(_) | Stage::SplashFragment)
-                    && (sel != "newFunctionWithName:constantValues:error:"
-                        || !p.ui_remaps.get(&b).is_some_and(|r| r & 15 == 0))
+                if matches!(
+                    stage,
+                    Stage::UiFragment(_)
+                        | Stage::SplashFragment
+                        | Stage::MeshFragment(_)
+                        | Stage::LerpFragment
+                ) && (sel != "newFunctionWithName:constantValues:error:"
+                    || !p.ui_remaps.get(&b).is_some_and(|r| r & 15 == 0))
                 {
                     // A missing value is not a constant zero. Only color target 0
                     // is implemented; never alias another target onto the drawable.
@@ -634,6 +662,18 @@ mod tests {
 }
 fn compile(source: &str) -> Option<(String, Stage)> {
     if source.len() <= 8192 && source.contains("xlatMtlMain(") {
+        match super::ui_shader::signature(source) {
+            (2572, 0x1356bd6308a057038f934e06cb930f8a) => {
+                return Some(("xlatMtlMain".into(), Stage::LerpVertex))
+            }
+            (1503, 0x6322b15dfb8becb02f84059836c148d8) => {
+                return Some(("xlatMtlMain".into(), Stage::LerpFragment))
+            }
+            _ => {}
+        }
+        if let Some(stage) = mesh::classify(source) {
+            return Some(("xlatMtlMain".into(), stage));
+        }
         if let Some(vertex) = super::sprite_shader::classify(source) {
             return Some((
                 "xlatMtlMain".into(),

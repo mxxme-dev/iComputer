@@ -177,12 +177,12 @@ impl Properties {
             (a, l.map(|x| [x.step, x.rate, x.stride]))
         })
     }
-    pub fn attributes(&self, id: u64) -> Option<[Attribute; 3]> {
+    pub fn attributes(&self, id: u64, count: usize) -> Option<Vec<Attribute>> {
         let d = self.vds.get(&id)?;
         let ids = &self.arrays.get(&d.attrs)?.1;
         let layouts = &self.arrays.get(&d.layouts)?.1;
         let mut out = Vec::new();
-        for id in ids.iter().take(3) {
+        for id in ids.get(..count)? {
             let &[format, offset, slot] = self.attr.get(id)?;
             let l = self.layout.get(layouts.get(usize::try_from(slot).ok()?)?)?;
             let (n, w) = attr_format(format)?;
@@ -203,7 +203,7 @@ impl Properties {
                 step: l.step,
             });
         }
-        out.try_into().ok()
+        Some(out)
     }
 }
 pub(super) fn send(g: &mut FrameworkState, sel: &str, args: [u64; 8]) -> Option<u64> {

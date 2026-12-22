@@ -154,7 +154,7 @@ fn image(bytes: &[u8], kind: u32) -> Result<wineglass_macho::MachO> {
     Ok(m)
 }
 
-fn info(bytes: &[u8]) -> Result<(String, String, bool, bool)> {
+pub(crate) fn info(bytes: &[u8]) -> Result<(String, String, bool, bool)> {
     let plist = plist::Value::from_reader(Cursor::new(bytes))?;
     let d = plist
         .as_dictionary()
@@ -170,7 +170,7 @@ fn info(bytes: &[u8]) -> Result<(String, String, bool, bool)> {
     ensure!(id.len()<=200 && id.split('.').all(|s|!s.is_empty() && s.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'-')),"unsafe CFBundleIdentifier");
     let exe = field("CFBundleExecutable")?;
     ensure!(
-        !exe.contains(['/', '\\', ':']) && !matches!(exe.as_str(), "." | ".."),
+        !exe.contains(['/', '\\', ':', '\0']) && !matches!(exe.as_str(), "." | ".."),
         "invalid CFBundleExecutable"
     );
     if let Some(platforms) = d.get("CFBundleSupportedPlatforms") {

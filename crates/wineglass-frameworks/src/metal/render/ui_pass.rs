@@ -10,7 +10,11 @@ pub(in crate::metal) struct UiPass {
 impl Render {
     pub(in crate::metal) fn ui_pass(&self, id: u64) -> Option<UiPass> {
         let p = self.passes.get(&id)?;
-        let array = self.arrays.get(&p.colors)?;
+        let array = if p.colors == 0 {
+            &[0; 8]
+        } else {
+            self.arrays.get(&p.colors)?
+        };
         let get = |id: u64| self.attachments.get(&id).copied().unwrap_or_default();
         let valid = |a: Attachment| {
             a.level == 0
@@ -24,9 +28,8 @@ impl Render {
         let d = get(p.depth);
         let s = get(p.stencil);
         if array[1..].iter().any(|id| get(*id).texture != 0)
-            || c.texture == 0
-            || !valid(c)
-            || c.store != 1
+            || (c.texture == 0 && (d.texture == 0 || s.texture != 0))
+            || (c.texture != 0 && (!valid(c) || c.store != 1))
             || (d.texture != 0 && !valid(d))
             || (s.texture != 0 && !valid(s))
         {

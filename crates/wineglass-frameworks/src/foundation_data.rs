@@ -29,7 +29,9 @@ fn string_value<'a>(
     }
     // Reuse the validated, bounded bridge for guest constant CFStrings. Do
     // not treat arbitrary object pointers as C strings.
-    bundle_file_manager::path_string(state, args, memory, object)
+    constant_cfstring(args, memory, object)
+        .map(Cow::Owned)
+        .or_else(|| bundle_file_manager::path_string(state, args, memory, object))
 }
 
 pub(super) fn copy_string(
@@ -101,4 +103,43 @@ impl ByteViews {
         self.address.insert(data, address);
         address
     }
+}
+
+/// Clang's mapped 64-bit, 8-bit constant CFString layout. Validate both
+/// the loader-resolved class import and the flags before reading bytes.
+/// Empty constants are valid NSStrings (unlike empty filesystem paths).
+pub(super) fn constant_cfstring(
+    args: &StubArgs,
+    memory: &GuestMemory,
+    object: u64,
+) -> Option<String> {
+    if object == 0 {
+        return None;
+    }
+    let isa = super::mask48(memory.read_u64(object).ok()?);
+    if args.addr_names.get(&isa)?.trim_start_matches('_') != "CFConstantStringClassReference" {
+        return None;
+    }
+    if memory.read_u64(object.checked_add(8)?).ok()? != 0x7c8 {
+        return None;
+    }
+    let ptr = super::mask48(memory.read_u64(object.checked_add(16)?).ok()?);
+    let len = memory.read_u64(object.checked_add(24)?).ok()?;
+    if ptr == 0 || len > MAX_TEXT as u64 {
+        return None;
+    }
+    if len == 0 && memory.read_bytes(ptr, 1).ok()?.as_slice() != [0] {
+        return None;
+    }
+    String::from_utf8(memory.read_bytes(ptr, len as usize).ok()?).ok()
+}
+
+pub(super) fn constant_utf8_string(
+    state: &mut FrameworkState,
+    args: &StubArgs,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Option<u64> {
+    let text = constant_cfstring(args, memory, object)?;
+    state.c_strings.get(&text, memory)
 }

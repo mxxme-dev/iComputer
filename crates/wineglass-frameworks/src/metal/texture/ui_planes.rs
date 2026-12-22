@@ -131,14 +131,55 @@ impl Store {
         vertices: &[sh::Vertex],
         indices: &[u32],
     ) -> Option<()> {
-        if src == 0
-            || [p.color, p.depth, p.stencil].contains(&src)
+        if p.color == 0 {
+            if shader.textured() || p.stencil != 0 || state.write_mask != 0 {
+                return None;
+            }
+            let desc = self.ensure_ui_plane(p.depth)?;
+            if !matches!(desc.format, 250 | 252) {
+                return None;
+            }
+            let depth = self.planes.get_mut(&(p.depth, 0, 0))?;
+            let width = desc.width as usize;
+            let height = desc.height as usize;
+            return geo::draw(
+                vertices,
+                indices,
+                geo::Texture {
+                    format: 0,
+                    mips: &[],
+                },
+                sampler,
+                state,
+                shader,
+                uniforms,
+                geo::Plane {
+                    width,
+                    height,
+                    format: 0,
+                    bytes: &mut [],
+                },
+                Some(geo::Plane {
+                    width,
+                    height,
+                    format: desc.format,
+                    bytes: depth,
+                }),
+                None,
+            )
+            .ok();
+        }
+        if (shader.textured() && (src == 0 || [p.color, p.depth, p.stencil].contains(&src)))
             || p.color == p.depth
             || p.color == p.stencil
         {
             return None;
         }
-        let source = self.plane_2d(src)?;
+        let source = if shader.textured() {
+            Some(self.plane_2d(src)?)
+        } else {
+            None
+        };
         let color = self.ensure_ui_plane(p.color)?;
         let depth = if p.depth != 0 {
             Some(self.ensure_ui_plane(p.depth)?)
@@ -166,9 +207,10 @@ impl Store {
         let before =
             (crate::metal::ui_probe::take(5, 6) && c.len() <= 16 * 1024 * 1024).then(|| c.clone());
         let result = (|| {
-            let levels = if sampler.mip == 0 { 1 } else { source.levels };
+            let levels = source.map_or(0, |d| if sampler.mip == 0 { 1 } else { d.levels });
             let mut mips = Vec::new();
             for level in 0..levels {
+                let source = source?;
                 mips.push(geo::Mip {
                     width: (source.width >> level).max(1) as usize,
                     height: (source.height >> level).max(1) as usize,
@@ -179,7 +221,7 @@ impl Store {
                 vertices,
                 indices,
                 geo::Texture {
-                    format: source.format,
+                    format: source.map_or(0, |d| d.format),
                     mips: &mips,
                 },
                 sampler,

@@ -101,16 +101,20 @@ fn legacy_grow_copies_only_prefix_and_shifted_tail_and_releases_old_long_storage
 
 #[test]
 fn impossible_growth_stops_without_changing_the_string() {
-    let mut m = fixture();
-    m.memory.write_bytes(STR, b"short").unwrap();
-    m.memory.write_bytes(STR + 23, &[5]).unwrap();
-    let old = m.memory.read_bytes(STR, 24).unwrap();
     for args in [
         [STR, 22, u64::MAX, 5, 3, 0, 0], // Capacity overflows.
         [STR, 22, 1, 5, 4, u64::MAX, 0], // Invalid erase span.
         [STR, 22, 1, 5, 5, 0, 72],       // The supplied gap cannot fit.
     ] {
-        assert_eq!(m.call_guest_callback(GROW, &args, &[], 12).unwrap(), 134);
+        // Each invalid operation terminates its guest process.
+        let mut m = fixture();
+        m.memory.write_bytes(STR, b"short").unwrap();
+        m.memory.write_bytes(STR + 23, &[5]).unwrap();
+        let old = m.memory.read_bytes(STR, 24).unwrap();
+        assert!(matches!(
+            m.call_guest_callback(GROW, &args, &[], 12),
+            Err(wineglass_runtime::ExecError::GuestProcessExit { status: 134, .. })
+        ));
         assert_eq!(m.memory.read_bytes(STR, 24).unwrap(), old);
     }
 }

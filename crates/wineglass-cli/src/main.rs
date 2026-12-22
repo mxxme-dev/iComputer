@@ -306,6 +306,12 @@ fn service_main_queue(
             eprintln!("[compatibility] main queue callback: {e}");
         }
     }
+    let storekit = state.lock().unwrap().take_storekit_work();
+    for (imp, args) in storekit {
+        if let Err(e) = machine.call_guest_callback(imp, &args, &[], 12_000_000) {
+            eprintln!("[compatibility] StoreKit request failure callback: {e}");
+        }
+    }
 }
 
 fn capture_guest_frame_if_requested(fw: &Arc<Mutex<wineglass_frameworks::FrameworkState>>) {
@@ -762,6 +768,11 @@ fn run_cmd(args: &[String]) -> ExitCode {
         } else {
             1
         };
+    fw_state.lock().unwrap().main_executable_path = container
+        .as_ref()
+        .and_then(|app| app.files.get("Info.plist"))
+        .and_then(|plist| bundle::info(plist).ok())
+        .map(|(_, exe, _, _)| format!("/app/{exe}"));
     fw_state.lock().unwrap().container = container;
     fw_state.lock().unwrap().network_policy.allow_local_network = allow_local_network;
     fw_state.lock().unwrap().offline = offline;
@@ -887,15 +898,14 @@ fn run_cmd(args: &[String]) -> ExitCode {
         .container
         .as_ref()
         .is_some_and(|c| c.id == "com.mediocre.smashhit");
-    if engine
-        && std::env::var_os("WINEGLASS_ASTC_CACHE").is_some()
+    let crossy_bundle = engine
         && fw_state
             .lock()
             .unwrap()
             .container
             .as_ref()
-            .is_some_and(|c| c.id == "com.hipsterwhale.crossy")
-    {
+            .is_some_and(|c| c.id == "com.hipsterwhale.crossy");
+    if crossy_bundle && std::env::var_os("WINEGLASS_ASTC_CACHE").is_some() {
         if let Some(paths) = directories::ProjectDirs::from("", "Wineglass", "Wineglass") {
             wineglass_frameworks::install_astc_memo(&mut machine, paths.cache_dir());
         }
@@ -1022,6 +1032,13 @@ fn run_cmd(args: &[String]) -> ExitCode {
             }
         }
     }
+    // This bundle loads its global scene asynchronously during the splash.
+    // Yield to ready workers between frames, including during headless playback.
+    let idle_rounds = std::env::var("WINEGLASS_IDLE_WORKER_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(if crossy_bundle { 512 } else { 0 })
+        .min(512);
     let mut display_time = 0.0;
     let mut audio_service = audio.enabled();
     if outcome.is_ok() && fw_state.lock().unwrap().has_active_display_links() {
@@ -1081,6 +1098,12 @@ fn run_cmd(args: &[String]) -> ExitCode {
             }
             let time = f64::from(tick) / 60.0;
             display_time = time;
+            if idle_rounds != 0 {
+                if let Err(error) = machine.service_idle_workers(idle_rounds) {
+                    eprintln!("[compatibility] idle worker: {error}");
+                    return ExitCode::FAILURE;
+                }
+            }
             service_main_queue(&mut machine, &fw_state);
             let callbacks = fw_state.lock().unwrap().next_display_callbacks(time);
             let profile_start = (profile_warmup && !callbacks.is_empty()).then(|| {
@@ -1360,6 +1383,14 @@ fn run_cmd(args: &[String]) -> ExitCode {
                             }
                         }
                         if tick_enabled && !closing {
+                            if idle_rounds != 0 {
+                                if let Err(error) = machine.service_idle_workers(idle_rounds) {
+                                    eprintln!("[compatibility] idle worker: {error}");
+                                    tick_enabled = false;
+                                    display_faulted = true;
+                                    continue;
+                                }
+                            }
                             service_main_queue(&mut machine, &fw_worker);
                         }
                         if tick_enabled && !closing {

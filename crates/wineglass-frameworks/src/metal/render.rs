@@ -299,6 +299,20 @@ mod tests {
     use super::super::{message, Command};
     use super::*;
     #[test]
+    fn unavailable_drawable_fails_the_command_instead_of_reporting_a_new_frame() {
+        let mut g = FrameworkState::new();
+        let mut mem = GuestMemory::new();
+        g.metal.device = Some(g.objc.alloc_object("MTLDevice"));
+        let cmd = g.objc.alloc_object("MTLCommandBuffer");
+        g.metal.commands.insert(cmd, Command::default());
+        let args = [cmd, 0, 0x1234, 0, 0, 0, 0, 0];
+        message(&mut g, "presentDrawable:", args, &mut mem).unwrap();
+        message(&mut g, "commit", args, &mut mem).unwrap();
+        assert_eq!(g.metal.commands[&cmd].status, 5);
+        assert!(g.metal.render.front.is_none());
+    }
+
+    #[test]
     fn copied_attachment_keeps_its_clear_and_present_waits_for_commit() {
         let mut g = FrameworkState::new();
         let mut mem = GuestMemory::new();

@@ -15,7 +15,11 @@ const KERN_TERMINATED: u64 = 37;
 const SYNC_POLICY_FIFO: u32 = 0;
 const SYNC_POLICY_LIFO: u32 = 2;
 const FIRST_SEMAPHORE_NAME: u32 = 0x1000;
-const MAX_SEMAPHORES: usize = 4096;
+// Dispatch semaphores are userspace objects; thousands of simultaneous
+// managed wait handles are legitimate. Keep a generous resource bound
+// without artificially failing an otherwise valid zero-count creation.
+const MAX_SEMAPHORES: usize = 65_536;
+const SEMAPHORE_PRESSURE_THRESHOLD: usize = 4096;
 
 struct DispatchOwners {
     refs: u32,
@@ -31,6 +35,7 @@ struct Semaphore {
 
 pub(super) struct Semaphores {
     next_name: u32,
+    pressure_reported: bool,
     by_name: BTreeMap<u32, Semaphore>,
 }
 
@@ -38,6 +43,7 @@ impl Default for Semaphores {
     fn default() -> Self {
         Self {
             next_name: FIRST_SEMAPHORE_NAME,
+            pressure_reported: false,
             by_name: BTreeMap::new(),
         }
     }
@@ -98,7 +104,22 @@ impl Machine {
                 || sem.next_name == u32::MAX
                 || sem.by_name.len() >= MAX_SEMAPHORES
             {
+                eprintln!(
+                    "[wineglass:semaphore] dispatch creation failed: initial={} live={} next_name={:#x} limit={}",
+                    handle, sem.by_name.len(), sem.next_name, MAX_SEMAPHORES
+                );
                 return 0;
+            }
+            if !sem.pressure_reported
+                && sem.by_name.len() >= SEMAPHORE_PRESSURE_THRESHOLD
+                && std::env::var_os("WINEGLASS_TRACE_THREAD_STARTUP").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+            {
+                sem.pressure_reported = true;
+                eprintln!(
+                    "[wineglass:semaphore] reached {} simultaneous live semaphores; creation continues",
+                    SEMAPHORE_PRESSURE_THRESHOLD
+                );
             }
             let name = sem.next_name;
             sem.next_name += 1;
@@ -291,6 +312,31 @@ mod tests {
                 .unwrap();
             assert!(!m.threads.semaphores.by_name.contains_key(&(sem as u32)));
         }
+    }
+
+    #[test]
+    fn dispatch_supports_more_than_four_thousand_live_wait_handles() {
+        let mut m = machine();
+        let mut handles = Vec::new();
+        for _ in 0..(super::SEMAPHORE_PRESSURE_THRESHOLD + 16) {
+            let sem = m.dispatch_semaphore_call("dispatch_semaphore_create", 0, 0);
+            assert_ne!(sem, 0);
+            handles.push(sem);
+        }
+        assert!(handles.windows(2).all(|pair| pair[0] != pair[1]));
+        let last = *handles.last().unwrap();
+        assert_eq!(
+            m.dispatch_semaphore_call("dispatch_semaphore_signal", last, 0),
+            0
+        );
+        assert_eq!(
+            m.dispatch_semaphore_call("dispatch_semaphore_wait", last, 0),
+            0
+        );
+        for sem in handles {
+            assert_eq!(m.dispatch_object_ref(sem, false), Ok(0));
+        }
+        assert!(m.threads.semaphores.by_name.is_empty());
     }
 
     #[test]

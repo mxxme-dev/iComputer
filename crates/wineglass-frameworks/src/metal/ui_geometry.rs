@@ -768,6 +768,8 @@ fn update_stencil(
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum FragmentOp {
+    ColorLerp,
+    Mesh(super::programs::mesh::Layout, super::programs::mesh::Color),
     Canvas(Fragment),
     Splash,
 }
@@ -777,6 +779,9 @@ impl From<Fragment> for FragmentOp {
     }
 }
 impl FragmentOp {
+    pub(super) fn textured(self) -> bool {
+        !matches!(self, Self::Mesh(..))
+    }
     fn shade(
         self,
         color: [f32; 4],
@@ -785,6 +790,14 @@ impl FragmentOp {
         uniforms: &FragUniforms,
     ) -> Option<[f32; 4]> {
         match self {
+            Self::ColorLerp => Some(std::array::from_fn(|i| {
+                if i == 3 {
+                    return 1.;
+                }
+                let src = super::ui_shader::half(sample[i]);
+                uniforms.clip[0].mul_add(uniforms.add[i] - src, src)
+            })),
+            Self::Mesh(_, op) => Some(op.shade(color, uniforms.add)),
             Self::Canvas(f) => f.shade(color, mask, sample, uniforms),
             Self::Splash => Some(super::sprite_shader::shade(color, sample)),
         }
@@ -805,10 +818,18 @@ pub(super) fn draw(
 ) -> ResultT<()> {
     let fragment = fragment.into();
     let wh = [color.width, color.height];
-    if !ok_dims(wh[0], wh[1]) || !color_fmt(color.format) || !valid_plane(&color, wh) {
+    let depth_only = !fragment.textured()
+        && color.format == 0
+        && color.bytes.is_empty()
+        && state.write_mask == 0
+        && depth.is_some()
+        && stencil.is_none();
+    if !ok_dims(wh[0], wh[1])
+        || (!depth_only && (!color_fmt(color.format) || !valid_plane(&color, wh)))
+    {
         return Err("unsupported Metal UI color target");
     }
-    if !valid_tex(texture, sampler) {
+    if fragment.textured() && !valid_tex(texture, sampler) {
         return Err("unsupported Metal UI sampled format, mips or sampler");
     }
     let b = state.blend;
@@ -845,7 +866,11 @@ pub(super) fn draw(
         return Err("Metal UI stencil state requires an attachment");
     }
     let tris = prepare(vertices, indices, state, wh[0], wh[1])?;
-    let tiny_color = tiny_uniform_rgba8(texture, sampler);
+    let tiny_color = if fragment.textured() {
+        tiny_uniform_rgba8(texture, sampler)
+    } else {
+        None
+    };
     let need_deriv = sampler.min != sampler.mag || sampler.mip != 0 && texture.mips.len() > 1;
     for tr in tris {
         let p = tr.v.map(|v| v.xy);
@@ -889,9 +914,25 @@ pub(super) fn draw(
                         [0.; 2]
                     }
                 };
-                let sampled = tiny_sample_at(tiny_color, uv).unwrap_or_else(|| {
-                    sample(texture, sampler, uv, deriv(nx, dax), deriv(ny, day))
-                });
+                let sampled = if matches!(fragment, FragmentOp::ColorLerp) {
+                    let m = texture.mips[0];
+                    let i = (uv[0] as f32 * uniforms.clip[1]) as usize;
+                    let j = (uv[1] as f32 * uniforms.clip[2]) as usize;
+                    if i >= m.width || j >= m.height {
+                        [0.; 4]
+                    } else {
+                        rgba(
+                            texture.format,
+                            &m.bytes[(j * m.width + i) * bytes_per(texture.format)..],
+                        )
+                    }
+                } else if fragment.textured() {
+                    tiny_sample_at(tiny_color, uv).unwrap_or_else(|| {
+                        sample(texture, sampler, uv, deriv(nx, dax), deriv(ny, day))
+                    })
+                } else {
+                    [0.; 4]
+                };
                 let vcolor = std::array::from_fn(|i| a(i) as f32);
                 let vmask = if matches!(fragment, FragmentOp::Canvas(f) if f.mask) {
                     std::array::from_fn(|i| a(6 + i) as f32)
@@ -1357,6 +1398,76 @@ mod tests {
             [0., 0., 0., 1.]
         );
     }
+    #[test]
+    fn fullscreen_color_lerp_reads_exact_texels_and_forces_opaque_alpha() {
+        let mut color = [0; 8];
+        let mut vertices = quad([1.; 4], 1.);
+        for (v, uv) in vertices
+            .iter_mut()
+            .zip([[0., 0.], [1., 0.], [0., 1.], [1., 1.]])
+        {
+            v.uv = uv;
+        }
+        let texels = [252, 0, 0, 0, 0, 252, 0, 20];
+        draw(
+            &vertices,
+            &QUAD,
+            Texture {
+                format: 70,
+                mips: &[Mip {
+                    width: 2,
+                    height: 1,
+                    bytes: &texels,
+                }],
+            },
+            Sampler::default(),
+            Raster::default(),
+            FragmentOp::ColorLerp,
+            &FragUniforms {
+                add: [0., 0., 1., 0.],
+                clip: [0.25, 2., 1., 0.],
+            },
+            plane(2, 1, 70, &mut color),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(color, [189, 0, 64, 255, 0, 189, 64, 255]);
+    }
+
+    #[test]
+    fn untextured_graph_mesh_respects_reversed_depth() {
+        use crate::metal::programs::mesh::{Color, Layout};
+        let mut color = [0; 16];
+        let mut depth = [0; 32];
+        for (z, rgba) in [(0.8, [0., 1., 0., 0.]), (0.25, [1., 0., 0., 1.])] {
+            draw(
+                &quad(rgba, z),
+                &QUAD,
+                Texture {
+                    format: 0,
+                    mips: &[],
+                },
+                Sampler::default(),
+                Raster {
+                    depth_compare: 6,
+                    depth_write: true,
+                    ..Default::default()
+                },
+                FragmentOp::Mesh(Layout::Graph, Color::Opaque),
+                &uniforms(),
+                plane(2, 2, 70, &mut color),
+                Some(plane(2, 2, 260, &mut depth)),
+                None,
+            )
+            .unwrap();
+        }
+        assert_eq!(color.as_slice(), [0, 255, 0, 255].repeat(4));
+        for p in depth.chunks_exact(8) {
+            assert_eq!(f32::from_le_bytes(p[..4].try_into().unwrap()), 0.8);
+        }
+    }
+
     #[test]
     fn depth_stencil_compare_and_discard_preserve_packed_padding() {
         let v = quad([1.; 4], 0.25);

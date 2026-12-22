@@ -133,3 +133,42 @@ fn nsdata_bytes_are_stable_guest_memory_not_object_ids() {
     assert_eq!(f.send(empty, "length", 0, 0), 0);
     assert_eq!(f.send(empty, "bytes", 0, 0), 0);
 }
+
+#[test]
+fn utf8_string_uses_validated_constant_cfstrings_including_empty() {
+    use wineglass_runtime::ResolvedImport;
+    let mut f = Fixture::new();
+    f.registry.set_resolved_imports(&[ResolvedImport {
+        name: "___CFConstantStringClassReference".into(),
+        library: None,
+        stub_addr: 0x20000,
+        known: true,
+    }]);
+    // Match the native callback's constant event and empty argument layout.
+    f.memory.write_bytes(0x10800, b"OnGuestEvent\0").unwrap();
+    f.memory.write_bytes(0x10840, &[0]).unwrap();
+    for (r, ptr, len, isa, flags) in [
+        (0x10100, 0x10800, 12, 0x20000, 0x7c8),
+        (0x10140, 0x10840, 0, 0x20000, 0x7c8),
+        (0x10180, 0x10800, 12, 0x30000, 0x7c8),
+        (0x101c0, 0x10800, 12, 0x20000, 0x7d0),
+    ] {
+        f.memory.write_u64(r, isa).unwrap();
+        f.memory.write_u64(r + 8, flags).unwrap();
+        f.memory.write_u64(r + 16, ptr).unwrap();
+        f.memory.write_u64(r + 24, len).unwrap();
+    }
+    let ptr = f.send(0x10100, "UTF8String", 0, 0);
+    assert_ne!(ptr, 0);
+    assert_eq!(f.memory.read_cstring(ptr, 64).unwrap(), "OnGuestEvent");
+    assert_eq!(f.send(0x10100, "UTF8String", 0, 0), ptr);
+    let empty = f.send(0x10140, "UTF8String", 0, 0);
+    assert_ne!(empty, 0);
+    assert_eq!(f.memory.read_bytes(empty, 1).unwrap(), [0]);
+    assert_eq!(f.send(0x10180, "UTF8String", 0, 0), 0);
+    assert_eq!(f.send(0x101c0, "UTF8String", 0, 0), 0);
+    assert_eq!(f.send(0x10140, "copy", 0, 0), 0x10140);
+    let data = f.send(0x10140, "dataUsingEncoding:", 4, 0);
+    assert_ne!(data, 0);
+    assert!(f.state.lock().unwrap().data_blobs[&data].is_empty());
+}
