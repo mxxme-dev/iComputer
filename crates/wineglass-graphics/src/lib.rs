@@ -28,3 +28,11 @@ pub use shell::{
 pub const PHONE_WIDTH: f32 = 390.0;
 pub const PHONE_HEIGHT: f32 = 844.0;
 pub mod resident_present;
+
+/// Subscribe while the app is still loading, before the window loop exists.
+#[cfg(windows)]
+pub fn watch_startup_close(cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Option<impl Drop> {
+    log_close_event::subscribe_from_env(move || {
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+    })
+}
