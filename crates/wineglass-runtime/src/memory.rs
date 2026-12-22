@@ -127,10 +127,15 @@ impl GuestMemory {
     /// Split one owned mapping without copying or invalidating either survivor.
     /// The caller preflights ownership and page alignment for its entire range.
     pub(crate) fn release_scratch_pages(&mut self, owner: u64, start: u64, end: u64) {
-        let owner_end = self.scratch_end(owner).expect("preflighted scratch mapping");
+        let owner_end = self
+            .scratch_end(owner)
+            .expect("preflighted scratch mapping");
         assert!(owner <= start && start < end && end <= owner_end);
         assert!(start % PAGE_SIZE == 0 && end % PAGE_SIZE == 0);
-        let idx = self.mapped.binary_search(&(owner, owner_end)).expect("live scratch region");
+        let idx = self
+            .mapped
+            .binary_search(&(owner, owner_end))
+            .expect("live scratch region");
         self.scratch.remove(&owner);
         self.mapped.remove(idx);
         if end < owner_end {

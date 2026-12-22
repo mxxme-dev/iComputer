@@ -10,10 +10,14 @@ fn call(g: &mut FrameworkState, m: &mut GuestMemory, id: u64, sel: &str, args: &
     }
 }
 #[test]
-fn canvas_bridge_obeys_descriptor_offsets_inline_snapshots_and_late_index_writes() { sampled_indexed_fixture(false); }
+fn canvas_bridge_obeys_descriptor_offsets_inline_snapshots_and_late_index_writes() {
+    sampled_indexed_fixture(false);
+}
 #[test]
-fn splash_bridge_uses_swapped_attributes_and_actual_vertex_uniform_layout() { sampled_indexed_fixture(true); }
-fn sampled_indexed_fixture(splash:bool) {
+fn splash_bridge_uses_swapped_attributes_and_actual_vertex_uniform_layout() {
+    sampled_indexed_fixture(true);
+}
+fn sampled_indexed_fixture(splash: bool) {
     let mut g = FrameworkState::new();
     let mut m = GuestMemory::new();
     let dev = g.objc.alloc_object("MTLDevice");
@@ -28,19 +32,30 @@ fn sampled_indexed_fixture(splash:bool) {
     // Shader compiler has separate reflection, specialization and source-matching tests.
     let v = obj(&mut g, "MTLFunction");
     let f = obj(&mut g, "MTLFunction");
-    g.metal
-        .programs
-        .functions
-        .insert(v, ("vert".into(), if splash {Stage::SplashVertex} else {Stage::UiVertex}));
+    g.metal.programs.functions.insert(
+        v,
+        (
+            "vert".into(),
+            if splash {
+                Stage::SplashVertex
+            } else {
+                Stage::UiVertex
+            },
+        ),
+    );
     g.metal.programs.functions.insert(
         f,
         (
             "frag".into(),
-            if splash {Stage::SplashFragment} else {Stage::UiFragment(sh::Fragment {
-                mask: false,
-                cutout: false,
-                premultiply: false,
-            })},
+            if splash {
+                Stage::SplashFragment
+            } else {
+                Stage::UiFragment(sh::Fragment {
+                    mask: false,
+                    cutout: false,
+                    premultiply: false,
+                })
+            },
         ),
     );
     macro_rules! msg{($id:expr,$sel:expr $(,$arg:expr)* $(,)?)=>{call(&mut g,&mut m,$id,$sel,&[$($arg),*])}}
@@ -49,8 +64,12 @@ fn sampled_indexed_fixture(splash:bool) {
     let layouts = msg!(vd, "layouts");
     let stream = msg!(layouts, "objectAtIndexedSubscript:", 8);
     msg!(stream, "setStride:", 24);
-    let attrs=if splash {[(30,0),(29,16),(9,12)]} else {[(30,0),(9,12),(29,16)]};
-    for (i,(fmt,off)) in attrs.into_iter().enumerate(){
+    let attrs = if splash {
+        [(30, 0), (29, 16), (9, 12)]
+    } else {
+        [(30, 0), (9, 12), (29, 16)]
+    };
+    for (i, (fmt, off)) in attrs.into_iter().enumerate() {
         let a = msg!(attribs, "objectAtIndexedSubscript:", i as u64);
         msg!(a, "setFormat:", fmt);
         msg!(a, "setBufferIndex:", 8);
@@ -82,14 +101,21 @@ fn sampled_indexed_fixture(splash:bool) {
     let base = m.allocate_scratch(752).unwrap();
     let zero = [0; 752];
     let one = 1f32.to_bits();
-    let slots:&[(u64,u64)]=if splash {&[(0,64),(1,752),(2,16)]} else {&[(0,56),(1,112),(2,64),(3,336)]};
-    for &(slot,len) in slots {
+    let slots: &[(u64, u64)] = if splash {
+        &[(0, 64), (1, 752), (2, 16)]
+    } else {
+        &[(0, 56), (1, 112), (2, 64), (3, 336)]
+    };
+    for &(slot, len) in slots {
         m.write_bytes(base, &zero).unwrap();
-        let ones:&[u64]=match (splash,slot) {
-            (true,0)=>&[0,20,40,60], (true,1)=>&[0,20,40,60,720,724,728,732,736,740],
-            (true,2)=>&[0,4,8,12],
-            (false,0)=>&[0,4,8,12,32,36], (false,1)=>&[96,100],
-            (false,2)=>&[0,20,40,60], _=>&[80,100,272,292,312,332],
+        let ones: &[u64] = match (splash, slot) {
+            (true, 0) => &[0, 20, 40, 60],
+            (true, 1) => &[0, 20, 40, 60, 720, 724, 728, 732, 736, 740],
+            (true, 2) => &[0, 4, 8, 12],
+            (false, 0) => &[0, 4, 8, 12, 32, 36],
+            (false, 1) => &[96, 100],
+            (false, 2) => &[0, 20, 40, 60],
+            _ => &[80, 100, 272, 292, 312, 332],
         };
         for &off in ones {
             m.write_u32(base + off, one).unwrap()
@@ -97,8 +123,16 @@ fn sampled_indexed_fixture(splash:bool) {
         msg!(e, "setVertexBytes:length:atIndex:", base, len, slot);
     }
     m.write_bytes(base, &zero).unwrap();
-    if splash {m.write_u32(base,1.25f32.to_bits()).unwrap(); }
-    msg!(e, "setFragmentBytes:length:atIndex:", base, if splash {8} else {16}, 0);
+    if splash {
+        m.write_u32(base, 1.25f32.to_bits()).unwrap();
+    }
+    msg!(
+        e,
+        "setFragmentBytes:length:atIndex:",
+        base,
+        if splash { 8 } else { 16 },
+        0
+    );
     let vb = msg!(dev, "newBufferWithLength:options:", 104, 0);
     let vp = msg!(vb, "contents");
     for (i, (x, y)) in [(-1f32, -1f32), (1., -1.), (-1., 1.), (1., 1.)]

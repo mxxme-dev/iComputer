@@ -327,16 +327,38 @@ pub fn load(macho: &MachO, file_bytes: &[u8], mut stubs: StubRegistry) -> Result
     }
     // Each mapped Mach-O image has its own image-relative compact tables.
     // A linked engine may supply a second __TEXT; never mix the two.
-    for seg in macho.segments.iter().filter(|s| s.name == "__TEXT" && s.initprot & 4 != 0) {
-        let Some(end) = seg.vmaddr.checked_add(seg.vmsize) else { continue };
-        let within = |s: &&wineglass_macho::Section| s.segname == "__TEXT" &&
-            s.addr >= seg.vmaddr && s.size != 0 && s.addr.checked_add(s.size).is_some_and(|e| e <= end);
-        let interval = |s: &wineglass_macho::Section| s.addr..s.addr+s.size;
-        let section = |name: &str| macho.sections.iter().filter(within).find(|s| s.name==name).map(interval);
+    for seg in macho
+        .segments
+        .iter()
+        .filter(|s| s.name == "__TEXT" && s.initprot & 4 != 0)
+    {
+        let Some(end) = seg.vmaddr.checked_add(seg.vmsize) else {
+            continue;
+        };
+        let within = |s: &&wineglass_macho::Section| {
+            s.segname == "__TEXT"
+                && s.addr >= seg.vmaddr
+                && s.size != 0
+                && s.addr.checked_add(s.size).is_some_and(|e| e <= end)
+        };
+        let interval = |s: &wineglass_macho::Section| s.addr..s.addr + s.size;
+        let section = |name: &str| {
+            macho
+                .sections
+                .iter()
+                .filter(within)
+                .find(|s| s.name == name)
+                .map(interval)
+        };
         if let (Some(info), Some(lsda)) = (section("__unwind_info"), section("__gcc_except_tab")) {
-            let code = macho.sections.iter().filter(within)
-                .filter(|s| s.flags & 0x8000_0000 != 0 || s.flags & 0x400 != 0).map(interval).collect();
-            machine.register_cxx_unwind_image(seg.vmaddr,code,info,lsda);
+            let code = macho
+                .sections
+                .iter()
+                .filter(within)
+                .filter(|s| s.flags & 0x8000_0000 != 0 || s.flags & 0x400 != 0)
+                .map(interval)
+                .collect();
+            machine.register_cxx_unwind_image(seg.vmaddr, code, info, lsda);
         }
     }
     tlv::configure(macho, &mut machine, bootstrap)?;
@@ -362,7 +384,8 @@ pub fn initialize(
                 let base = macho
                     .segments
                     .iter()
-                    .filter(|seg| seg.name == "__TEXT" && seg.vmaddr<=section.addr).max_by_key(|seg|seg.vmaddr)
+                    .filter(|seg| seg.name == "__TEXT" && seg.vmaddr <= section.addr)
+                    .max_by_key(|seg| seg.vmaddr)
                     .map_or(0, |seg| seg.vmaddr);
                 base.wrapping_add(machine.memory.read_u32(slot)? as u64)
             } else {
@@ -465,24 +488,24 @@ mod tests {
     }
 
     #[test]
-    fn embedded_initializers_are_relative_to_their_own_text(){
-        let data=fixture();
-        let mut macho=parse(&data).unwrap();
-        let mut m=load(&macho,&data,StubRegistry::with_builtins()).unwrap();
-        let mut text=macho.segment_by_name("__TEXT").unwrap().clone();
-        let base=0x1_2000_0000;
-        text.vmaddr=base;
+    fn embedded_initializers_are_relative_to_their_own_text() {
+        let data = fixture();
+        let mut macho = parse(&data).unwrap();
+        let mut m = load(&macho, &data, StubRegistry::with_builtins()).unwrap();
+        let mut text = macho.segment_by_name("__TEXT").unwrap().clone();
+        let base = 0x1_2000_0000;
+        text.vmaddr = base;
         macho.segments.push(text);
-        let mut init=macho.sections[0].clone();
-        init.flags=0x16;
-        init.addr=base+64;
-        init.size=4;
-        macho.sections=vec![init];
-        m.memory.map_region(base,4096);
-        m.memory.write_u32(base+64,128).unwrap();
-        m.memory.write_u32(base+128,0xd65f03c0).unwrap();
-        initialize(&macho,&mut m).unwrap();
-        assert_eq!(m.steps,1);
+        let mut init = macho.sections[0].clone();
+        init.flags = 0x16;
+        init.addr = base + 64;
+        init.size = 4;
+        macho.sections = vec![init];
+        m.memory.map_region(base, 4096);
+        m.memory.write_u32(base + 64, 128).unwrap();
+        m.memory.write_u32(base + 128, 0xd65f03c0).unwrap();
+        initialize(&macho, &mut m).unwrap();
+        assert_eq!(m.steps, 1);
     }
 
     #[test]

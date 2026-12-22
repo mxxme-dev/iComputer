@@ -166,15 +166,17 @@ impl Draw {
         buffers: &HashMap<u64, (u64, u64)>,
         mem: &GuestMemory,
     ) -> bool {
-        let probe=crate::metal::ui_probe::take(6,12);
+        let probe = crate::metal::ui_probe::take(6, 12);
         if probe {
-            let pass=self.enc.pass;
-            let ids=pass.map(|p|[p.color,p.depth,p.stencil]);
-            let planes=ids.map(|ar|ar.map(|id|store.summary(id)));
+            let pass = self.enc.pass;
+            let ids = pass.map(|p| [p.color, p.depth, p.stencil]);
+            let planes = ids.map(|ar| ar.map(|id| store.summary(id)));
             eprintln!("[ui-trace] execute geometry count={} mode={} indexed={} sampled={:?} pass_planes={planes:?} expected_format=[{},{},{}]",self.primitive.count,self.primitive.mode,self.primitive.indices.is_some(),store.summary(self.enc.src),self.pipeline.color.format,self.pipeline.depth,self.pipeline.stencil);
         }
         let ok = self.execute_checked(store, buffers, mem).is_some();
-        if probe {eprintln!("[ui-trace] execute result={ok}");}
+        if probe {
+            eprintln!("[ui-trace] execute result={ok}");
+        }
         if !ok && std::env::var_os("WINEGLASS_METAL_TRACE").is_some() {
             static FAIL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let n = FAIL
@@ -207,20 +209,38 @@ impl Draw {
             Canvas(sh::VertexUniforms),
             Splash(crate::metal::sprite_shader::SpriteUniforms),
         }
-        let fs=self.pipeline.shader;
-        let mut sampler=self.sampler;
-        let f0=self.enc.f.get(&0)?;
-        let (vu,fu)=match fs {
+        let fs = self.pipeline.shader;
+        let mut sampler = self.sampler;
+        let f0 = self.enc.f.get(&0)?;
+        let (vu, fu) = match fs {
             geo::FragmentOp::Canvas(f) => (
-                BoundVertex::Canvas(sh::VertexUniforms::read(&vs(0,56)?, &vs(1,112)?, &vs(2,64)?, &vs(3,336)?)?),
-                f.uniforms(&f0.read(buffers,mem,0,if f.mask {32} else {16})?)?,
+                BoundVertex::Canvas(sh::VertexUniforms::read(
+                    &vs(0, 56)?,
+                    &vs(1, 112)?,
+                    &vs(2, 64)?,
+                    &vs(3, 336)?,
+                )?),
+                f.uniforms(&f0.read(buffers, mem, 0, if f.mask { 32 } else { 16 })?)?,
             ),
             geo::FragmentOp::Splash => {
-                let v=crate::metal::sprite_shader::SpriteUniforms::read(&vs(0,64)?,&vs(1,752)?,&vs(2,16)?)?;
-                sampler.lod_bias += crate::metal::sprite_shader::bias(&f0.read(buffers,mem,0,8)?)?;
-                if !sampler.lod_bias.is_finite(){return None;}
+                let v = crate::metal::sprite_shader::SpriteUniforms::read(
+                    &vs(0, 64)?,
+                    &vs(1, 752)?,
+                    &vs(2, 16)?,
+                )?;
+                sampler.lod_bias +=
+                    crate::metal::sprite_shader::bias(&f0.read(buffers, mem, 0, 8)?)?;
+                if !sampler.lod_bias.is_finite() {
+                    return None;
+                }
                 // The exact splash fragment does not read canvas uniforms.
-                (BoundVertex::Splash(v),sh::FragUniforms{add:[0.;4],clip:[0.;4]})
+                (
+                    BoundVertex::Splash(v),
+                    sh::FragUniforms {
+                        add: [0.; 4],
+                        clip: [0.; 4],
+                    },
+                )
             }
         };
         let pr = self.primitive;
@@ -279,11 +299,17 @@ impl Draw {
             let index = if let Some(&v) = unique.get(&n) {
                 v
             } else {
-                let [a0,a1,a2] = self.pipeline.attrs;
+                let [a0, a1, a2] = self.pipeline.attrs;
                 let read = |attr| fetch(attr, n, &self.enc.v, buffers, mem);
-                let vertex=match &vu {
-                    BoundVertex::Canvas(v) => {let uv=read(a2)?; v.shade(read(a0)?,read(a1)?,[uv[0],uv[1]])},
-                    BoundVertex::Splash(v) => {let uv=read(a1)?; v.shade(read(a0)?,read(a2)?,[uv[0],uv[1]])},
+                let vertex = match &vu {
+                    BoundVertex::Canvas(v) => {
+                        let uv = read(a2)?;
+                        v.shade(read(a0)?, read(a1)?, [uv[0], uv[1]])
+                    }
+                    BoundVertex::Splash(v) => {
+                        let uv = read(a1)?;
+                        v.shade(read(a0)?, read(a2)?, [uv[0], uv[1]])
+                    }
                 };
                 let v = u32::try_from(vertices.len()).ok()?;
                 vertices.push(vertex);
@@ -310,9 +336,19 @@ impl Draw {
             }
             out
         };
-        if crate::metal::ui_probe::take(4,8) {
-            let inside=vertices.iter().filter(|v|{let [x,y,z,w]=v.pos; w>0. && x.abs()<=w && y.abs()<=w && z>=0. && z<=w}).count();
-            let alpha=vertices.iter().fold([f32::INFINITY,f32::NEG_INFINITY],|a,v|[a[0].min(v.color[3]),a[1].max(v.color[3])]);
+        if crate::metal::ui_probe::take(4, 8) {
+            let inside = vertices
+                .iter()
+                .filter(|v| {
+                    let [x, y, z, w] = v.pos;
+                    w > 0. && x.abs() <= w && y.abs() <= w && z >= 0. && z <= w
+                })
+                .count();
+            let alpha = vertices
+                .iter()
+                .fold([f32::INFINITY, f32::NEG_INFINITY], |a, v| {
+                    [a[0].min(v.color[3]), a[1].max(v.color[3])]
+                });
             eprintln!("[ui-trace] evaluated vertices={} vertices_in_clip={inside} alpha_minmax={alpha:?} triangles={} sampler={sampler:?} raster={:?}",vertices.len(),triangles.len()/3,self.enc.state);
         }
         store.ui_draw(
@@ -364,31 +400,42 @@ pub(super) fn send(
                 | "newRenderPipelineStateWithDescriptor:options:reflection:error:"
         )
     {
-        let pd=p.descriptors.get(&a);
-        let stages=pd.map(|x|x.functions.map(|id|p.functions.get(&id).map(|p|p.1)));
-        let relevant=stages.is_some_and(|x|x.into_iter().flatten().any(|stage|stage.ui_trace_bit()!=0));
-        let probe=relevant && crate::metal::ui_probe::take(1,32);
+        let pd = p.descriptors.get(&a);
+        let stages = pd.map(|x| x.functions.map(|id| p.functions.get(&id).map(|p| p.1)));
+        let relevant = stages.is_some_and(|x| {
+            x.into_iter()
+                .flatten()
+                .any(|stage| stage.ui_trace_bit() != 0)
+        });
+        let probe = relevant && crate::metal::ui_probe::take(1, 32);
         if probe {
-            let prop=p.ui.props.pipe.get(&a).copied().unwrap_or_default();
-            let colors=pd.and_then(|x|p.arrays.get(&x.colors)).map(|ar|ar.map(|id|p.attachments.get(&id).map(|s|s.format)));
+            let prop = p.ui.props.pipe.get(&a).copied().unwrap_or_default();
+            let colors = pd
+                .and_then(|x| p.arrays.get(&x.colors))
+                .map(|ar| ar.map(|id| p.attachments.get(&id).map(|s| s.format)));
             eprintln!("[ui-trace] PSO request desc={a:#x} stages={stages:?} color_formats={colors:?} desc_state={prop:?} attr_rows(format/offset/slot,step/rate/stride)={:?}",p.ui.props.probe_rows(prop.vd));
         }
         let d = pd?;
         let v = p.functions.get(&d.functions[0])?.1;
         let fs = p.functions.get(&d.functions[1])?.1;
-        let shader=match (v,fs) {
-            (Stage::UiVertex,Stage::UiFragment(f))=>geo::FragmentOp::Canvas(f),
-            (Stage::SplashVertex,Stage::SplashFragment)=>geo::FragmentOp::Splash,
-            (Stage::UiVertex|Stage::SplashVertex,_)|(_,Stage::UiFragment(_)|Stage::SplashFragment)=>return ret(0),
-            _=>return None,
+        let shader = match (v, fs) {
+            (Stage::UiVertex, Stage::UiFragment(f)) => geo::FragmentOp::Canvas(f),
+            (Stage::SplashVertex, Stage::SplashFragment) => geo::FragmentOp::Splash,
+            (Stage::UiVertex | Stage::SplashVertex, _)
+            | (_, Stage::UiFragment(_) | Stage::SplashFragment) => return ret(0),
+            _ => return None,
         };
         let prop = p.ui.props.pipe.get(&a).copied().unwrap_or_default();
         let Some(color_ids) = p.arrays.get(&d.colors) else {
-            if probe {eprintln!("[ui-trace] PSO reject: missing color descriptor array");}
+            if probe {
+                eprintln!("[ui-trace] PSO reject: missing color descriptor array");
+            }
             return ret(0);
         };
         let Some(color) = p.attachments.get(&color_ids[0]).copied() else {
-            if probe {eprintln!("[ui-trace] PSO reject: missing first color descriptor");}
+            if probe {
+                eprintln!("[ui-trace] PSO reject: missing first color descriptor");
+            }
             return ret(0);
         };
         if !matches!(color.format, 70 | 71 | 80 | 81 | 92)
@@ -404,19 +451,39 @@ pub(super) fn send(
             || (sel.contains("options:") && (b != 0 || c != 0))
         {
             if probe {
-                let failures=[
-                    (!matches!(color.format,70|71|80|81|92),"color_format"),
-                    (color_ids[1..].iter().any(|id|p.attachments.get(id).is_some_and(|x|x.format!=0)),"extra_color_targets"),
-                    (prop.samples!=1,"sample_count"),(prop.a2c,"alpha_to_coverage"),(prop.a2one,"alpha_to_one"),
-                    (!prop.raster,"rasterization_disabled"),(!matches!(prop.topology,0|3),"topology"),
-                    (prop.unsupported,"unmodeled_descriptor_setter"),(sel.contains("options:")&&(b!=0||c!=0),"reflection/options"),
-                ].into_iter().filter_map(|(bad,reason)|bad.then_some(reason)).collect::<Vec<_>>();
+                let failures = [
+                    (
+                        !matches!(color.format, 70 | 71 | 80 | 81 | 92),
+                        "color_format",
+                    ),
+                    (
+                        color_ids[1..]
+                            .iter()
+                            .any(|id| p.attachments.get(id).is_some_and(|x| x.format != 0)),
+                        "extra_color_targets",
+                    ),
+                    (prop.samples != 1, "sample_count"),
+                    (prop.a2c, "alpha_to_coverage"),
+                    (prop.a2one, "alpha_to_one"),
+                    (!prop.raster, "rasterization_disabled"),
+                    (!matches!(prop.topology, 0 | 3), "topology"),
+                    (prop.unsupported, "unmodeled_descriptor_setter"),
+                    (
+                        sel.contains("options:") && (b != 0 || c != 0),
+                        "reflection/options",
+                    ),
+                ]
+                .into_iter()
+                .filter_map(|(bad, reason)| bad.then_some(reason))
+                .collect::<Vec<_>>();
                 eprintln!("[ui-trace] PSO reject: {failures:?} color={color:?}");
             }
             return ret(0);
         }
         let Some(attrs) = p.ui.props.attributes(prop.vd) else {
-            if probe {eprintln!("[ui-trace] PSO reject: missing/incompatible attribute layout");}
+            if probe {
+                eprintln!("[ui-trace] PSO reject: missing/incompatible attribute layout");
+            }
             return ret(0);
         };
         let mut blend =
@@ -438,7 +505,9 @@ pub(super) fn send(
                 stencil: prop.stencil,
             },
         );
-        if probe { eprintln!("[ui-trace] PSO accepted id={obj:#x} format={} attributes={attrs:?} blend={blend:?}",color.format); }
+        if probe {
+            eprintln!("[ui-trace] PSO accepted id={obj:#x} format={} attributes={attrs:?} blend={blend:?}",color.format);
+        }
         return ret(obj);
     }
     let enc = p.ui.enc.get_mut(&id)?;
@@ -565,7 +634,7 @@ pub(super) fn send(
             observe = true
         }
         s if s.starts_with("draw") => {
-            if p.ui.psos.contains_key(&enc.pipeline) && crate::metal::ui_probe::take(3,12){
+            if p.ui.psos.contains_key(&enc.pipeline) && crate::metal::ui_probe::take(3, 12) {
                 eprintln!("[ui-trace] draw request selector={s} pso={:#x} bound_texture={:#x} sampler={:#x} modeled_sampler={} depth_state={:#x} pass={:?} vb_slots={:?} fb_slots={:?} unknown_state={} bias={:?} fill={} clip={}",enc.pipeline,enc.src,enc.sampler,p.ui.props.samplers.contains_key(&enc.sampler),enc.depth,enc.pass,enc.v.keys(),enc.f.keys(),enc.unsupported,enc.bias,enc.fill,enc.depth_clip);
             }
             let pipeline = p.ui.psos.get(&enc.pipeline)?.clone();
@@ -622,7 +691,9 @@ pub(super) fn send(
         }
         // Never unknowingly render an unmodeled resource, viewport array, tile, or sample state.
         s if s.starts_with("set") && s != "setLabel:" => {
-            if crate::metal::ui_probe::take(7,12){eprintln!("[ui-trace] unmodeled encoder setter: {s}");}
+            if crate::metal::ui_probe::take(7, 12) {
+                eprintln!("[ui-trace] unmodeled encoder setter: {s}");
+            }
             enc.unsupported = true;
             return None;
         }

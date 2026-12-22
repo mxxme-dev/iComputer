@@ -337,7 +337,9 @@ impl ObjcRuntime {
     /// Correct the root of a class provisionally registered by the metadata bridge.
     /// The caller must own the placeholder; preserve the class handle and its methods.
     pub fn resolve_placeholder_parent(&mut self, handle: u64, parent: &str) -> bool {
-        let Some(name) = self.handle_to_class.get(&handle) else { return false };
+        let Some(name) = self.handle_to_class.get(&handle) else {
+            return false;
+        };
         if !self.has_class(parent) || self.is_subclass_of(parent, name) {
             return false;
         }

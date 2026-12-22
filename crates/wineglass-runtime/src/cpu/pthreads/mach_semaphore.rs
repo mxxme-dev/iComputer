@@ -66,48 +66,71 @@ impl Machine {
             };
         };
         if retain {
-            owners.refs = owners.refs.checked_add(1)
+            owners.refs = owners
+                .refs
+                .checked_add(1)
                 .ok_or(super::ExecError::Pthread("dispatch retain overflow"))?;
         } else if owners.refs > 1 {
             owners.refs -= 1;
         } else {
             // Waiters are stored separately from the available permit count.
             // Like libdispatch, reject final disposal while still in use.
-            if value < owners.initial_value || self.threads.blocked.iter().any(
-                |&(_, wait)| matches!(wait, Wait::Semaphore(port) if port == name)
-            ) {
-                return Err(super::ExecError::Pthread("released dispatch semaphore in use"));
+            if value < owners.initial_value
+                || self
+                    .threads
+                    .blocked
+                    .iter()
+                    .any(|&(_, wait)| matches!(wait, Wait::Semaphore(port) if port == name))
+            {
+                return Err(super::ExecError::Pthread(
+                    "released dispatch semaphore in use",
+                ));
             }
             semaphores.remove(&name);
         }
         Ok(0)
     }
 
-    pub(super) fn dispatch_semaphore_call(&mut self,op:&str,handle:u64,timeout:u64)->u64{
-        let sem=&mut self.threads.semaphores;
-        if op=="dispatch_semaphore_create"{
-            if handle>i32::MAX as u64 || sem.next_name==u32::MAX || sem.by_name.len()>=MAX_SEMAPHORES {return 0;}
-            let name=sem.next_name;
-            sem.next_name+=1;
-            sem.by_name.insert(name, Semaphore {
-                value: handle as i32,
-                lifo: false,
-                owners: Some(DispatchOwners { refs: 1, initial_value: handle as i32 }),
-            });
+    pub(super) fn dispatch_semaphore_call(&mut self, op: &str, handle: u64, timeout: u64) -> u64 {
+        let sem = &mut self.threads.semaphores;
+        if op == "dispatch_semaphore_create" {
+            if handle > i32::MAX as u64
+                || sem.next_name == u32::MAX
+                || sem.by_name.len() >= MAX_SEMAPHORES
+            {
+                return 0;
+            }
+            let name = sem.next_name;
+            sem.next_name += 1;
+            sem.by_name.insert(
+                name,
+                Semaphore {
+                    value: handle as i32,
+                    lifo: false,
+                    owners: Some(DispatchOwners {
+                        refs: 1,
+                        initial_value: handle as i32,
+                    }),
+                },
+            );
             return u64::from(name);
         }
-        let Ok(name) = u32::try_from(handle) else { return 1; };
+        let Ok(name) = u32::try_from(handle) else {
+            return 1;
+        };
         let Some(s) = sem.by_name.get(&name).filter(|s| s.owners.is_some()) else {
             return 1;
         };
-        if op=="dispatch_semaphore_wait" {
+        if op == "dispatch_semaphore_wait" {
             // Finite deadlines currently use a nonblocking try-wait.
-            if timeout!=u64::MAX && s.value==0{return 1;}
-            return self.mach_semaphore_call("semaphore_wait",handle,0,0,0);
+            if timeout != u64::MAX && s.value == 0 {
+                return 1;
+            }
+            return self.mach_semaphore_call("semaphore_wait", handle, 0, 0, 0);
         }
-        let before=self.threads.blocked.len();
-        self.mach_semaphore_call("semaphore_signal",handle,0,0,0);
-        u64::from(self.threads.blocked.len()<before)
+        let before = self.threads.blocked.len();
+        self.mach_semaphore_call("semaphore_signal", handle, 0, 0, 0);
+        u64::from(self.threads.blocked.len() < before)
     }
 
     pub(super) fn mach_semaphore_call(&mut self, op: &str, a: u64, b: u64, c: u64, d: u64) -> u64 {
@@ -224,14 +247,26 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_semaphore_consumes_one_signal(){
-        let mut m=machine();
-        let sem=m.dispatch_semaphore_call("dispatch_semaphore_create",0,0);
-        assert_ne!(sem,0);
-        assert_ne!(m.dispatch_semaphore_call("dispatch_semaphore_wait",sem,0),0);
-        assert_eq!(m.dispatch_semaphore_call("dispatch_semaphore_signal",sem,0),0);
-        assert_eq!(m.dispatch_semaphore_call("dispatch_semaphore_wait",sem,0),0);
-        assert_ne!(m.dispatch_semaphore_call("dispatch_semaphore_wait",sem,0),0);
+    fn dispatch_semaphore_consumes_one_signal() {
+        let mut m = machine();
+        let sem = m.dispatch_semaphore_call("dispatch_semaphore_create", 0, 0);
+        assert_ne!(sem, 0);
+        assert_ne!(
+            m.dispatch_semaphore_call("dispatch_semaphore_wait", sem, 0),
+            0
+        );
+        assert_eq!(
+            m.dispatch_semaphore_call("dispatch_semaphore_signal", sem, 0),
+            0
+        );
+        assert_eq!(
+            m.dispatch_semaphore_call("dispatch_semaphore_wait", sem, 0),
+            0
+        );
+        assert_ne!(
+            m.dispatch_semaphore_call("dispatch_semaphore_wait", sem, 0),
+            0
+        );
     }
 
     #[test]
@@ -240,11 +275,20 @@ mod tests {
         for _ in 0..(super::MAX_SEMAPHORES + 16) {
             let sem = m.dispatch_semaphore_call("dispatch_semaphore_create", 0, 0);
             assert_ne!(sem, 0);
-            m.pthread_call("dispatch_retain", [sem, 0, 0, 0, 0, 0, 0, 0], PC).unwrap();
-            m.pthread_call("dispatch_release", [sem, 0, 0, 0, 0, 0, 0, 0], PC).unwrap();
-            assert_eq!(m.dispatch_semaphore_call("dispatch_semaphore_signal", sem, 0), 0);
-            assert_eq!(m.dispatch_semaphore_call("dispatch_semaphore_wait", sem, 0), 0);
-            m.pthread_call("dispatch_release", [sem, 0, 0, 0, 0, 0, 0, 0], PC).unwrap();
+            m.pthread_call("dispatch_retain", [sem, 0, 0, 0, 0, 0, 0, 0], PC)
+                .unwrap();
+            m.pthread_call("dispatch_release", [sem, 0, 0, 0, 0, 0, 0, 0], PC)
+                .unwrap();
+            assert_eq!(
+                m.dispatch_semaphore_call("dispatch_semaphore_signal", sem, 0),
+                0
+            );
+            assert_eq!(
+                m.dispatch_semaphore_call("dispatch_semaphore_wait", sem, 0),
+                0
+            );
+            m.pthread_call("dispatch_release", [sem, 0, 0, 0, 0, 0, 0, 0], PC)
+                .unwrap();
             assert!(!m.threads.semaphores.by_name.contains_key(&(sem as u32)));
         }
     }
@@ -254,18 +298,33 @@ mod tests {
         let mut m = machine();
         let sem = m.dispatch_semaphore_call("dispatch_semaphore_create", 1, 0);
         assert_ne!(sem, 0);
-        assert_eq!(m.dispatch_semaphore_call("dispatch_semaphore_wait", sem, 0), 0);
+        assert_eq!(
+            m.dispatch_semaphore_call("dispatch_semaphore_wait", sem, 0),
+            0
+        );
         assert!(m.dispatch_object_ref(sem, false).is_err());
-        assert_eq!(m.dispatch_semaphore_call("dispatch_semaphore_signal", sem, 0), 0);
+        assert_eq!(
+            m.dispatch_semaphore_call("dispatch_semaphore_signal", sem, 0),
+            0
+        );
         assert!(m.dispatch_object_ref(sem | (1 << 32), false).is_err());
-        assert_ne!(m.mach_semaphore_call("semaphore_destroy", TASK, sem, 0, 0), 0);
+        assert_ne!(
+            m.mach_semaphore_call("semaphore_destroy", TASK, sem, 0, 0),
+            0
+        );
         assert_eq!(m.dispatch_object_ref(sem, false), Ok(0));
 
-        assert_eq!(m.mach_semaphore_call("semaphore_create", TASK, OUT, 0, 1), 0);
+        assert_eq!(
+            m.mach_semaphore_call("semaphore_create", TASK, OUT, 0, 1),
+            0
+        );
         let port = u64::from(m.memory.read_u32(OUT).unwrap());
         assert!(m.dispatch_object_ref(port, false).is_err());
         assert_eq!(m.mach_semaphore_call("semaphore_wait", port, 0, 0, 0), 0);
-        assert_eq!(m.mach_semaphore_call("semaphore_destroy", TASK, port, 0, 0), 0);
+        assert_eq!(
+            m.mach_semaphore_call("semaphore_destroy", TASK, port, 0, 0),
+            0
+        );
     }
 
     fn machine() -> Machine {

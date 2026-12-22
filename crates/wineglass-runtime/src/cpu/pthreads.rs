@@ -509,12 +509,18 @@ impl Machine {
             op @ ("pthread_get_stackaddr_np" | "pthread_get_stacksize_np") => {
                 let (top, size) = if a == MAIN {
                     self.threads.main_stack
-                } else if let Some(worker) = self.threads.workers.get(&a).filter(|w| w.result.is_none()) {
+                } else if let Some(worker) =
+                    self.threads.workers.get(&a).filter(|w| w.result.is_none())
+                {
                     (worker.stack_top, worker.stack_top - worker.stack)
                 } else {
                     (0, 0)
                 };
-                if op == "pthread_get_stackaddr_np" { top } else { size }
+                if op == "pthread_get_stackaddr_np" {
+                    top
+                } else {
+                    size
+                }
             }
             "pthread_equal" => u64::from(a == b),
             "pthread_threadid_np" => {

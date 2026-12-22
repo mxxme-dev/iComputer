@@ -164,14 +164,17 @@ impl Properties {
         self.vds.insert(result, target);
         result
     }
-    pub(super) fn probe_rows(&self,id:u64) -> [(Option<[u64;3]>,Option<[u64;3]>);3] {
-        let d=self.vds.get(&id);
-        let attrs=d.and_then(|d|self.arrays.get(&d.attrs));
-        let layouts=d.and_then(|d|self.arrays.get(&d.layouts));
+    pub(super) fn probe_rows(&self, id: u64) -> [(Option<[u64; 3]>, Option<[u64; 3]>); 3] {
+        let d = self.vds.get(&id);
+        let attrs = d.and_then(|d| self.arrays.get(&d.attrs));
+        let layouts = d.and_then(|d| self.arrays.get(&d.layouts));
         std::array::from_fn(|i| {
-            let a=attrs.and_then(|v|self.attr.get(&v.1[i])).copied();
-            let l=a.and_then(|p|usize::try_from(p[2]).ok()).and_then(|i|layouts.and_then(|v|v.1.get(i))).and_then(|id|self.layout.get(id));
-            (a,l.map(|x|[x.step,x.rate,x.stride]))
+            let a = attrs.and_then(|v| self.attr.get(&v.1[i])).copied();
+            let l = a
+                .and_then(|p| usize::try_from(p[2]).ok())
+                .and_then(|i| layouts.and_then(|v| v.1.get(i)))
+                .and_then(|id| self.layout.get(id));
+            (a, l.map(|x| [x.step, x.rate, x.stride]))
         })
     }
     pub fn attributes(&self, id: u64) -> Option<[Attribute; 3]> {

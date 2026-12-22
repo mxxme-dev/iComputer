@@ -163,7 +163,8 @@ impl Store {
                 bytes,
             }
         }
-        let before=(crate::metal::ui_probe::take(5,6)&&c.len()<=16*1024*1024).then(||c.clone());
+        let before =
+            (crate::metal::ui_probe::take(5, 6) && c.len() <= 16 * 1024 * 1024).then(|| c.clone());
         let result = (|| {
             let levels = if sampler.mip == 0 { 1 } else { source.levels };
             let mut mips = Vec::new();
@@ -194,8 +195,18 @@ impl Store {
             })
             .ok()
         })();
-        if let Some(old)=before {
-            let count=old.chunks_exact(4).zip(c.chunks_exact(4)).filter(|(a,b)| if color.format==92 {*a!=*b} else {a[..3]!=b[..3]}).count();
+        if let Some(old) = before {
+            let count = old
+                .chunks_exact(4)
+                .zip(c.chunks_exact(4))
+                .filter(|(a, b)| {
+                    if color.format == 92 {
+                        *a != *b
+                    } else {
+                        a[..3] != b[..3]
+                    }
+                })
+                .count();
             eprintln!("[ui-trace] color target tex={:#x} {}x{} format={} changed_rgb_pixels={} raster_ok={}",p.color,color.width,color.height,color.format,count,result.is_some());
         }
         self.planes.insert((p.color, 0, 0), c);

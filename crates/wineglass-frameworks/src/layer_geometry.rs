@@ -25,7 +25,7 @@ struct Geometry {
 }
 
 pub(super) fn register(objc: &mut ObjcRuntime) {
-    objc.register_class("MTLCommandBufferDescriptor",Some("NSObject"),vec![]);
+    objc.register_class("MTLCommandBufferDescriptor", Some("NSObject"), vec![]);
     for name in ["CAMetalLayer", "CAEAGLLayer"] {
         objc.register_class(name, Some("CALayer"), vec![]);
     }

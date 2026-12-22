@@ -517,10 +517,12 @@ struct StartupStepBudget {
 
 impl StartupStepBudget {
     fn remaining(&self, initialized_steps: u64) -> Option<u64> {
-        self.limit.map(|limit| if self.includes_initializers {
-            limit.saturating_sub(initialized_steps)
-        } else {
-            limit
+        self.limit.map(|limit| {
+            if self.includes_initializers {
+                limit.saturating_sub(initialized_steps)
+            } else {
+                limit
+            }
         })
     }
 }
@@ -529,12 +531,16 @@ impl StartupStepBudget {
 // may explicitly opt into the same bounded, synchronous startup used in a
 // visible run. Do not silently lift limits on the audio probe or other runs.
 fn headless_bundle_budget(value: &OsStr) -> Result<StartupStepBudget, &'static str> {
-    let n = value.to_str()
+    let n = value
+        .to_str()
         .filter(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|n| (1..=4_000_000_000).contains(n))
         .ok_or("invalid WINEGLASS_HEADLESS_STARTUP_STEPS: expected decimal 1..=4000000000")?;
-    Ok(StartupStepBudget { limit: Some(n), includes_initializers: true })
+    Ok(StartupStepBudget {
+        limit: Some(n),
+        includes_initializers: true,
+    })
 }
 
 fn initial_guest_step_budget(
@@ -558,7 +564,12 @@ fn initial_guest_step_budget(
                 .ok_or("invalid WINEGLASS_STARTUP_STEP_LIMIT; expected decimal 1..=1500000000")?;
             (limit, true)
         }
-        (true, false) => return Ok(StartupStepBudget { limit: None, includes_initializers: false }),
+        (true, false) => {
+            return Ok(StartupStepBudget {
+                limit: None,
+                includes_initializers: false,
+            })
+        }
         (true, true) => (100_000_000, false),
     };
     Ok(StartupStepBudget {
@@ -716,9 +727,16 @@ fn run_cmd(args: &[String]) -> ExitCode {
         }
     };
 
-    let engine=match container.as_ref().map(|app|bundle::link_engine(&mut macho,&mut data,app)).transpose(){
-        Ok(value)=>value.unwrap_or(false),
-        Err(e)=>{eprintln!("[wineglass:loader] {e:#}");return ExitCode::from(2);}
+    let engine = match container
+        .as_ref()
+        .map(|app| bundle::link_engine(&mut macho, &mut data, app))
+        .transpose()
+    {
+        Ok(value) => value.unwrap_or(false),
+        Err(e) => {
+            eprintln!("[wineglass:loader] {e:#}");
+            return ExitCode::from(2);
+        }
     };
     let fw_state = Arc::new(Mutex::new(wineglass_frameworks::FrameworkState::new()));
     let hidden = container.as_ref().is_some_and(|c| c.hidden);
@@ -830,9 +848,11 @@ fn run_cmd(args: &[String]) -> ExitCode {
             .index_classes(&machine.memory, section.addr, section.size);
     }
     if engine {
-        let mut state=fw_state.lock().unwrap();
-        if let Some(&class)=state.guest_classes.get("UnityFramework"){
-            state.loaded_bundles.insert("/app/Frameworks/UnityFramework.framework".into(),class);
+        let mut state = fw_state.lock().unwrap();
+        if let Some(&class) = state.guest_classes.get("UnityFramework") {
+            state
+                .loaded_bundles
+                .insert("/app/Frameworks/UnityFramework.framework".into(), class);
             eprintln!("[bundle] UnityFramework principal class {class:#x}");
         }
         machine.enable_addressable_workers();
@@ -856,7 +876,11 @@ fn run_cmd(args: &[String]) -> ExitCode {
         std::time::Instant::now()
     });
     // Unity can load scene bundles synchronously inside repaintDisplayLink.
-    let unity_startup = fw_state.lock().unwrap().guest_classes.contains_key("UnityFramework");
+    let unity_startup = fw_state
+        .lock()
+        .unwrap()
+        .guest_classes
+        .contains_key("UnityFramework");
     let glk_startup = fw_state
         .lock()
         .unwrap()
@@ -865,7 +889,12 @@ fn run_cmd(args: &[String]) -> ExitCode {
         .is_some_and(|c| c.id == "com.mediocre.smashhit");
     if engine
         && std::env::var_os("WINEGLASS_ASTC_CACHE").is_some()
-        && fw_state.lock().unwrap().container.as_ref().is_some_and(|c| c.id == "com.hipsterwhale.crossy")
+        && fw_state
+            .lock()
+            .unwrap()
+            .container
+            .as_ref()
+            .is_some_and(|c| c.id == "com.hipsterwhale.crossy")
     {
         if let Some(paths) = directories::ProjectDirs::from("", "Wineglass", "Wineglass") {
             wineglass_frameworks::install_astc_memo(&mut machine, paths.cache_dir());
@@ -885,17 +914,24 @@ fn run_cmd(args: &[String]) -> ExitCode {
     let startup_close = {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let listener = wineglass_graphics::watch_startup_close(cancel.clone());
-        if listener.is_some() { machine.startup_cancel = Some(cancel); }
+        if listener.is_some() {
+            machine.startup_cancel = Some(cancel);
+        }
         listener
     };
-    let outcome = wineglass_loader::initialize(&macho, &mut machine)
-        .and_then(|_| match startup_budget.remaining(machine.steps) {
+    let outcome = wineglass_loader::initialize(&macho, &mut machine).and_then(|_| {
+        match startup_budget.remaining(machine.steps) {
             Some(steps) => machine.run(steps),
             None => machine.run_unlimited(),
-        });
+        }
+    });
     #[cfg(windows)]
     drop(startup_close);
-    if machine.startup_cancel.take().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+    if machine
+        .startup_cancel
+        .take()
+        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    {
         eprintln!("[wineglass:loader] startup cancelled by log window");
         return ExitCode::SUCCESS;
     }
@@ -1259,8 +1295,9 @@ fn run_cmd(args: &[String]) -> ExitCode {
                     _ => None,
                 };
                 // Metal may produce its first drawable only after applicationDidBecomeActive.
-                let frames = (last_draws.is_some() || (unity_startup && fw_state.lock().unwrap().has_active_display_links()))
-                    .then(wineglass_graphics::FrameMailbox::default);
+                let frames = (last_draws.is_some()
+                    || (unity_startup && fw_state.lock().unwrap().has_active_display_links()))
+                .then(wineglass_graphics::FrameMailbox::default);
                 let worker_frames = frames.clone();
                 let shutdown = Arc::new(guest_shutdown::ShutdownSignal::default());
                 let worker_shutdown = shutdown.clone();
@@ -1278,17 +1315,22 @@ fn run_cmd(args: &[String]) -> ExitCode {
                     // Live captures observe the real focused window's guest frame. Use
                     // distinct names and only explicit sequence numbers; no overwrite.
                     let live_captures: Vec<u64> = std::env::var("WINEGLASS_CAPTURE_LIVE_SEQUENCES")
-                        .unwrap_or_default().split(',').filter_map(|s| s.trim().parse().ok())
-                        .take(32).collect();
-                    let live_capture_path = std::env::var_os("WINEGLASS_CAPTURE_FRAME").map(PathBuf::from);
+                        .unwrap_or_default()
+                        .split(',')
+                        .filter_map(|s| s.trim().parse().ok())
+                        .take(32)
+                        .collect();
+                    let live_capture_path =
+                        std::env::var_os("WINEGLASS_CAPTURE_FRAME").map(PathBuf::from);
                     let profile_slow_callbacks = tick_enabled
                         && std::env::var_os("WINEGLASS_GUEST_CALLBACK_PROFILE")
                             .is_some_and(|value| value == "1");
                     if profile_slow_callbacks {
                         machine.set_display_callback_profiling(true);
                     }
-                    let pc_bins = tick_enabled && std::env::var_os("WINEGLASS_CALLBACK_PC_BINS")
-                        .is_some_and(|value| value == "1");
+                    let pc_bins = tick_enabled
+                        && std::env::var_os("WINEGLASS_CALLBACK_PC_BINS")
+                            .is_some_and(|value| value == "1");
                     let mut frame_profiler = if tick_enabled {
                         wineglass_graphics::shell::frame_profile::GuestProfiler::from_env(epoch)
                     } else {
@@ -1438,9 +1480,16 @@ fn run_cmd(args: &[String]) -> ExitCode {
                                                 let seq = frame_sequence + 1;
                                                 if live_captures.contains(&seq) {
                                                     if let Some(base) = &live_capture_path {
-                                                        let stem = base.file_stem().unwrap_or_default().to_string_lossy();
-                                                        capture_guest_frame_at(&fw_worker,
-                                                            base.with_file_name(format!("{stem}-live-{seq}.bmp")));
+                                                        let stem = base
+                                                            .file_stem()
+                                                            .unwrap_or_default()
+                                                            .to_string_lossy();
+                                                        capture_guest_frame_at(
+                                                            &fw_worker,
+                                                            base.with_file_name(format!(
+                                                                "{stem}-live-{seq}.bmp"
+                                                            )),
+                                                        );
                                                     }
                                                 }
                                             } else if frame_sequence % 120 == 0 {
@@ -1991,7 +2040,7 @@ mod startup_budget_tests {
     fn explicit_headless_diagnostic_budget_remains_bounded() {
         let b = super::headless_bundle_budget(OsStr::new("4000000000")).unwrap();
         assert_eq!(b.remaining(2_000_000_000), Some(2_000_000_000));
-        for v in ["0","4000000001","-1","unlimited","1.5",""] {
+        for v in ["0", "4000000001", "-1", "unlimited", "1.5", ""] {
             assert!(super::headless_bundle_budget(OsStr::new(v)).is_err());
         }
     }
@@ -2026,7 +2075,11 @@ mod startup_budget_tests {
                 "unexpectedly accepted {value:?}",
             );
         }
-        for (value, limit) in [("1", 1), ("500000000", 500_000_000), ("1500000000", 1_500_000_000)] {
+        for (value, limit) in [
+            ("1", 1),
+            ("500000000", 500_000_000),
+            ("1500000000", 1_500_000_000),
+        ] {
             let budget =
                 initial_guest_step_budget(true, false, false, None, Some(OsStr::new(value)))
                     .unwrap();
@@ -2064,7 +2117,8 @@ mod startup_budget_tests {
             assert_eq!(
                 initial_guest_step_budget(bundled, headless, false, None, request)
                     .unwrap()
-                    .remaining(8).unwrap(),
+                    .remaining(8)
+                    .unwrap(),
                 want,
             );
         }
@@ -2077,21 +2131,24 @@ mod startup_budget_tests {
         assert_eq!(
             initial_guest_step_budget(true, true, true, probe_request, interactive_request)
                 .unwrap()
-                .remaining(8).unwrap(),
+                .remaining(8)
+                .unwrap(),
             199_999_992,
         );
         for request in [None, Some("0200000000"), Some("200000001"), Some("0")] {
             assert_eq!(
                 initial_guest_step_budget(true, true, true, request, interactive_request)
                     .unwrap()
-                    .remaining(8).unwrap(),
+                    .remaining(8)
+                    .unwrap(),
                 100_000_000,
             );
         }
         assert_eq!(
             initial_guest_step_budget(true, true, false, probe_request, None)
                 .unwrap()
-                .remaining(8).unwrap(),
+                .remaining(8)
+                .unwrap(),
             100_000_000,
         );
         assert_eq!(
@@ -2103,7 +2160,8 @@ mod startup_budget_tests {
         assert_eq!(
             initial_guest_step_budget(false, true, true, probe_request, None)
                 .unwrap()
-                .remaining(8).unwrap(),
+                .remaining(8)
+                .unwrap(),
             10_000_000,
         );
     }

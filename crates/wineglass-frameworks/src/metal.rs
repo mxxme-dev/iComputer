@@ -1,11 +1,11 @@
 //! Synchronous guest-memory Metal buffer operations. No shader support yet.
-mod ui_probe;
-mod sprite_shader;
-mod ui_shader;
 mod programs;
 pub(super) mod render;
+mod sprite_shader;
 mod texture;
 mod ui_geometry;
+mod ui_probe;
+mod ui_shader;
 use wineglass_runtime::stubs::{GuestCallback, GuestCallbackResult};
 
 #[derive(Debug, Clone)]
@@ -112,8 +112,14 @@ enum Blit {
 }
 
 pub(super) use texture::descriptor_2d;
-pub(super) fn indexed_with_base(g:&mut FrameworkState, sel:&str, args:[u64;8],sp:u64,mem:&GuestMemory)->Option<StubOutcome>{
-    programs::ui_bridge::extended(g,sel,args,sp,mem)
+pub(super) fn indexed_with_base(
+    g: &mut FrameworkState,
+    sel: &str,
+    args: [u64; 8],
+    sp: u64,
+    mem: &GuestMemory,
+) -> Option<StubOutcome> {
+    programs::ui_bridge::extended(g, sel, args, sp, mem)
 }
 
 pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
@@ -257,8 +263,12 @@ pub(super) fn message(
                 let enc = g.objc.alloc_object("MTLRenderCommandEncoder");
                 g.metal.encoders.insert(enc, id);
                 let pass = g.metal.render.ui_pass(a);
-                g.metal.programs.begin(enc, g.metal.render.destination(a),pass);
-                if let Some(pass)=pass.filter(|p|p.clear_depth.is_some() || p.clear_stencil.is_some()){
+                g.metal
+                    .programs
+                    .begin(enc, g.metal.render.destination(a), pass);
+                if let Some(pass) =
+                    pass.filter(|p| p.clear_depth.is_some() || p.clear_stencil.is_some())
+                {
                     cmd.work.push(Blit::ClearUiDepthStencil(pass));
                 }
                 for (texture, color) in g.metal.render.clears(a) {
@@ -313,7 +323,9 @@ pub(super) fn message(
                 }
                 let ok = cmd.work.drain(..).all(|op| match op {
                     Blit::ClearUiDepthStencil(pass) => g.metal.textures.clear_ui_ds(pass),
-                    Blit::Canvas(draw) => draw.execute(&mut g.metal.textures, &g.metal.buffers, mem),
+                    Blit::Canvas(draw) => {
+                        draw.execute(&mut g.metal.textures, &g.metal.buffers, mem)
+                    }
                     Blit::Fullscreen(draw) => {
                         draw.execute(&mut g.metal.textures, &g.metal.buffers, mem)
                     }

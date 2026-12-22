@@ -8,8 +8,8 @@ mod fp_environment;
 mod int_bitops;
 #[cfg(test)]
 mod memory_perf_tests;
-mod performance;
 mod pc_bins;
+mod performance;
 mod pthreads;
 mod scalar_fp_route;
 mod scalar_lane;
@@ -19,8 +19,10 @@ pub use tlv::{
     MachoTlvImage, MACHO_TLV_DESCRIPTOR_SIZE, MACHO_TLV_MAX_ALIGNMENT, MACHO_TLV_MAX_DESCRIPTORS,
     MACHO_TLV_MAX_TEMPLATE,
 };
+mod memory_fault_trace;
 mod vector_arithmetic;
 mod vector_compare;
+mod vector_extended;
 mod vector_fp_convert;
 mod vector_fp_minmax;
 mod vector_int_convert;
@@ -33,11 +35,9 @@ mod vector_permute;
 mod vector_reduce;
 mod vector_replicate;
 mod vector_round;
-mod memory_fault_trace;
 mod vector_shift;
 mod vector_table;
 mod vector_widen;
-mod vector_extended;
 
 use crate::memory::{GuestMemory, MemoryError};
 use crate::stubs::{ResolvedImport, StubOutcome, StubRegistry};
@@ -765,7 +765,7 @@ impl Machine {
                     ExecError::Memory(error) => {
                         memory_fault_trace::note(self, pc, lr, &error);
                         ExecError::GuestMemoryFault { pc, lr, error }
-                    },
+                    }
                     other => other,
                 });
             }
@@ -797,7 +797,9 @@ impl Machine {
         let mut iterations = 0u32;
         loop {
             if let Some((started, timeout)) = watchdog {
-                if (iterations % 1024 == 0 || self.threads.main_waiting()) && started.elapsed() >= timeout {
+                if (iterations % 1024 == 0 || self.threads.main_waiting())
+                    && started.elapsed() >= timeout
+                {
                     return Err(ExecError::CallbackDeadline {
                         timeout,
                         pc: self.cpu.pc,
@@ -807,7 +809,11 @@ impl Machine {
             }
             let mut waiting = self.threads.main_waiting();
             if waiting || self.steps >= self.next_thread_slice {
-                if self.startup_cancel.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                if self
+                    .startup_cancel
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                {
                     return Err(ExecError::StartupCancelled);
                 }
                 self.pump_pthreads()?;
@@ -942,9 +948,9 @@ impl Machine {
         let lr = self.cpu.x[30];
         let result = self.step().map_err(|error| match error {
             ExecError::Memory(error) => {
-                        memory_fault_trace::note(self, pc, lr, &error);
-                        ExecError::GuestMemoryFault { pc, lr, error }
-                    },
+                memory_fault_trace::note(self, pc, lr, &error);
+                ExecError::GuestMemoryFault { pc, lr, error }
+            }
             other => other,
         })?;
         if result.is_none()
@@ -1180,15 +1186,22 @@ impl Machine {
                 None if matches!(
                     res.name.as_str(),
                     "__cxa_throw" | "___cxa_throw" | "__cxa_rethrow" | "___cxa_rethrow"
-                ) => {
+                ) =>
+                {
                     let event = if res.name.trim_start_matches('_') == "cxa_rethrow" {
                         crate::crash_summary::Event::Rethrow
                     } else {
                         crate::crash_summary::Event::Throw
                     };
-                    crate::crash_summary::event(event, self.threads.on_main_thread(), call_site,
-                        self.cpu.sp, self.cpu.x[29], |p| self.memory.read_u64(p).ok(),
-                        |p,n| self.memory.is_mapped(p,n));
+                    crate::crash_summary::event(
+                        event,
+                        self.threads.on_main_thread(),
+                        call_site,
+                        self.cpu.sp,
+                        self.cpu.x[29],
+                        |p| self.memory.read_u64(p).ok(),
+                        |p, n| self.memory.is_mapped(p, n),
+                    );
                     // Explicit legacy developer trace. The GUI never enables this
                     // raw stream; its safe crash report above reads no object data.
                     if std::env::var_os("WINEGLASS_TRACE_EXCEPTION").is_some() {
@@ -1196,29 +1209,57 @@ impl Machine {
                         let name = |p| self.memory.read_cstring(p, 160).unwrap_or_default();
                         let obj = read(args[0]);
                         let class = read(obj);
-                        eprintln!("[exception] args={:x?} type={} object={obj:#x} class={}", &args[..3],
-                            name(read(args[1].wrapping_add(8))), name(read(class.wrapping_add(16))));
+                        eprintln!(
+                            "[exception] args={:x?} type={} object={obj:#x} class={}",
+                            &args[..3],
+                            name(read(args[1].wrapping_add(8))),
+                            name(read(class.wrapping_add(16)))
+                        );
                         if name(read(args[1].wrapping_add(8))) == "22Il2CppExceptionWrapper" {
                             for offset in (16..192).step_by(8) {
-                            let msg = read(obj.wrapping_add(offset));
-                            let ty = name(read(read(msg).wrapping_add(16)));
-                            if msg == 0 { continue; }
-                            eprintln!("[exception] +{offset} {msg:#x} {ty:?}");
-                            if ty != "String" {continue;}
-                            let n = self.memory.read_u32(msg.wrapping_add(16)).unwrap_or(0).min(512);
-                            let bytes = self.memory.read_bytes(msg.wrapping_add(20), n as usize * 2).unwrap_or_default();
-                            let units: Vec<_> = bytes.chunks_exact(2).map(|p| u16::from_le_bytes([p[0],p[1]])).collect();
-                            eprintln!("[exception] message={:?}", String::from_utf16_lossy(&units));
+                                let msg = read(obj.wrapping_add(offset));
+                                let ty = name(read(read(msg).wrapping_add(16)));
+                                if msg == 0 {
+                                    continue;
+                                }
+                                eprintln!("[exception] +{offset} {msg:#x} {ty:?}");
+                                if ty != "String" {
+                                    continue;
+                                }
+                                let n = self
+                                    .memory
+                                    .read_u32(msg.wrapping_add(16))
+                                    .unwrap_or(0)
+                                    .min(512);
+                                let bytes = self
+                                    .memory
+                                    .read_bytes(msg.wrapping_add(20), n as usize * 2)
+                                    .unwrap_or_default();
+                                let units: Vec<_> = bytes
+                                    .chunks_exact(2)
+                                    .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                                    .collect();
+                                eprintln!(
+                                    "[exception] message={:?}",
+                                    String::from_utf16_lossy(&units)
+                                );
                             }
                         }
                         let mut fp = self.cpu.x[29];
                         for _ in 0..28 {
-                            if fp == 0 { break; }
-                            eprintln!("[exception] frame {fp:#x} return={:#x}", read(fp.wrapping_add(8)));
+                            if fp == 0 {
+                                break;
+                            }
+                            eprintln!(
+                                "[exception] frame {fp:#x} return={:#x}",
+                                read(fp.wrapping_add(8))
+                            );
                             fp = read(fp);
                         }
                     }
-                    if res.name.trim_start_matches('_')=="cxa_throw" && self.try_primary_throw(args,call_site) {
+                    if res.name.trim_start_matches('_') == "cxa_throw"
+                        && self.try_primary_throw(args, call_site)
+                    {
                         return Ok(None);
                     }
                     return Err(ExecError::UnsupportedExceptionUnwind {
@@ -1227,26 +1268,60 @@ impl Machine {
                     });
                 }
                 None if res.name.trim_start_matches('_') == "cxa_begin_catch" => {
-                    let Some(obj)=self.stubs.cxx_begin(self.threads.current_id(),&mut self.memory,args[0]) else {
-                        return Err(ExecError::UnsupportedExceptionUnwind {symbol:res.name.clone(),call_site})
+                    let Some(obj) =
+                        self.stubs
+                            .cxx_begin(self.threads.current_id(), &mut self.memory, args[0])
+                    else {
+                        return Err(ExecError::UnsupportedExceptionUnwind {
+                            symbol: res.name.clone(),
+                            call_site,
+                        });
                     };
-                    self.cpu.x[0]=obj;self.cpu.pc=call_site;return Ok(None)
+                    self.cpu.x[0] = obj;
+                    self.cpu.pc = call_site;
+                    return Ok(None);
                 }
                 None if res.name.trim_start_matches('_') == "cxa_end_catch" => {
-                    if !self.stubs.cxx_end(self.threads.current_id(),&mut self.memory) {
-                        return Err(ExecError::UnsupportedExceptionUnwind {symbol:res.name.clone(),call_site})
+                    if !self
+                        .stubs
+                        .cxx_end(self.threads.current_id(), &mut self.memory)
+                    {
+                        return Err(ExecError::UnsupportedExceptionUnwind {
+                            symbol: res.name.clone(),
+                            call_site,
+                        });
                     }
-                    self.cpu.pc=call_site;return Ok(None)
+                    self.cpu.pc = call_site;
+                    return Ok(None);
                 }
                 // Refcounts, dependent exceptions, rethrow/resume and foreign
                 // cleanup are NOT equivalent to returning zero from an import.
-                None if matches!(res.name.trim_start_matches('_'),
-                    "Unwind_Resume"|"Unwind_Resume_or_Rethrow"|"Unwind_DeleteException"|"Unwind_RaiseException"|
-                    "cxa_allocate_dependent_exception"|"cxa_free_dependent_exception"|"cxa_init_primary_exception"|
-                    "cxa_current_primary_exception"|"cxa_rethrow_primary_exception"|"cxa_get_globals"|"cxa_get_globals_fast"|
-                    "cxa_increment_exception_refcount"|"cxa_decrement_exception_refcount"|"cxa_get_exception_ptr"|
-                    "cxa_current_exception_type"|"cxa_uncaught_exception"|"cxa_uncaught_exceptions"|"cxa_call_unexpected") => {
-                    return Err(ExecError::UnsupportedExceptionUnwind {symbol:res.name.clone(),call_site})
+                None if matches!(
+                    res.name.trim_start_matches('_'),
+                    "Unwind_Resume"
+                        | "Unwind_Resume_or_Rethrow"
+                        | "Unwind_DeleteException"
+                        | "Unwind_RaiseException"
+                        | "cxa_allocate_dependent_exception"
+                        | "cxa_free_dependent_exception"
+                        | "cxa_init_primary_exception"
+                        | "cxa_current_primary_exception"
+                        | "cxa_rethrow_primary_exception"
+                        | "cxa_get_globals"
+                        | "cxa_get_globals_fast"
+                        | "cxa_increment_exception_refcount"
+                        | "cxa_decrement_exception_refcount"
+                        | "cxa_get_exception_ptr"
+                        | "cxa_current_exception_type"
+                        | "cxa_uncaught_exception"
+                        | "cxa_uncaught_exceptions"
+                        | "cxa_call_unexpected"
+                ) =>
+                {
+                    return Err(ExecError::UnsupportedExceptionUnwind {
+                        symbol: res.name.clone(),
+                        call_site,
+                    })
                 }
                 None if self.auto_stub && !res.known => {
                     let count = self.auto_stub_calls.entry(pc).or_default();
@@ -2208,7 +2283,7 @@ impl Machine {
         }
         // DMB, DSB and ISB SY: guest threads run cooperatively, memory
         // writes are synchronous and code fetches observe invalidations.
-        if matches!(w & 0xffff_f0ff,0xd503_309f|0xd503_30bf) || w==0xd503_3fdf {
+        if matches!(w & 0xffff_f0ff, 0xd503_309f | 0xd503_30bf) || w == 0xd503_3fdf {
             return Ok(());
         }
         // Exclusive operations in the single-threaded guest memory model.
@@ -2613,7 +2688,13 @@ impl Machine {
         if matches!(indexed, 0x0f80_9000 | 0x0f80_1000 | 0x0f80_5000)
             || matches!(
                 vector,
-                0x0e20_d400 | 0x0ea0_d400 | 0x2ea0_d400 | 0x2e20_dc00 | 0x2e20_fc00 | 0x0e20_cc00 | 0x0ea0_cc00
+                0x0e20_d400
+                    | 0x0ea0_d400
+                    | 0x2ea0_d400
+                    | 0x2e20_dc00
+                    | 0x2e20_fc00
+                    | 0x0e20_cc00
+                    | 0x0ea0_cc00
             )
         {
             let rd = (w & 31) as usize;
@@ -3693,12 +3774,12 @@ mod tests {
     }
 
     #[test]
-    fn memory_barriers_retire_without_changing_registers(){
-        let mut m=machine_with_code(&[0xd5033bbf,0xd5033f9f,0xd5033fdf,0xd65f03c0],0x1000);
-        let before=m.cpu.x;
-        assert_eq!(m.try_unobserved_slice(3).unwrap(),3);
-        assert_eq!(m.cpu.x,before);
-        assert_eq!(m.cpu.pc,0x100c);
+    fn memory_barriers_retire_without_changing_registers() {
+        let mut m = machine_with_code(&[0xd5033bbf, 0xd5033f9f, 0xd5033fdf, 0xd65f03c0], 0x1000);
+        let before = m.cpu.x;
+        assert_eq!(m.try_unobserved_slice(3).unwrap(), 3);
+        assert_eq!(m.cpu.x, before);
+        assert_eq!(m.cpu.pc, 0x100c);
     }
     #[test]
     fn native_block_respects_slice_budget() {
@@ -4072,20 +4153,24 @@ mod tests {
         let mut m = machine_with_code(&[0xd65f_03c0], 0x1000);
         m.set_main_stack_bounds(0x9000, 0x3000);
         let mut query = |symbol, thread| {
-            m.pthread_call(symbol, [thread, 0, 0, 0, 0, 0, 0, 0], 0x1000).unwrap();
+            m.pthread_call(symbol, [thread, 0, 0, 0, 0, 0, 0, 0], 0x1000)
+                .unwrap();
             m.cpu.x[0]
         };
         assert_eq!(query("pthread_get_stackaddr_np", 1), 0x9000);
         assert_eq!(query("pthread_get_stacksize_np", 1), 0x3000);
         assert_eq!(query("pthread_get_stackaddr_np", 42), 0);
         m.memory.map_region(0x2000, 4096);
-        m.pthread_call("pthread_create", [0x2000, 0, 0x1000, 0, 0, 0, 0, 0], 0x1000).unwrap();
+        m.pthread_call("pthread_create", [0x2000, 0, 0x1000, 0, 0, 0, 0, 0], 0x1000)
+            .unwrap();
         let id = m.memory.read_u64(0x2000).unwrap();
         assert!(id > 1);
         let args = [id, 0, 0, 0, 0, 0, 0, 0];
-        m.pthread_call("pthread_get_stackaddr_np", args, 0x1000).unwrap();
+        m.pthread_call("pthread_get_stackaddr_np", args, 0x1000)
+            .unwrap();
         let top = m.cpu.x[0];
-        m.pthread_call("pthread_get_stacksize_np", args, 0x1000).unwrap();
+        m.pthread_call("pthread_get_stacksize_np", args, 0x1000)
+            .unwrap();
         let size = m.cpu.x[0];
         assert!(size > 0 && m.memory.is_mapped(top - size, size));
     }
@@ -4102,7 +4187,10 @@ mod tests {
         assert_eq!(base & 7, 0);
         assert_eq!(m.cpu.sp, sp);
         assert_eq!(m.memory.read_u64(base).unwrap(), 1);
-        assert_eq!(m.memory.read_u64(base + 8).unwrap(), m.pthread_errno_address().unwrap());
+        assert_eq!(
+            m.memory.read_u64(base + 8).unwrap(),
+            m.pthread_errno_address().unwrap()
+        );
     }
 
     #[test]
@@ -4253,7 +4341,8 @@ mod tests {
         for (state, expected, result) in [(0, 1, 0), (3, 99, 22), (1, 0, 0), (1, 1, 0)] {
             m.memory.write_u32(0x10100, 99).unwrap();
             let args = [state, 0x10100, 0, 0, 0, 0, 0, 0];
-            m.pthread_call("pthread_setcancelstate", args, 0x10004).unwrap();
+            m.pthread_call("pthread_setcancelstate", args, 0x10004)
+                .unwrap();
             assert_eq!(m.cpu.x[0], result);
             assert_eq!(m.memory.read_u32(0x10100).unwrap(), expected);
         }
@@ -4417,7 +4506,12 @@ mod tests {
         let slot = machine.pthread_tsd_base().unwrap() + key * 8;
         assert_eq!(machine.memory.read_u64(slot).unwrap(), 0x2030);
         machine.memory.write_u64(slot, 0x2040).unwrap();
-        assert_eq!(machine.call_guest_callback(0x5040, &[key], &[], 10_000).unwrap(), 0x2040);
+        assert_eq!(
+            machine
+                .call_guest_callback(0x5040, &[key], &[], 10_000)
+                .unwrap(),
+            0x2040
+        );
         machine.memory.write_u64(slot, 0x2030).unwrap();
         assert_eq!(
             machine
@@ -4510,14 +4604,22 @@ mod tests {
     fn unlimited_startup_observes_cancellation_at_scheduler_boundary() {
         let mut m = machine_with_code(&[0x1400_0000], 0x1000);
         m.next_thread_slice = 8;
-        m.startup_cancel = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
-        assert!(matches!(m.run_unlimited(), Err(ExecError::StartupCancelled)));
+        m.startup_cancel = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )));
+        assert!(matches!(
+            m.run_unlimited(),
+            Err(ExecError::StartupCancelled)
+        ));
         assert_eq!(m.steps, 8);
     }
 
     #[test]
     fn prefetch_does_not_read_guest_memory_or_clobber_the_hint_register() {
-        let mut m = machine_with_code(&[0xf980_0001, 0xf880_0001, 0xf8a2_6801, 0xf940_0001], 0x1000);
+        let mut m = machine_with_code(
+            &[0xf980_0001, 0xf880_0001, 0xf8a2_6801, 0xf940_0001],
+            0x1000,
+        );
         m.cpu.x[0] = 0x7_0000_0027;
         m.cpu.x[1] = 77;
         for _ in 0..3 {

@@ -185,12 +185,16 @@ pub(super) fn instance_message(
 }
 
 impl FrameworkState {
-    pub fn take_main_work(&mut self)->Vec<(ButtonAction,Option<Vec<u8>>)>{
-        let now=std::time::Instant::now();
-        let mut work=Vec::new();
+    pub fn take_main_work(&mut self) -> Vec<(ButtonAction, Option<Vec<u8>>)> {
+        let now = std::time::Instant::now();
+        let mut work = Vec::new();
         for _ in 0..self.pending_main.len() {
-            if let Some((due,call,bytes))=self.pending_main.pop_front(){
-                if due<=now {work.push((call,bytes))} else {self.pending_main.push_back((due,call,bytes))}
+            if let Some((due, call, bytes)) = self.pending_main.pop_front() {
+                if due <= now {
+                    work.push((call, bytes))
+                } else {
+                    self.pending_main.push_back((due, call, bytes))
+                }
             }
         }
         work

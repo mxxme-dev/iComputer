@@ -766,16 +766,27 @@ fn update_stencil(
     }
 }
 
-#[derive(Clone,Copy,Debug)]
-pub(super) enum FragmentOp { Canvas(Fragment), Splash }
+#[derive(Clone, Copy, Debug)]
+pub(super) enum FragmentOp {
+    Canvas(Fragment),
+    Splash,
+}
 impl From<Fragment> for FragmentOp {
-    fn from(f:Fragment)->Self {Self::Canvas(f)}
+    fn from(f: Fragment) -> Self {
+        Self::Canvas(f)
+    }
 }
 impl FragmentOp {
-    fn shade(self,color:[f32;4],mask:[f32;4],sample:[f32;4],uniforms:&FragUniforms) -> Option<[f32;4]> {
+    fn shade(
+        self,
+        color: [f32; 4],
+        mask: [f32; 4],
+        sample: [f32; 4],
+        uniforms: &FragUniforms,
+    ) -> Option<[f32; 4]> {
         match self {
-            Self::Canvas(f)=>f.shade(color,mask,sample,uniforms),
-            Self::Splash=>Some(super::sprite_shader::shade(color,sample)),
+            Self::Canvas(f) => f.shade(color, mask, sample, uniforms),
+            Self::Splash => Some(super::sprite_shader::shade(color, sample)),
         }
     }
 }
@@ -792,7 +803,7 @@ pub(super) fn draw(
     mut depth: Option<Plane<'_>>,
     mut stencil: Option<Plane<'_>>,
 ) -> ResultT<()> {
-    let fragment=fragment.into();
+    let fragment = fragment.into();
     let wh = [color.width, color.height];
     if !ok_dims(wh[0], wh[1]) || !color_fmt(color.format) || !valid_plane(&color, wh) {
         return Err("unsupported Metal UI color target");

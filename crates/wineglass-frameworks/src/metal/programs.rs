@@ -221,7 +221,12 @@ struct Bindings {
     destination: u64,
 }
 impl Programs {
-    pub(super) fn begin(&mut self, encoder: u64, destination: u64, pass: Option<super::render::UiPass>) {
+    pub(super) fn begin(
+        &mut self,
+        encoder: u64,
+        destination: u64,
+        pass: Option<super::render::UiPass>,
+    ) {
         self.ui.begin(encoder, pass);
         self.encoders.insert(
             encoder,
@@ -261,9 +266,14 @@ pub(super) fn send(
             return None;
         };
         let bit = program.1.ui_trace_bit();
-        if bit!=0 {
+        if bit != 0 {
             super::ui_probe::arm();
-            if super::ui_probe::take(8,16){eprintln!("[ui-trace] lowered {:?}; waiting for function, PSO, draw",program.1);}
+            if super::ui_probe::take(8, 16) {
+                eprintln!(
+                    "[ui-trace] lowered {:?}; waiting for function, PSO, draw",
+                    program.1
+                );
+            }
         }
         if bit != 0
             && g.metal.programs.ui_trace_seen & bit == 0
@@ -321,21 +331,24 @@ pub(super) fn send(
             .programs
             .functions
             .get(&id)
-            .is_some_and(|(_, s)| matches!(s,Stage::UiVertex|Stage::SplashVertex))
+            .is_some_and(|(_, s)| matches!(s, Stage::UiVertex | Stage::SplashVertex))
     {
-        let family=usize::from(g.metal.programs.functions[&id].1==Stage::SplashVertex);
-        let k = 2*family+usize::from(sel == "stageInputAttributes");
+        let family = usize::from(g.metal.programs.functions[&id].1 == Stage::SplashVertex);
+        let k = 2 * family + usize::from(sel == "stageInputAttributes");
         let mut array = g.metal.programs.ui_attribute_arrays[k];
         if array == 0 {
             array = g.objc.alloc_object("NSArray");
             let mut ids = Vec::with_capacity(3);
             for i in 0..3 {
-                let attr = g.objc.alloc_object(if k%2 == 0 {
+                let attr = g.objc.alloc_object(if k % 2 == 0 {
                     "MTLVertexAttribute"
                 } else {
                     "MTLAttribute"
                 });
-                g.metal.programs.ui_attribute_indices.insert(attr, family*3+i);
+                g.metal
+                    .programs
+                    .ui_attribute_indices
+                    .insert(attr, family * 3 + i);
                 ids.push(attr);
             }
             g.arrays.insert(array, ids);
@@ -345,9 +358,19 @@ pub(super) fn send(
     }
     if let Some(&i) = g.metal.programs.ui_attribute_indices.get(&id) {
         return match sel {
-            "name" => ret(g.ns_string(["POSITION0", "COLOR0", "TEXCOORD0","POSITION0","TEXCOORD0","COLOR0"][i].into())),
+            "name" => ret(g.ns_string(
+                [
+                    "POSITION0",
+                    "COLOR0",
+                    "TEXCOORD0",
+                    "POSITION0",
+                    "TEXCOORD0",
+                    "COLOR0",
+                ][i]
+                    .into(),
+            )),
             "attributeIndex" => ret((i % 3) as u64),
-            "attributeType" => ret([6, 6, 4,5,4,6][i]), // canvas position/color/UV; splash position/UV/color
+            "attributeType" => ret([6, 6, 4, 5, 4, 6][i]), // canvas position/color/UV; splash position/UV/color
             "isActive" => ret(1),
             "isPatchData" | "isPatchControlPointData" => ret(0),
             _ => None,
@@ -357,14 +380,14 @@ pub(super) fn send(
     if let Some((entry, stage)) = p.libraries.get(&id) {
         return match sel {
             "newFunctionWithName:" | "newFunctionWithName:constantValues:error:" => {
-                let trace=stage.ui_trace_bit()!=0 && super::ui_probe::take(0,24);
+                let trace = stage.ui_trace_bit() != 0 && super::ui_probe::take(0, 24);
                 if trace {
                     eprintln!("[ui-trace] specialize stage={stage:?} selector={sel} entry_matches={} remap={:?}",name.as_ref()==Some(entry),p.ui_remaps.get(&b));
                 }
                 if name.as_ref() != Some(entry) {
                     return ret(0);
                 }
-                if matches!(stage, Stage::UiFragment(_)|Stage::SplashFragment)
+                if matches!(stage, Stage::UiFragment(_) | Stage::SplashFragment)
                     && (sel != "newFunctionWithName:constantValues:error:"
                         || !p.ui_remaps.get(&b).is_some_and(|r| r & 15 == 0))
                 {
@@ -374,7 +397,9 @@ pub(super) fn send(
                 }
                 let obj = g.objc.alloc_object("MTLFunction");
                 p.functions.insert(obj, (entry.clone(), *stage));
-                if trace {eprintln!("[ui-trace] specialized function={obj:#x}");}
+                if trace {
+                    eprintln!("[ui-trace] specialized function={obj:#x}");
+                }
                 ret(obj)
             }
             "device" => ret(g.metal.device?),
@@ -392,8 +417,10 @@ pub(super) fn send(
             _ => None,
         };
     }
-    if let Some(result)=ui_bridge::send(g,sel,args,mem,None){return Some(result)}
-    let p=&mut g.metal.programs;
+    if let Some(result) = ui_bridge::send(g, sel, args, mem, None) {
+        return Some(result);
+    }
+    let p = &mut g.metal.programs;
     if g.objc.object_class(id) == Some("MTLRenderPipelineColorAttachmentDescriptor") {
         let attr = p.attachments.entry(id).or_default();
         return match sel {
@@ -607,8 +634,15 @@ mod tests {
 }
 fn compile(source: &str) -> Option<(String, Stage)> {
     if source.len() <= 8192 && source.contains("xlatMtlMain(") {
-        if let Some(vertex)=super::sprite_shader::classify(source) {
-            return Some(("xlatMtlMain".into(), if vertex {Stage::SplashVertex} else {Stage::SplashFragment}));
+        if let Some(vertex) = super::sprite_shader::classify(source) {
+            return Some((
+                "xlatMtlMain".into(),
+                if vertex {
+                    Stage::SplashVertex
+                } else {
+                    Stage::SplashFragment
+                },
+            ));
         }
     }
     if let Some(ui) = super::ui_shader::classify(source) {

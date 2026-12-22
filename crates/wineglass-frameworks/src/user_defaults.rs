@@ -6,7 +6,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 use wineglass_host::app_storage;
-use wineglass_runtime::{stubs::{StubArgs, StubOutcome}, GuestMemory};
+use wineglass_runtime::{
+    stubs::{StubArgs, StubOutcome},
+    GuestMemory,
+};
 
 const MAX_KEYS: usize = 4096;
 const MAX_FILE: usize = 4 * 1024 * 1024;

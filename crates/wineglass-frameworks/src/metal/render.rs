@@ -1,7 +1,7 @@
 mod ui_pass;
-pub(super) use ui_pass::UiPass;
 use super::{FrameworkState, GuestMemory, HashMap, StubOutcome};
 use std::sync::Arc;
+pub(super) use ui_pass::UiPass;
 use wineglass_graphics::{
     scene::{Draw, Texture, Vertex},
     Rect, SceneNode,
@@ -37,7 +37,18 @@ struct Attachment {
 }
 impl Default for Attachment {
     fn default() -> Self {
-        Self { texture:0, resolve:0, load:0, store:0, level:0, slice:0, plane:0, color:[0;4], depth:1f64.to_bits(), stencil:0 }
+        Self {
+            texture: 0,
+            resolve: 0,
+            load: 0,
+            store: 0,
+            level: 0,
+            slice: 0,
+            plane: 0,
+            color: [0; 4],
+            depth: 1f64.to_bits(),
+            stencil: 0,
+        }
     }
 }
 impl Render {
@@ -80,7 +91,7 @@ impl Render {
         let Some((size, rgba)) = store.rgba(id) else {
             return false;
         };
-        super::ui_probe::presented(drawable,id,size,&rgba);
+        super::ui_probe::presented(drawable, id, size, &rgba);
         let key = (
             layer,
             size[0] as u64,
@@ -146,7 +157,9 @@ pub(crate) fn send(
     fp: [u64; 8],
     _mem: &mut GuestMemory,
 ) -> Option<StubOutcome> {
-    if let Some(result)=super::programs::ui_bridge::fp(g,sel,args,fp){return Some(result)}
+    if let Some(result) = super::programs::ui_bridge::fp(g, sel, args, fp) {
+        return Some(result);
+    }
     let [id, _, a, b, ..] = args;
     let ret = |v| Some(StubOutcome::Return(v));
     let cls = g.objc.object_class(id)?;
@@ -326,7 +339,7 @@ mod tests {
         let Some(SceneNode::Surface { draws, .. }) = g.metal.render.front else {
             panic!("no frame")
         };
-        assert_eq!(draws[0].vertices[2].pos,[1.,1.]);
+        assert_eq!(draws[0].vertices[2].pos, [1., 1.]);
         let pixels = draws[0].cpu_texture().unwrap();
         assert_eq!(pixels.size, [3, 2]);
         assert_eq!(pixels.rgba, [255, 128, 0, 255].repeat(6));
