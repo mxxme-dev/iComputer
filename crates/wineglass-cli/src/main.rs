@@ -4,6 +4,7 @@
 // `--headless`). Terminal output is debug logging only.
 
 mod bundle;
+mod bundle_diagnostics;
 mod frame_capture;
 mod headless_tap;
 mod input_timing;
@@ -277,6 +278,36 @@ fn refill_guest_audio(
     true
 }
 
+fn service_main_queue(
+    machine: &mut wineglass_runtime::Machine,
+    state: &Arc<Mutex<wineglass_frameworks::FrameworkState>>,
+) {
+    let queued = state.lock().unwrap().take_main_work();
+    for (mut call, block) in queued {
+        let mut scratch = None;
+        if let Some(bytes) = block {
+            let Some(ptr) = machine.memory.allocate_scratch(bytes.len() as u64) else {
+                eprintln!("[compatibility] main queue block allocation failed");
+                continue;
+            };
+            if machine.memory.write_bytes(ptr, &bytes).is_err() {
+                machine.memory.release_scratch(ptr);
+                continue;
+            }
+            call.target = ptr;
+            scratch = Some(ptr);
+        }
+        let args = [call.target, call.selector, call.sender];
+        let result = machine.call_guest_callback(call.imp, &args, &[], 12_000_000);
+        if let Some(ptr) = scratch {
+            machine.memory.release_scratch(ptr);
+        }
+        if let Err(e) = result {
+            eprintln!("[compatibility] main queue callback: {e}");
+        }
+    }
+}
+
 fn capture_guest_frame_if_requested(fw: &Arc<Mutex<wineglass_frameworks::FrameworkState>>) {
     capture_guest_frame_with_option(fw, "WINEGLASS_CAPTURE_FRAME");
 }
@@ -352,7 +383,7 @@ USAGE:\n\
   icomputer [App.ipa|App.app]             open picker or launch a bundle\n\
   wineglass doctor\n\
   wineglass inspect <binary>\n\
-  wineglass run <binary|App.app|App.ipa> [--headless] [--allow-local-network]\n\
+  wineglass run <binary|App.app|App.ipa> [--headless] [--allow-local-network] [--debug]\n\
   wineglass run --demo-calculator          native shell calculator preview (not guest code)\n\
 \n\
 COMMANDS:\n\
@@ -476,21 +507,34 @@ fn inspect(path: &str) -> ExitCode {
 }
 
 const HEADLESS_AUDIO_PROBE_STEPS: u64 = 200_000_000;
-const MAX_INTERACTIVE_STARTUP_STEPS: u64 = 500_000_000;
+
+const MAX_INTERACTIVE_STARTUP_STEPS: u64 = 1_500_000_000;
 
 struct StartupStepBudget {
-    limit: u64,
+    limit: Option<u64>,
     includes_initializers: bool,
 }
 
 impl StartupStepBudget {
-    fn remaining(&self, initialized_steps: u64) -> u64 {
-        if self.includes_initializers {
-            self.limit.saturating_sub(initialized_steps)
+    fn remaining(&self, initialized_steps: u64) -> Option<u64> {
+        self.limit.map(|limit| if self.includes_initializers {
+            limit.saturating_sub(initialized_steps)
         } else {
-            self.limit
-        }
+            limit
+        })
     }
+}
+
+// The ordinary headless cap stays deliberately small. A real-game diagnostic
+// may explicitly opt into the same bounded, synchronous startup used in a
+// visible run. Do not silently lift limits on the audio probe or other runs.
+fn headless_bundle_budget(value: &OsStr) -> Result<StartupStepBudget, &'static str> {
+    let n = value.to_str()
+        .filter(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|n| (1..=4_000_000_000).contains(n))
+        .ok_or("invalid WINEGLASS_HEADLESS_STARTUP_STEPS: expected decimal 1..=4000000000")?;
+    Ok(StartupStepBudget { limit: Some(n), includes_initializers: true })
 }
 
 fn initial_guest_step_budget(
@@ -511,14 +555,14 @@ fn initial_guest_step_budget(
                 .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
                 .and_then(|value| value.parse::<u64>().ok())
                 .filter(|&value| (1..=MAX_INTERACTIVE_STARTUP_STEPS).contains(&value))
-                .ok_or("invalid WINEGLASS_STARTUP_STEP_LIMIT; expected decimal 1..=500000000")?;
+                .ok_or("invalid WINEGLASS_STARTUP_STEP_LIMIT; expected decimal 1..=1500000000")?;
             (limit, true)
         }
-        (true, false) => (MAX_INTERACTIVE_STARTUP_STEPS, true),
+        (true, false) => return Ok(StartupStepBudget { limit: None, includes_initializers: false }),
         (true, true) => (100_000_000, false),
     };
     Ok(StartupStepBudget {
-        limit,
+        limit: Some(limit),
         includes_initializers,
     })
 }
@@ -609,7 +653,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
         eprintln!("usage: wineglass run <binary|App.app|App.ipa> [--headless]");
         return ExitCode::from(2);
     };
-    let (data, container) = match bundle::load(&path) {
+    let (mut data, container) = match bundle::load(&path) {
         Ok(input) => input,
         Err(e) => {
             eprintln!("[compatibility] {} blocked: {e:#}", path.display());
@@ -623,7 +667,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
         headless && std::env::var("WINEGLASS_HEADLESS_AUDIO_PROBE").as_deref() == Ok("1");
     let probe_request = std::env::var("WINEGLASS_HEADLESS_AUDIO_PROBE_STEPS").ok();
     let interactive_request = std::env::var_os("WINEGLASS_STARTUP_STEP_LIMIT");
-    let startup_budget = match initial_guest_step_budget(
+    let mut startup_budget = match initial_guest_step_budget(
         bundled,
         headless,
         headless_audio_probe,
@@ -636,7 +680,18 @@ fn run_cmd(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let macho = match wineglass_macho::parse(&data) {
+    if bundled && headless && !headless_audio_probe {
+        if let Some(value) = std::env::var_os("WINEGLASS_HEADLESS_STARTUP_STEPS") {
+            match headless_bundle_budget(&value) {
+                Ok(budget) => startup_budget = budget,
+                Err(error) => {
+                    eprintln!("[wineglass:loader] {error}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+    }
+    let mut macho = match wineglass_macho::parse(&data) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("[wineglass:loader] {e}");
@@ -661,6 +716,10 @@ fn run_cmd(args: &[String]) -> ExitCode {
         }
     };
 
+    let engine=match container.as_ref().map(|app|bundle::link_engine(&mut macho,&mut data,app)).transpose(){
+        Ok(value)=>value.unwrap_or(false),
+        Err(e)=>{eprintln!("[wineglass:loader] {e:#}");return ExitCode::from(2);}
+    };
     let fw_state = Arc::new(Mutex::new(wineglass_frameworks::FrameworkState::new()));
     let hidden = container.as_ref().is_some_and(|c| c.hidden);
     let landscape =
@@ -770,30 +829,48 @@ fn run_cmd(args: &[String]) -> ExitCode {
             .unwrap()
             .index_classes(&machine.memory, section.addr, section.size);
     }
+    if engine {
+        let mut state=fw_state.lock().unwrap();
+        if let Some(&class)=state.guest_classes.get("UnityFramework"){
+            state.loaded_bundles.insert("/app/Frameworks/UnityFramework.framework".into(),class);
+            eprintln!("[bundle] UnityFramework principal class {class:#x}");
+        }
+        machine.enable_addressable_workers();
+    }
     machine.trace = std::env::var_os("WINEGLASS_TRACE").is_some();
     // C++ app startup includes resource indexing after static initialization.
     let startup_started = headless_audio_probe.then(std::time::Instant::now);
     if headless_audio_probe {
         eprintln!(
             "[AudioToolbox:PROBE] guest startup budget={} steps",
-            startup_budget.limit
+            startup_budget.limit.expect("explicit startup budget")
         );
     } else if startup_budget.includes_initializers {
         eprintln!(
             "[wineglass:loader] opted-in startup budget={} steps including initializers",
-            startup_budget.limit
+            startup_budget.limit.expect("explicit startup budget")
         );
     }
     let resource_start = trace_resource_phases.then(|| {
         fw_state.lock().unwrap().begin_resource_phase_profile(true);
         std::time::Instant::now()
     });
+    // Unity can load scene bundles synchronously inside repaintDisplayLink.
+    let unity_startup = fw_state.lock().unwrap().guest_classes.contains_key("UnityFramework");
     let glk_startup = fw_state
         .lock()
         .unwrap()
         .container
         .as_ref()
         .is_some_and(|c| c.id == "com.mediocre.smashhit");
+    if engine
+        && std::env::var_os("WINEGLASS_ASTC_CACHE").is_some()
+        && fw_state.lock().unwrap().container.as_ref().is_some_and(|c| c.id == "com.hipsterwhale.crossy")
+    {
+        if let Some(paths) = directories::ProjectDirs::from("", "Wineglass", "Wineglass") {
+            wineglass_frameworks::install_astc_memo(&mut machine, paths.cache_dir());
+        }
+    }
     let glk_rect = if glk_startup {
         let (w, h) = fw_state.lock().unwrap().screen();
         vec![0., 0., w as f64, h as f64]
@@ -804,8 +881,24 @@ fn run_cmd(args: &[String]) -> ExitCode {
         machine.enable_addressable_workers();
         wineglass_frameworks::accelerate_assets(&mut machine, fw_state.clone());
     }
+    #[cfg(windows)]
+    let startup_close = {
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let listener = wineglass_graphics::watch_startup_close(cancel.clone());
+        if listener.is_some() { machine.startup_cancel = Some(cancel); }
+        listener
+    };
     let outcome = wineglass_loader::initialize(&macho, &mut machine)
-        .and_then(|_| machine.run(startup_budget.remaining(machine.steps)));
+        .and_then(|_| match startup_budget.remaining(machine.steps) {
+            Some(steps) => machine.run(steps),
+            None => machine.run_unlimited(),
+        });
+    #[cfg(windows)]
+    drop(startup_close);
+    if machine.startup_cancel.take().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+        eprintln!("[wineglass:loader] startup cancelled by log window");
+        return ExitCode::SUCCESS;
+    }
     if let Some(started) = resource_start {
         report_guest_resource_phase(&fw_state, "startup", 0, started.elapsed());
     }
@@ -847,11 +940,12 @@ fn run_cmd(args: &[String]) -> ExitCode {
         let load = fw_state.lock().unwrap().storyboard_load.take();
         if let Some(action) = load {
             eprintln!("[wineglass:uikit] loading storyboard view");
-            if let Err(error) = machine.call_guest(
+            if let Err(error) = machine.call_guest_callback_with_budget(
                 action.imp,
                 &[action.target, action.selector],
                 &[],
                 startup_budget.limit,
+                None,
             ) {
                 eprintln!(
                     "[compatibility] launch blocker: viewDidLoad: {error} (pc={:#x})",
@@ -922,6 +1016,12 @@ fn run_cmd(args: &[String]) -> ExitCode {
             .filter_map(|s| s.trim().parse::<u32>().ok())
             .take(32)
             .collect::<Vec<_>>();
+        let profile_warmup = std::env::var_os("WINEGLASS_GUEST_CALLBACK_PROFILE").as_deref()
+            == Some(OsStr::new("1"));
+        if profile_warmup {
+            machine.set_display_callback_profiling(true);
+        }
+        let mut last_reported_batches = 0;
         let mut last_tick = start;
         let mut last_steps = machine.steps;
         for tick in 1..=ticks {
@@ -945,7 +1045,12 @@ fn run_cmd(args: &[String]) -> ExitCode {
             }
             let time = f64::from(tick) / 60.0;
             display_time = time;
+            service_main_queue(&mut machine, &fw_state);
             let callbacks = fw_state.lock().unwrap().next_display_callbacks(time);
+            let profile_start = (profile_warmup && !callbacks.is_empty()).then(|| {
+                machine.begin_display_callback_profile();
+                std::time::Instant::now()
+            });
             let resource_start = (trace_resource_phases && !callbacks.is_empty()).then(|| {
                 fw_state.lock().unwrap().begin_resource_phase_profile(true);
                 std::time::Instant::now()
@@ -958,6 +1063,8 @@ fn run_cmd(args: &[String]) -> ExitCode {
                     &glk_rect,
                     if glk_startup {
                         2_000_000_000
+                    } else if unity_startup {
+                        4_000_000_000
                     } else if headless || visible_warmup.is_some() {
                         192_000_000
                     } else {
@@ -992,6 +1099,11 @@ fn run_cmd(args: &[String]) -> ExitCode {
                     u64::from(tick),
                     started.elapsed(),
                 );
+            }
+            if let Some(started) = profile_start {
+                if let Some(profile) = machine.end_display_callback_profile(started.elapsed()) {
+                    eprintln!("[wineglass:guest-slow-callback] warmup_tick={tick} {profile}");
+                }
             }
             if headless && captures.contains(&tick) {
                 if let Some(path) = std::env::var_os("WINEGLASS_CAPTURE_FRAME").map(PathBuf::from) {
@@ -1059,12 +1171,18 @@ fn run_cmd(args: &[String]) -> ExitCode {
                     }
                 }
             }
-            if fw_state.lock().unwrap().guest_draw_batches() > 0 {
-                eprintln!("[wineglass:graphics] guest has a nonempty frame at display tick {tick}");
+            let batches = fw_state.lock().unwrap().guest_draw_batches();
+            if batches > 0 {
+                // In Metal even a solid black drawable is submitted as a full-screen
+                // textured quad. Draw count says nothing about visible game content.
+                if batches != last_reported_batches {
+                    eprintln!("[wineglass:graphics] presentation has {batches} draw batches at tick {tick} (pixels not checked)");
+                }
                 if !headless && visible_warmup.is_none() {
                     break;
                 }
             }
+            last_reported_batches = batches;
         }
     }
 
@@ -1140,8 +1258,8 @@ fn run_cmd(args: &[String]) -> ExitCode {
                     wineglass_graphics::SceneNode::Surface { draws, .. } => Some(draws.clone()),
                     _ => None,
                 };
-                let frames = last_draws
-                    .is_some()
+                // Metal may produce its first drawable only after applicationDidBecomeActive.
+                let frames = (last_draws.is_some() || (unity_startup && fw_state.lock().unwrap().has_active_display_links()))
                     .then(wineglass_graphics::FrameMailbox::default);
                 let worker_frames = frames.clone();
                 let shutdown = Arc::new(guest_shutdown::ShutdownSignal::default());
@@ -1157,12 +1275,20 @@ fn run_cmd(args: &[String]) -> ExitCode {
                     let mut last_slow_tick: Option<Instant> = None;
                     let mut touch_stage_timing = input_timing::StageTiming::from_env();
                     let mut frame_sequence = 0u64;
+                    // Live captures observe the real focused window's guest frame. Use
+                    // distinct names and only explicit sequence numbers; no overwrite.
+                    let live_captures: Vec<u64> = std::env::var("WINEGLASS_CAPTURE_LIVE_SEQUENCES")
+                        .unwrap_or_default().split(',').filter_map(|s| s.trim().parse().ok())
+                        .take(32).collect();
+                    let live_capture_path = std::env::var_os("WINEGLASS_CAPTURE_FRAME").map(PathBuf::from);
                     let profile_slow_callbacks = tick_enabled
                         && std::env::var_os("WINEGLASS_GUEST_CALLBACK_PROFILE")
                             .is_some_and(|value| value == "1");
                     if profile_slow_callbacks {
                         machine.set_display_callback_profiling(true);
                     }
+                    let pc_bins = tick_enabled && std::env::var_os("WINEGLASS_CALLBACK_PC_BINS")
+                        .is_some_and(|value| value == "1");
                     let mut frame_profiler = if tick_enabled {
                         wineglass_graphics::shell::frame_profile::GuestProfiler::from_env(epoch)
                     } else {
@@ -1192,6 +1318,9 @@ fn run_cmd(args: &[String]) -> ExitCode {
                             }
                         }
                         if tick_enabled && !closing {
+                            service_main_queue(&mut machine, &fw_worker);
+                        }
+                        if tick_enabled && !closing {
                             let time = display_time + epoch.elapsed().as_secs_f64();
                             let (callbacks, skipped_deadlines) = if frame_profiler.is_some() {
                                 fw_worker
@@ -1212,6 +1341,9 @@ fn run_cmd(args: &[String]) -> ExitCode {
 
                             if needs_frame && profile_slow_callbacks {
                                 machine.begin_display_callback_profile();
+                            }
+                            if needs_frame && pc_bins {
+                                machine.begin_callback_pc_bins();
                             }
                             if needs_frame && trace_resource_phases {
                                 fw_worker
@@ -1239,6 +1371,8 @@ fn run_cmd(args: &[String]) -> ExitCode {
                                         &glk_rect,
                                         if glk_startup {
                                             2_000_000_000
+                                        } else if unity_startup {
+                                            4_000_000_000
                                         } else {
                                             192_000_000
                                         },
@@ -1256,6 +1390,11 @@ fn run_cmd(args: &[String]) -> ExitCode {
                             }
                             if needs_frame {
                                 let elapsed = started.elapsed();
+                                if pc_bins {
+                                    if let Some(line) = machine.finish_callback_pc_bins(elapsed) {
+                                        eprintln!("[wineglass:callback-pc-bins] after_sequence={frame_sequence} {line}");
+                                    }
+                                }
                                 let slow_profile = if profile_slow_callbacks {
                                     machine.end_display_callback_profile(elapsed)
                                 } else {
@@ -1295,6 +1434,18 @@ fn run_cmd(args: &[String]) -> ExitCode {
                                             .as_ref()
                                             .is_some_and(|last| Arc::ptr_eq(last, draws))
                                         {
+                                            if !live_captures.is_empty() {
+                                                let seq = frame_sequence + 1;
+                                                if live_captures.contains(&seq) {
+                                                    if let Some(base) = &live_capture_path {
+                                                        let stem = base.file_stem().unwrap_or_default().to_string_lossy();
+                                                        capture_guest_frame_at(&fw_worker,
+                                                            base.with_file_name(format!("{stem}-live-{seq}.bmp")));
+                                                    }
+                                                }
+                                            } else if frame_sequence % 120 == 0 {
+                                                capture_guest_frame_if_requested(&fw_worker);
+                                            }
                                             last_draws = Some(draws.clone());
                                             frame_sequence = frame_sequence.saturating_add(1);
                                             let produced_at = Instant::now();
@@ -1837,12 +1988,21 @@ mod startup_budget_tests {
     use super::{initial_guest_step_budget, OsStr};
 
     #[test]
+    fn explicit_headless_diagnostic_budget_remains_bounded() {
+        let b = super::headless_bundle_budget(OsStr::new("4000000000")).unwrap();
+        assert_eq!(b.remaining(2_000_000_000), Some(2_000_000_000));
+        for v in ["0","4000000001","-1","unlimited","1.5",""] {
+            assert!(super::headless_bundle_budget(OsStr::new(v)).is_err());
+        }
+    }
+
+    #[test]
     fn interactive_bundle_override_reserves_initializer_steps() {
         let request = Some(OsStr::new("150000000"));
         let budget = initial_guest_step_budget(true, false, false, None, request).unwrap();
-        assert_eq!(budget.remaining(0), 150_000_000);
-        assert_eq!(budget.remaining(8_000_000), 142_000_000);
-        assert_eq!(budget.remaining(150_000_001), 0);
+        assert_eq!(budget.remaining(0).unwrap(), 150_000_000);
+        assert_eq!(budget.remaining(8_000_000).unwrap(), 142_000_000);
+        assert_eq!(budget.remaining(150_000_001).unwrap(), 0);
     }
 
     #[test]
@@ -1850,7 +2010,7 @@ mod startup_budget_tests {
         for value in [
             "",
             "0",
-            "500000001",
+            "1500000001",
             "18446744073709551616",
             " 150000000",
             "150000000 ",
@@ -1866,11 +2026,11 @@ mod startup_budget_tests {
                 "unexpectedly accepted {value:?}",
             );
         }
-        for (value, limit) in [("1", 1), ("500000000", 500_000_000)] {
+        for (value, limit) in [("1", 1), ("500000000", 500_000_000), ("1500000000", 1_500_000_000)] {
             let budget =
                 initial_guest_step_budget(true, false, false, None, Some(OsStr::new(value)))
                     .unwrap();
-            assert_eq!(budget.remaining(0), limit);
+            assert_eq!(budget.remaining(0).unwrap(), limit);
         }
     }
 
@@ -1887,11 +2047,10 @@ mod startup_budget_tests {
     }
 
     #[test]
-    fn default_interactive_bundle_startup_is_capped_at_500_million_total_steps() {
+    fn default_interactive_bundle_has_no_instruction_limit() {
         let budget = initial_guest_step_budget(true, false, false, None, None).unwrap();
-        assert_eq!(budget.remaining(0), 500_000_000);
-        assert_eq!(budget.remaining(8), 499_999_992);
-        assert_eq!(budget.remaining(500_000_000), 0);
+        assert_eq!(budget.remaining(0), None);
+        assert_eq!(budget.remaining(2_000_000_000), None);
     }
 
     #[test]
@@ -1905,7 +2064,7 @@ mod startup_budget_tests {
             assert_eq!(
                 initial_guest_step_budget(bundled, headless, false, None, request)
                     .unwrap()
-                    .remaining(8),
+                    .remaining(8).unwrap(),
                 want,
             );
         }
@@ -1918,33 +2077,33 @@ mod startup_budget_tests {
         assert_eq!(
             initial_guest_step_budget(true, true, true, probe_request, interactive_request)
                 .unwrap()
-                .remaining(8),
+                .remaining(8).unwrap(),
             199_999_992,
         );
         for request in [None, Some("0200000000"), Some("200000001"), Some("0")] {
             assert_eq!(
                 initial_guest_step_budget(true, true, true, request, interactive_request)
                     .unwrap()
-                    .remaining(8),
+                    .remaining(8).unwrap(),
                 100_000_000,
             );
         }
         assert_eq!(
             initial_guest_step_budget(true, true, false, probe_request, None)
                 .unwrap()
-                .remaining(8),
+                .remaining(8).unwrap(),
             100_000_000,
         );
         assert_eq!(
             initial_guest_step_budget(true, false, true, probe_request, None)
                 .unwrap()
                 .remaining(8),
-            499_999_992,
+            None,
         );
         assert_eq!(
             initial_guest_step_budget(false, true, true, probe_request, None)
                 .unwrap()
-                .remaining(8),
+                .remaining(8).unwrap(),
             10_000_000,
         );
     }

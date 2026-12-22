@@ -247,6 +247,62 @@ fn inspect_resources(
     Ok(())
 }
 
+/// Unity's small launcher opens the engine through NSBundle instead of
+/// linking it as a dependency. Prelink only that explicitly referenced image.
+/// Other embedded libraries remain inert.
+pub fn link_engine(main:&mut wineglass_macho::MachO,data:&mut Vec<u8>,app:&AppContainer)->Result<bool>{
+    let Some(bytes)=app.files.get("Frameworks/UnityFramework.framework/UnityFramework") else{return Ok(false)};
+    let literal=b"/Frameworks/UnityFramework.framework\0";
+    if !data.windows(literal.len()).any(|s|s==literal){return Ok(false);}
+    let info=app.files.get("Frameworks/UnityFramework.framework/Info.plist").context("missing engine Info.plist")?;
+    let plist=plist::Value::from_reader(Cursor::new(info.as_slice()))?;
+    ensure!(plist.as_dictionary().and_then(|d|d.get("NSPrincipalClass")).and_then(|v|v.as_string())==Some("UnityFramework"),"unexpected engine principal class");
+    let mut engine=image(bytes,6)?;
+    ensure!(!engine.is_encrypted() && engine.cpu_type==main.cpu_type && engine.has_chained_fixups,"unsupported UnityFramework image");
+    const BASE:u64=0x1_2000_0000;
+    ensure!(main.segments.iter().all(|s|s.vmaddr.saturating_add(s.vmsize)<=BASE) && engine.segment_by_name("__TEXT").is_some_and(|s|s.vmaddr==0),"unsupported engine layout");
+    let start=data.len().checked_sub(main.thin_offset).context("invalid main offset")?+engine.thin_offset;
+    let mut total=0;
+    for seg in &mut engine.segments {
+        total=seg.vmsize.saturating_add(total);
+        ensure!(total<=LIMIT && seg.vmaddr.saturating_add(seg.vmsize)<=LIMIT && seg.filesize<=seg.vmsize && seg.fileoff.saturating_add(seg.filesize)<=bytes.len().saturating_sub(engine.thin_offset) as u64,"invalid engine segment");
+        seg.vmaddr+=BASE;
+        seg.fileoff+=start as u64;
+    }
+    let mapped=|addr:u64,size:u64|engine.segments.iter().any(|s|addr>=s.vmaddr-BASE && addr.saturating_add(size)<=s.vmaddr-BASE+s.vmsize);
+    for sec in &mut engine.sections {
+        ensure!(mapped(sec.addr,sec.size),"invalid engine section {}",sec.name);
+        sec.addr+=BASE;
+        if sec.offset!=0 {sec.offset=sec.offset.checked_add(start.try_into()?).context("invalid section offset")?;}
+    }
+    for bind in &mut engine.imports{
+        if let Some(slot)=&mut bind.slot_vmaddr{
+            ensure!(mapped(*slot,8),"invalid engine bind");
+            *slot+=BASE;
+        }
+        if bind.library_ordinal>0 {bind.library_ordinal+=main.libraries.len() as i64;}
+    }
+    for rebase in &mut engine.rebases{
+        ensure!(mapped(rebase.slot_vmaddr,8) && rebase.target_vmaddr<=LIMIT,"invalid engine rebase");
+        rebase.slot_vmaddr+=BASE;
+        rebase.target_vmaddr+=BASE;
+    }
+    for symbol in &mut engine.symbols{
+        if !symbol.is_undefined && symbol.section_ordinal!=0 {
+            symbol.value=symbol.value.checked_add(BASE).context("engine symbol overflow")?;
+        }
+    }
+    main.segments.extend(engine.segments);
+    main.sections.extend(engine.sections);
+    main.symbols.extend(engine.symbols);
+    main.rebases.extend(engine.rebases);
+    main.imports.extend(engine.imports);
+    main.libraries.extend(engine.libraries);
+    data.extend_from_slice(bytes);
+    eprintln!("[bundle] mapped UnityFramework at {BASE:#x}");
+    Ok(true)
+}
+
 pub fn load(path: &Path) -> Result<(Vec<u8>, Option<AppContainer>)> {
     let extract_start = std::env::var_os("WINEGLASS_RESOURCE_PHASE_TRACE")
         .is_some_and(|value| value == "1")

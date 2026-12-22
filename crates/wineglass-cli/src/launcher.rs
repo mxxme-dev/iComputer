@@ -93,10 +93,11 @@ fn launch(args: &[String]) -> Result<()> {
     eprintln!("Launch log: {}", path.display());
     // Capture diagnostics from every runtime crate, even on a guest crash.
     let mut worker = Command::new(std::env::current_exe()?);
-    worker
-        .arg("--bundle-worker")
-        .args(&args)
-        .stderr(log.try_clone()?);
+    let debug = crate::bundle_diagnostics::configure(&mut worker, &args, |name| std::env::var_os(name));
+    if debug {
+        writeln!(log, "[wineglass:debug] bounded crash, loading and renderer diagnostics enabled")?;
+    }
+    worker.stderr(log.try_clone()?);
     if !args.iter().any(|a| a == "--headless") {
         worker.stdout(log.try_clone()?);
     }
