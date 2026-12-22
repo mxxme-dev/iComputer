@@ -198,6 +198,9 @@ impl LaunchPlan {
             env.insert("WINEGLASS_RESOURCE_PHASE_TRACE", "1".into());
         }
         if settings.debug_logging {
+            // A typed option crosses the scrubbed GUI -> runtime boundary.
+            // The common bundle launcher supplies bounded worker defaults.
+            args.push("--debug".into());
             env.extend(DIAGNOSTIC_ENV.into_iter().map(|name| (name, "1".into())));
         }
         Ok(Self { runtime, args, env })

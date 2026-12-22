@@ -370,10 +370,10 @@ fn developer(app: &mut Launcher, ui: &mut Ui) {
         ui,
         p,
         "Debug logging",
-        "Record extra timing and status details for troubleshooting. This can slow down the app.",
+        "Record loading, frame and renderer summaries, plus bounded guest crash stacks on the next launch.",
         |ui| {
             toggle(ui, &mut app.prefs.debug_logging, p).on_hover_text(
-                "Adds timing and status details on the next launch. May affect performance.",
+                "Adds capped address-only crash stacks and slow-frame diagnostics. No raw exception messages or guest buffers are added by this option.",
             );
         },
     );
@@ -384,7 +384,7 @@ fn developer(app: &mut Launcher, ui: &mut Ui) {
     );
     row(ui, p, "Startup budget", "Limit how many instructions the app can run during startup. Raise it if an app hits the limit while loading.", |ui| {
         if app.prefs.startup_steps.is_some() {
-            if ui.small_button("Use default").clicked() {
+            if ui.small_button("Remove limit").clicked() {
                 app.prefs.startup_steps = None;
             }
             if let Some(steps) = app.prefs.startup_steps.as_mut() {
@@ -395,7 +395,7 @@ fn developer(app: &mut Launcher, ui: &mut Ui) {
                 );
             }
         } else if ui
-            .small_button("Wineglass default")
+            .small_button("Set limit")
             .on_hover_text("Click to set a custom startup step limit")
             .clicked()
         {
@@ -404,7 +404,7 @@ fn developer(app: &mut Launcher, ui: &mut Ui) {
     });
     ui.label(
         RichText::new(
-            "Maximum emulated steps during app startup. Applies to the next app you open.",
+            "Startup runs without a step limit by default. Click Set limit to add a diagnostic limit.",
         )
         .color(p.muted)
         .size(10.),

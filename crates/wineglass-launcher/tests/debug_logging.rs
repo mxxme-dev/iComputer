@@ -17,6 +17,10 @@ const NEVER_FORWARD: &[&str] = &[
     "WINEGLASS_VERBOSE_ASSETS",
     "WINEGLASS_GUEST_STAGE_TRACE",
     "WINEGLASS_TRACE",
+    "WINEGLASS_TRACE_THREAD_STARTUP",
+    "WINEGLASS_TRACE_EXCEPTION",
+    "WINEGLASS_DEBUG_REPORT",
+    "WINEGLASS_TRACE_MEMORY_FAULT",
     "WINEGLASS_AUDIO_QUEUE_TRACE",
     "WINEGLASS_STARTUP_STEP_LIMIT",
 ];
@@ -55,7 +59,10 @@ fn diagnostics_are_off_by_default_and_independent_of_console_and_network() {
         prefs.game_log_console = game_log_console;
         let plan = LaunchPlan::new(&runner, &ipa, &prefs).unwrap();
         assert_eq!(plan.arguments()[1], "--allow-public-host=game.example.com");
-        assert_eq!(plan.arguments().len(), 2);
+        assert_eq!(plan.arguments().len(), if debug_logging { 3 } else { 2 });
+        if debug_logging {
+            assert_eq!(plan.arguments()[2], "--debug");
+        }
         let command = plan.command();
         let actual: BTreeMap<_, _> = command
             .get_envs()

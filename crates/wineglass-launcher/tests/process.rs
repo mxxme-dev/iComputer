@@ -140,6 +140,14 @@ fn fake_runtime_receives_only_typed_settings_and_one_quoted_ipa() {
         ..Preferences::default()
     };
     assert!(LaunchPlan::new(&exe, &ipa, &invalid).is_err());
+    // Check the actual launcher -> runtime argv, not just the stored preference.
+    let debug = Preferences { debug_logging: true, ..Preferences::default() };
+    let observed = LaunchPlan::new(&exe, &ipa, &debug).unwrap().command().output().unwrap();
+    assert!(observed.status.success());
+    let observed = String::from_utf8(observed.stdout).unwrap();
+    assert!(observed.lines().any(|line| line == "arg:--debug"), "{observed}");
+    assert!(observed.lines().any(|line| line == "env:WINEGLASS_OFFLINE=1"), "{observed}");
+    assert!(!observed.lines().any(|line| line.starts_with("env:WINEGLASS_TRACE_EXCEPTION=")));
     for file in [ipa, exe, source] {
         fs::remove_file(file).unwrap();
     }
