@@ -1,4 +1,6 @@
+mod calendar_time;
 mod clock_extras;
+mod cxx_primary;
 mod error_strings;
 mod extra_strings;
 mod guest_addrinfo;
@@ -22,6 +24,7 @@ mod log_buffer;
 mod strto_int;
 pub use log_buffer::{LogSnapshot, StubLog};
 pub(crate) mod pthread_attrs;
+mod process_usage;
 mod scanf;
 use crate::memory::GuestMemory;
 use std::collections::HashMap;
@@ -139,6 +142,7 @@ pub struct ResolvedImport {
 /// library, call site) instead of jumping into the void.
 pub struct StubRegistry {
     handlers: HashMap<String, StubHandler>,
+    cxx_primaries: Option<std::sync::Arc<std::sync::Mutex<cxx_primary::Primaries>>>,
     data_words: HashMap<String, u32>,
     pub(crate) on_main_thread: bool,
     thread_startup_trace_remaining: u8,
@@ -161,6 +165,7 @@ impl StubRegistry {
     pub fn new() -> Self {
         Self {
             handlers: HashMap::new(),
+            cxx_primaries: None,
             data_words: HashMap::new(),
             on_main_thread: true,
             thread_startup_trace_remaining: if std::env::var_os("WINEGLASS_TRACE_THREAD_STARTUP")
@@ -334,6 +339,7 @@ impl StubRegistry {
             std::env::var_os("WINEGLASS_VERBOSE_RUNTIME_TRACE").is_some_and(|value| value == "1");
         self.data_words
             .insert("mach_task_self_".into(), MACH_TASK_SELF_PORT);
+        process_usage::install(self);
         scanf::install(self);
         // The current runtime has one guest thread. Each registry gets its own continuation.
         let mut strtok_next = None::<u64>;
@@ -420,6 +426,53 @@ impl StubRegistry {
                 StubOutcome::Return(locale.unwrap_or(0))
             }),
         );
+        fn search(key: u64, base: u64, count: u64, size: u64, cmp: u64) -> GuestCallback {
+            let mid = count / 2;
+            let item = base + mid * size;
+            GuestCallback::new(cmp, [key, item, 0, 0, 0, 0, 0, 0], move |ret, _| {
+                let order = ret.x[0] as i32;
+                if order == 0 {
+                    return GuestCallbackResult::Return(item);
+                }
+                let (next, remaining) = if order < 0 {
+                    (base, mid)
+                } else {
+                    (item + size, count - mid - 1)
+                };
+                if remaining == 0 {
+                    GuestCallbackResult::Return(0)
+                } else {
+                    GuestCallbackResult::Call(search(key, next, remaining, size, cmp))
+                }
+            })
+        }
+        self.register("bsearch", stub_handler(|a, mem, _| {
+            let [key, base, count, size, cmp, ..] = a.args;
+            if count == 0 || size == 0 || !count.checked_mul(size)
+                .is_some_and(|len| base.checked_add(len).is_some() && mem.is_mapped(base, len)) {
+                return StubOutcome::Return(0);
+            }
+            StubOutcome::GuestCallback(search(key, base, count, size, cmp))
+        }));
+        self.register("strlcpy", stub_handler(|a, mem, _| {
+            let [dest, src, capacity, ..] = a.args;
+            let mut len = 0u64;
+            while let Some(byte) = src.checked_add(len).and_then(|p| mem.read_u8(p).ok()) {
+                if byte == 0 {
+                    if capacity > 0 {
+                        let Some(end) = dest.checked_add(len.min(capacity - 1)) else { return StubOutcome::Return(0) };
+                        if mem.write_bytes(end, &[0]).is_err() { return StubOutcome::Return(0); }
+                    }
+                    return StubOutcome::Return(len);
+                }
+                if len < capacity.saturating_sub(1) {
+                    let Some(ptr) = dest.checked_add(len) else { return StubOutcome::Return(0) };
+                    if mem.write_bytes(ptr, &[byte]).is_err() { return StubOutcome::Return(0); }
+                }
+                len += 1;
+            }
+            StubOutcome::Return(0)
+        }));
         self.register("qsort", stub_handler(|_, _, _| StubOutcome::Sort));
         for name in ["setjmp", "longjmp"] {
             self.register(
@@ -464,15 +517,24 @@ impl StubRegistry {
         // Synchronization and lifecycle run on Machine, which owns both
         // the worker CPU contexts and shared guest memory.
         for name in [
+            "dispatch_retain",
+            "dispatch_release",
+            "dispatch_semaphore_create",
+            "dispatch_semaphore_signal",
+            "dispatch_semaphore_wait",
             "semaphore_create",
             "semaphore_destroy",
             "semaphore_signal",
             "semaphore_wait",
             "usleep",
+            "nanosleep",
             "pthread_create",
             "pthread_join",
             "pthread_detach",
             "pthread_self",
+            "pthread_setcancelstate",
+            "pthread_get_stackaddr_np",
+            "pthread_get_stacksize_np",
             "pthread_threadid_np",
             "pthread_setname_np",
             "pthread_key_create",
@@ -756,29 +818,29 @@ impl StubRegistry {
                 StubOutcome::Return(dst)
             }),
         );
+        let trace_fill_size = std::env::var("WINEGLASS_TRACE_BZERO_BYTES")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|n| *n > 0);
+        let mut traced_crosses = 0u32;
         self.register(
-            "bzero",
-            stub_handler(|a, mem, _| {
-                let [dst, n, ..] = a.args;
-                if mem.is_mapped(dst, n) {
-                    for i in (0..n).step_by(4096) {
-                        let _ = mem.write_bytes(dst + i, &[0; 4096][..(n - i).min(4096) as usize]);
+                "bzero",
+                stub_handler(move |a, mem, _| {
+                    let [dst, n, ..] = a.args;
+                    let result = mem.libc_fill(dst,n,&[0;16]);
+                    if trace_fill_size==Some(n) && result.as_ref().map_or(true,|&spans|spans>1) && traced_crosses<64 {
+                        traced_crosses+=1;
+                        eprintln!("[wineglass:vm] bzero dst={dst:#x} bytes={n} covered_spans={:?} call_site={:#x}",result.ok(),a.call_site);
                     }
-                }
-                StubOutcome::Return(0)
-            }),
-        );
+                    StubOutcome::Return(0)
+                }),
+            );
         self.register(
             "memset_pattern16",
             stub_handler(|a, mem, _| {
                 let [dst, pattern, n, ..] = a.args;
-                if let Ok(bytes) = mem.read_bytes(pattern, 16) {
-                    if mem.is_mapped(dst, n) {
-                        let block = bytes.repeat(256);
-                        for i in (0..n).step_by(4096) {
-                            let _ = mem.write_bytes(dst + i, &block[..(n - i).min(4096) as usize]);
-                        }
-                    }
+                if let Ok(bytes) = mem.read_array::<16>(pattern) {
+                    let _ = mem.libc_fill(dst, n, &bytes);
                 }
                 StubOutcome::Return(0)
             }),
@@ -786,12 +848,8 @@ impl StubRegistry {
         self.register(
             "memset",
             stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
-                let (dst, c, n) = (a.args[0], a.args[1] as u8, a.args[2] as usize);
-                if mem.is_mapped(dst, n as u64) {
-                    for i in (0..n).step_by(4096) {
-                        let _ = mem.write_bytes(dst + i as u64, &[c; 4096][..(n - i).min(4096)]);
-                    }
-                }
+                let (dst, c, n) = (a.args[0], a.args[1] as u8, a.args[2]);
+                let _ = mem.libc_fill(dst, n, &[c; 16]);
                 StubOutcome::Return(dst)
             }),
         );
@@ -931,6 +989,18 @@ impl StubRegistry {
             }),
         );
         self.register(
+            "modf",
+            stub_handler(|a, mem, _| {
+                let x = f64::from_bits(a.fp[0]);
+                let dst = a.args[0];
+                if dst == 0 || mem.write_u64(dst, x.trunc().to_bits()).is_err() {
+                    return StubOutcome::ReturnFloatWithErrno { bits: f64::NAN.to_bits(), errno: 14 };
+                }
+                let frac = if x.is_infinite() { 0.0 } else { x.fract() };
+                StubOutcome::ReturnFloat(frac.copysign(x).to_bits())
+            }),
+        );
+        self.register(
             "frexp",
             stub_handler(|a, mem, _| {
                 let dst = a.args[0];
@@ -959,7 +1029,7 @@ impl StubRegistry {
         );
         // Darwin scalar math calls pass their values in s0/s1 or d0/d1.
         for symbol in [
-            "sinf", "cosf", "acosf", "tanf", "tanhf", "log10f", "logf", "powf", "fmodf", "sin",
+            "sinf", "cosf", "acosf", "tanf", "tanhf", "log2f", "log2", "log10f", "logf", "powf", "fmodf", "sin",
             "cos", "pow", "log", "fmod", "exp", "exp2f", "expf", "atan2f", "atanf", "asinhf",
             "asinf",
         ] {
@@ -982,6 +1052,7 @@ impl StubRegistry {
                                 "tanh" => $x.tanh(),
                                 "log" => $x.ln(),
                                 "log10" => $x.log10(),
+                                "log2" => $x.log2(),
                                 "pow" => $x.powf($y),
                                 "fmod" => $x % $y,
                                 _ => unreachable!(),
@@ -1078,10 +1149,7 @@ impl StubRegistry {
             "__stderrp",
             stub_handler(|_a: &StubArgs, _m, _o| StubOutcome::Return(0)),
         );
-        self.register(
-            "localtime",
-            stub_handler(|_a: &StubArgs, _m, _o| StubOutcome::Return(0)),
-        );
+        calendar_time::install(self);
         self.register(
             "_dyld_image_count",
             stub_handler(|_a: &StubArgs, _m, _o| StubOutcome::Return(1)),
@@ -1122,12 +1190,110 @@ impl StubRegistry {
             "dlerror",
             stub_handler(|_a: &StubArgs, _m, _o| StubOutcome::Return(0)),
         );
+        self.register("getpagesize",stub_handler(|_,_,_|StubOutcome::Return(4096)));
+        self.register("sysconf",stub_handler(|a,_,_|match a.args[0] as u32{
+            29=>StubOutcome::Return(4096),
+            57|58=>StubOutcome::Return(1),
+            _=>StubOutcome::ReturnWithErrno{value:u64::MAX,errno:22},
+        }));
+        // MAP_ANON mappings use zero-filled guest pages only. Track ownership
+        // separately so munmap can never revoke other runtime scratch buffers.
+        let mappings = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::BTreeMap::<u64, u64>::new(), // private mmap base -> exclusive end
+        ));
+        let allocated = mappings.clone();
+        let mut mmap_failures = 0u64;
+        self.register("mmap",stub_handler(move|a,mem,_|{
+            let [_,len,_,flags,_,offset,..]=a.args;
+            if flags&0x1010!=0x1000 || len==0 || offset!=0 {
+                return StubOutcome::ReturnWithErrno{value:u64::MAX,errno:22};
+            }
+            if let Some(base)=mem.allocate_scratch(len){
+                allocated.lock().unwrap().insert(base, mem.scratch_end(base).expect("new mapping"));
+                StubOutcome::Return(base)
+            } else {
+                mmap_failures = mmap_failures.saturating_add(1);
+                if mmap_failures <= 4 || mmap_failures.is_power_of_two() {
+                    eprintln!("[wineglass:vm] mmap ENOMEM bytes={len} scratch_reserved={} call_site={:#x}",
+                        mem.scratch_reserved_bytes(), a.call_site);
+                }
+                StubOutcome::ReturnWithErrno { value: u64::MAX, errno: 12 }
+            }
+        }));
+        self.register("munmap", stub_handler(move |a, mem, _| {
+            use crate::memory::PAGE_SIZE;
+            let [base, len, ..] = a.args;
+            let invalid = StubOutcome::ReturnWithErrno { value: u64::MAX, errno: 22 };
+            if base % PAGE_SIZE != 0 || len == 0 {
+                return invalid;
+            }
+            let Some(end) = len.checked_add(PAGE_SIZE - 1)
+                .and_then(|n| base.checked_add(n & !(PAGE_SIZE - 1))) else { return invalid };
+            let mut active = mappings.lock().unwrap();
+            let mut cursor = base;
+            let mut cuts = Vec::new();
+            // Preflight everything. A request crossing a stack, Metal buffer,
+            // hole or unrelated scratch allocation must not partially succeed.
+            while cursor < end {
+                let Some((&owner, &owner_end)) = active.range(..=cursor).next_back()
+                    else { return invalid };
+                if cursor >= owner_end || mem.scratch_end(owner) != Some(owner_end) {
+                    return invalid;
+                }
+                let cut_end = end.min(owner_end);
+                cuts.push((owner, owner_end, cursor, cut_end));
+                cursor = cut_end;
+            }
+            for (owner, owner_end, lo, hi) in cuts {
+                mem.release_scratch_pages(owner, lo, hi);
+                active.remove(&owner);
+                if owner < lo { active.insert(owner, lo); }
+                if hi < owner_end { active.insert(hi, owner_end); }
+            }
+            StubOutcome::Return(0)
+        }));
         // ---- heap stubs (shared bump + free-list allocator) ----
         let heap = std::sync::Arc::new(std::sync::Mutex::new(HeapState::new()));
         let trace_allocations = std::env::var_os("WINEGLASS_ALLOCATIONS").is_some();
+        let sizes = heap.clone();
+        self.register("malloc_size", stub_handler(move |a, _, _| {
+            let heap = sizes.lock().unwrap();
+            StubOutcome::Return(heap.live.get(&a.args[0]).copied().unwrap_or(0))
+        }));
+        let aligned=heap.clone();
+        let mut align_failures = 0u64;
+        self.register("posix_memalign",stub_handler(move|a,mem,_|{
+            let [out,align,size,..]=a.args;
+            if !align.is_power_of_two() || align<8 || !mem.is_mapped(out,8){return StubOutcome::Return(22);}
+            let mut heap=aligned.lock().unwrap();
+            let ptr=heap.alloc_aligned(size,align);
+            if ptr == 0 {
+                align_failures = align_failures.saturating_add(1);
+                if align_failures <= 4 || align_failures.is_power_of_two() {
+                    eprintln!("[wineglass:vm] posix_memalign ENOMEM bytes={size} alignment={align} call_site={:#x}", a.call_site);
+                }
+                if align_failures == 1 {
+                    let frames = vm_failure_frames(mem, a.sp, a.all_regs[29]);
+                    eprintln!("[wineglass:vm] first ENOMEM guest_sp={:#x} (frame,return_pc)={frames:x?}", a.sp);
+                }
+                return StubOutcome::Return(12);
+            }
+            if mem.write_u64(out,ptr).is_err(){heap.free(ptr);return StubOutcome::Return(22);}
+            StubOutcome::Return(0)
+        }));
         strdup::install(self, heap.clone());
         libcxx::install(self, heap.clone());
         libcxx_threads::install(self, heap.clone());
+        for symbol in ["_ZnwmSt11align_val_t", "_ZnamSt11align_val_t"] {
+            let h = heap.clone();
+            self.register(symbol, stub_handler(move |a, _, _| {
+                let [size, alignment, ..] = a.args;
+                if !alignment.is_power_of_two() {
+                    return StubOutcome::Return(0);
+                }
+                StubOutcome::Return(h.lock().unwrap().alloc_aligned(size, alignment))
+            }));
+        }
         for symbol in ["malloc", "_Znwm", "_Znam"] {
             let h = heap.clone();
             self.register(
@@ -1202,7 +1368,10 @@ impl StubRegistry {
                 StubOutcome::Return(new_ptr)
             }));
         }
-        for symbol in ["free", "_ZdlPv", "_ZdaPv"] {
+        for symbol in ["free", "_ZdlPv", "_ZdaPv","_ZdlPvm","_ZdaPvm",
+            "_ZdlPvSt11align_val_t", "_ZdaPvSt11align_val_t",
+            "_ZdlPvmSt11align_val_t", "_ZdaPvmSt11align_val_t",
+        ] {
             let h = heap.clone();
             self.register(
                 symbol,
@@ -1217,15 +1386,46 @@ impl StubRegistry {
         }
         self.register(
             "abort",
-            stub_handler(|a: &StubArgs, _, _| {
+            stub_handler(|a: &StubArgs, mem, _| {
+                crate::crash_summary::event(crate::crash_summary::Event::Abort,
+                    a.on_main_thread, a.call_site, a.sp, a.all_regs[29],
+                    |p| mem.read_u64(p).ok(), |p,n| mem.is_mapped(p,n));
+                if std::env::var_os("WINEGLASS_TRACE_THREAD_STARTUP").is_some(){
+                    let mut frame=a.all_regs[29];
+                    let mut stack=Vec::new();
+                    for _ in 0..14{
+                        let Ok(pc)=mem.read_u64(frame.wrapping_add(8)) else{break};
+                        stack.push(pc);
+                        let Ok(next)=mem.read_u64(frame) else{break};
+                        frame=next;
+                    }
+                    eprintln!("[wineglass:abort] guest stack={stack:x?}");
+                }
                 eprintln!("[wineglass:stub] abort() call_site=0x{:x}", a.call_site);
                 StubOutcome::Exit(134)
             }),
         );
-        self.register("getenv", stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
+        // Match Foundation's virtual paths without exposing the host environment.
+        let mut environment = std::collections::BTreeMap::new();
+        self.register("getenv", stub_handler(move |a, mem, _| {
             let name = mem.read_cstring(a.args[0], 256).unwrap_or_default();
-            eprintln!("[wineglass:stub] getenv({name:?}) -> NULL (phase 2: no guest env mediation yet) call_site=0x{:x}", a.call_site);
-            StubOutcome::Return(0)
+            let value: &[u8] = match name.as_str() {
+                "HOME" => b"/home\0",
+                "TMPDIR" => b"/home/tmp/\0",
+                _ => return StubOutcome::Return(0),
+            };
+            if let Some(&ptr) = environment.get(&name) {
+                return StubOutcome::Return(ptr);
+            }
+            let Some(ptr) = mem.allocate_scratch(value.len() as u64) else {
+                return StubOutcome::Return(0);
+            };
+            if mem.write_bytes(ptr, value).is_err() {
+                mem.release_scratch(ptr);
+                return StubOutcome::Return(0);
+            }
+            environment.insert(name, ptr);
+            StubOutcome::Return(ptr)
         }));
         // ---- Real host time (no fixed epoch!) ----
         self.register(
@@ -1419,9 +1619,57 @@ impl StubRegistry {
     }
 }
 
+/// Diagnostic only: a normal Darwin ARM64 frame record is a 16-byte aligned
+/// pair of saved FP and LR. Leaf or optimized frames can be absent, so this is
+/// a bounded hint and must never affect guest behavior.
+fn vm_failure_frames(mem: &GuestMemory, sp: u64, mut fp: u64) -> Vec<(u64, u64)> {
+    let mut frames = Vec::new();
+    if sp == 0 { return frames; }
+    for _ in 0..12 {
+        let Some(len) = fp.checked_sub(sp).and_then(|n| n.checked_add(16))
+            else { break };
+        if fp % 16 != 0 || len > 16 * 1024 * 1024 || !mem.is_mapped(sp, len) {
+            break;
+        }
+        let (Ok(next), Ok(pc)) = (mem.read_u64(fp), mem.read_u64(fp + 8)) else { break };
+        if pc == 0 || pc % 4 != 0 || !mem.is_mapped(pc, 4) {
+            break;
+        }
+        frames.push((fp, pc));
+        if next <= fp { break; }
+        fp = next;
+    }
+    frames
+}
+
+#[cfg(test)]
+#[test]
+fn vm_failure_frames_stop_at_invalid_and_cyclic_records() {
+    let mut m = GuestMemory::new();
+    m.map_region(0x1000, 0x1000);
+    m.map_region(0x5000, 0x1000);
+    m.write_u64(0x5010, 0x5040).unwrap();
+    m.write_u64(0x5018, 0x1104).unwrap();
+    m.write_u64(0x5040, 0x5010).unwrap();
+    m.write_u64(0x5048, 0x1208).unwrap();
+    assert_eq!(vm_failure_frames(&m, 0x5000, 0x5010),
+               [(0x5010, 0x1104), (0x5040, 0x1208)]);
+    m.write_u64(0x5048, 0xffff_fff0).unwrap();
+    assert_eq!(vm_failure_frames(&m, 0x5000, 0x5010), [(0x5010, 0x1104)]);
+    assert!(vm_failure_frames(&m, 0x5020, 0x5010).is_empty());
+    assert!(vm_failure_frames(&m, 0x5000, 0x5018).is_empty());
+    assert!(vm_failure_frames(&m, 0, u64::MAX).is_empty());
+    for i in 0..16 {
+        let fp = 0x5100 + i * 16;
+        m.write_u64(fp, fp + 16).unwrap();
+        m.write_u64(fp + 8, 0x1104).unwrap();
+    }
+    assert_eq!(vm_failure_frames(&m, 0x5000, 0x5100).len(), 12);
+}
+
 /// Guest heap region (mapped by the loader; handlers only hand out pointers).
 pub const HEAP_BASE: u64 = 0x3000_0000;
-pub const HEAP_SIZE: u64 = 0x1000_0000; // 256 MiB of sparse guest address space
+pub const HEAP_SIZE: u64 = 0x2000_0000; // 512 MiB of sparse guest address space
 
 pub struct HeapState {
     bump: u64,
@@ -1473,6 +1721,20 @@ impl HeapState {
         pos
     }
 
+    fn alloc_aligned(&mut self,size:u64,align:u64)->u64 {
+        if align<=16{return self.alloc(size);}
+        if size>HEAP_SIZE || align>HEAP_SIZE {return 0;}
+        let need=Self::round16(size);
+        let raw=self.alloc(need+align-16);
+        if raw==0{return 0;}
+        let ptr=(raw+align-1)&!(align-1);
+        let end=raw+need+align-16;
+        self.live.remove(&raw);
+        if ptr>raw{self.push_free(raw,ptr-raw);}
+        if ptr+need<end{self.push_free(ptr+need,end-ptr-need);}
+        self.live.insert(ptr,size);
+        ptr
+    }
     pub fn alloc(&mut self, size: u64) -> u64 {
         if size > HEAP_SIZE {
             return 0;
@@ -1698,9 +1960,12 @@ fn format_guest(
                     chars.next();
                     long += 1;
                 }
-                Some('h') | Some('z') | Some('j') | Some('t') | Some('q') => {
+                // Darwin LP64: size_t, intmax_t, ptrdiff_t and quad are 64-bit.
+                Some('z') | Some('j') | Some('t') | Some('q') => {
                     chars.next();
+                    long = 1;
                 }
+                Some('h') => { chars.next(); }
                 _ => break,
             }
         }
@@ -1989,6 +2254,200 @@ mod tests {
                 errno: 12
             })
         );
+    }
+
+    #[test]
+    fn libc_fill_clears_the_full_dirty_four_page_gc_request_without_merging_owners() {
+        use crate::memory::PAGE_SIZE as P;
+        let mut reg = StubRegistry::with_builtins();
+        let mut m = GuestMemory::new();
+        let a = m.allocate_scratch(2 * P).unwrap();
+        let b = m.allocate_scratch(2 * P).unwrap();
+        let neighbor = m.allocate_scratch(P).unwrap();
+        assert_eq!(b, a + 2 * P);
+        assert_eq!(neighbor, a + 4 * P);
+        for p in [a, b] {
+            m.write_bytes(p, &vec![0xa5; (2 * P) as usize]).unwrap();
+        }
+        m.write_u64(a + 16, 0x0073_0061_0000_000a).unwrap();
+        m.write_u32(neighbor, 77).unwrap();
+        assert!(!m.is_mapped(a, 4 * P), "ownership predicate remains strict");
+        assert_eq!(
+            reg.dispatch("_bzero", [a, 4 * P, 0, 0, 0, 0, 0, 0], 123, 0, 0, &mut m),
+            Some(StubOutcome::Return(0))
+        );
+        for p in [a, b] {
+            assert!(m
+                .read_bytes(p, (2 * P) as usize)
+                .unwrap()
+                .iter()
+                .all(|&v| v == 0))
+        }
+        assert_eq!(m.read_u64(a + 16).unwrap(), 0);
+        assert_eq!(m.read_u32(neighbor).unwrap(), 77);
+        m.release_scratch(a);
+        assert!(!m.is_mapped(a, 1));
+        assert!(m.is_mapped(b, 2 * P));
+    }
+
+    #[test]
+    fn libc_fill_preserves_pattern_phase_and_fails_before_touching_holes_or_overflow() {
+        let mut m = GuestMemory::new();
+        let mut r = StubRegistry::with_builtins();
+        let base = 0x10000;
+        m.map_region(base + 11, 26);
+        m.map_region(base, 8);
+        m.map_region(base + 7, 4);
+        m.map_region(base + 38, 10); // one-byte hole at +37, even on the same host page
+        let patt: [u8; 16] = std::array::from_fn(|i| i as u8 + 1);
+        m.map_region(0x20000, 16);
+        m.write_bytes(0x20000, &patt).unwrap();
+        r.dispatch(
+            "memset_pattern16",
+            [base + 2, 0x20000, 35, 0, 0, 0, 0, 0],
+            0,
+            0,
+            0,
+            &mut m,
+        )
+        .unwrap();
+        for n in 0..35 {
+            assert_eq!(m.read_u8(base + 2 + n).unwrap(), patt[(n % 16) as usize]);
+        }
+        r.dispatch(
+            "_memset",
+            [base + 6, 0x58, 30, 0, 0, 0, 0, 0],
+            0,
+            0,
+            0,
+            &mut m,
+        )
+        .unwrap();
+        for n in 6..36 {
+            assert_eq!(m.read_u8(base + n).unwrap(), 0x58);
+        }
+        assert!(m.libc_fill(base + 6, 33, &[0; 16]).is_err());
+        assert!(m.libc_fill(base + 6, u64::MAX, &[0; 16]).is_err());
+        assert_eq!(m.libc_fill(u64::MAX, 0, &[0; 16]).unwrap(), 0);
+        assert_eq!(m.read_u8(base + 6).unwrap(), 0x58);
+        assert_eq!(m.read_u8(base + 38).unwrap(), 0);
+    }
+
+    #[test]
+    fn anonymous_pages_are_zeroed_and_cannot_revoke_unrelated_memory(){
+        let mut reg=StubRegistry::with_builtins();
+        let mut mem=GuestMemory::new();
+        let other=mem.allocate_scratch(4096).unwrap();
+        let map=|reg:&mut StubRegistry,mem:&mut GuestMemory|reg.dispatch("mmap",[0,4097,3,0x1002,u64::MAX,0,0,0],0,0,0,mem).unwrap();
+        let StubOutcome::Return(base)=map(&mut reg,&mut mem) else {panic!()};
+        assert_eq!(base%4096,0);
+        mem.write_u32(base+4096,42).unwrap();
+        let unmap=|reg:&mut StubRegistry,p,mem:&mut GuestMemory|reg.dispatch("munmap",[p,4097,0,0,0,0,0,0],0,0,0,mem).unwrap();
+        assert!(matches!(unmap(&mut reg,other,&mut mem),StubOutcome::ReturnWithErrno{..}));
+        assert_eq!(unmap(&mut reg,base,&mut mem),StubOutcome::Return(0));
+        assert!(!mem.is_mapped(base,1));
+        assert_eq!(map(&mut reg,&mut mem),StubOutcome::Return(base));
+        assert_eq!(mem.read_u32(base+4096).unwrap(),0);
+    }
+    #[test]
+    fn vm_trim_keeps_neighbors_and_reclaims_the_rounded_hole() {
+        use crate::memory::PAGE_SIZE as P;
+        let mut reg = StubRegistry::with_builtins();
+        let mut mem = GuestMemory::new();
+        let mut op = |mem: &mut GuestMemory, name: &str, p: u64, n: u64| {
+            reg.dispatch(name, [p, n, 3, 0x1002, u64::MAX, 0, 0, 0], 0, 0, 0, mem).unwrap()
+        };
+        let StubOutcome::Return(base) = op(&mut mem, "mmap", 0, 5*P) else { panic!("mmap") };
+        for i in 0..5 { mem.write_u32(base + i*P, 10 + i as u32).unwrap(); }
+        let foreign = mem.allocate_scratch(P).unwrap();
+        mem.write_u32(foreign, 71).unwrap();
+        let invalid = StubOutcome::ReturnWithErrno { value: u64::MAX, errno: 22 };
+        assert_eq!(op(&mut mem, "munmap", base+3, P), invalid);
+        assert_eq!(op(&mut mem, "munmap", base, 0), invalid);
+        assert_eq!(op(&mut mem, "munmap", base, u64::MAX), invalid);
+        assert_eq!(op(&mut mem, "munmap", base+4*P, 2*P), invalid);
+        assert_eq!(mem.read_u32(base+4*P).unwrap(), 14);
+        assert_eq!(mem.read_u32(foreign).unwrap(), 71);
+        assert_eq!(op(&mut mem, "munmap", base+P, P+1), StubOutcome::Return(0));
+        assert_eq!(mem.read_u32(base).unwrap(), 10);
+        assert_eq!(mem.read_u32(base+3*P).unwrap(), 13);
+        assert!(mem.read_u32(base+P).is_err());
+        assert!(mem.read_u32(base+2*P).is_err());
+        assert_eq!(op(&mut mem, "mmap", 0, 2*P), StubOutcome::Return(base+P));
+        assert_eq!(mem.read_u32(base+P).unwrap(), 0);
+        assert_eq!(mem.read_u32(base+2*P).unwrap(), 0);
+        // Model the aligned allocator: trim front/back; release multiple
+        // contiguous owned fragments, leaving the adjacent worker storage.
+        assert_eq!(op(&mut mem, "munmap", base, P), StubOutcome::Return(0));
+        assert_eq!(op(&mut mem, "munmap", base+4*P, P), StubOutcome::Return(0));
+        assert_eq!(op(&mut mem, "munmap", base+P, 3*P), StubOutcome::Return(0));
+        assert_eq!(mem.scratch_reserved_bytes(), P);
+        assert_eq!(mem.read_u32(foreign).unwrap(), 71);
+    }
+
+    #[test]
+    fn vm_size_report_preserves_full_darwin_size_t() {
+        let mem = GuestMemory::new();
+        let mut args = [0x1_8000_0000, (-5_000_000_000i64) as u64].into_iter();
+        assert_eq!(format_guest("%zu %td", &mem, &mut |_| args.next().unwrap()),
+                   "6442450944 -5000000000");
+    }
+
+    #[test]
+    fn aligned_heap_allocations_survive_free_and_reuse(){
+        let mut heap=HeapState::new();
+        heap.alloc(16);
+        let ptr=heap.alloc_aligned(100,4096);
+        assert_ne!(ptr,0);
+        assert_eq!(ptr%4096,0);
+        heap.free(ptr);
+        assert_ne!(heap.alloc(100),0);
+        assert_eq!(heap.alloc_aligned(u64::MAX,4096),0);
+    }
+    #[test]
+    fn search_uses_signed_comparisons_and_strlcpy_bounds_the_copy() {
+        let mut reg = StubRegistry::with_builtins();
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 4096);
+        mem.write_bytes(0x1000, b"abcd\0").unwrap();
+        mem.write_bytes(0x1080, b"xxxx").unwrap();
+        assert_eq!(reg.dispatch("_strlcpy", [0x1080, 0x1000, 3, 0, 0, 0, 0, 0], 0, 0, 0, &mut mem), Some(StubOutcome::Return(4)));
+        assert_eq!(mem.read_bytes(0x1080, 4).unwrap(), b"ab\0x");
+        for key in [96u8, 97, 98, 99, 100, 101] {
+            let args = [0x1100, 0x1000, 4, 1, 0x2000, 0, 0, 0];
+            let Some(StubOutcome::GuestCallback(mut cb)) = reg.dispatch("_bsearch", args, 0, 0, 0, &mut mem) else { panic!("expected comparator") };
+            let ptr = loop {
+                let mut x = [0; 8];
+                x[0] = (key as i32 - mem.read_u8(cb.args[1]).unwrap() as i32) as u32 as u64;
+                match (cb.resume)(GuestCallbackReturn { x, fp: [0; 8] }, &mut mem) {
+                    GuestCallbackResult::Call(next) => cb = next,
+                    GuestCallbackResult::Return(ptr) => break ptr,
+                    _ => panic!("search failure"),
+                }
+            };
+            assert_eq!(ptr, if (97..=100).contains(&key) { 0x1000 + u64::from(key - 97) } else { 0 });
+        }
+    }
+
+    #[test]
+    fn virtual_environment_and_aligned_new() {
+        let mut reg = StubRegistry::with_builtins();
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 4096);
+        mem.write_bytes(0x1000, b"HOME\0PATH\0").unwrap();
+        let mut call = |symbol: &str, a, b| {
+            let args = [a, b, 0, 0, 0, 0, 0, 0];
+            let Some(StubOutcome::Return(value)) = reg.dispatch(symbol, args, 0, 0, 0, &mut mem) else { panic!("unexpected stub result") };
+            value
+        };
+        let home = call("_getenv", 0x1000, 0);
+        assert_eq!(home, call("_getenv", 0x1000, 0));
+        assert_eq!(call("_getenv", 0x1005, 0), 0);
+        call("_malloc", 16, 0);
+        let p = call("__ZnwmSt11align_val_t", 65, 4096);
+        assert!(p != 0 && p % 4096 == 0);
+        call("__ZdlPvSt11align_val_t", p, 4096);
+        assert_eq!(mem.read_cstring(home, 32).unwrap(), "/home");
     }
 
     #[test]
@@ -2468,9 +2927,19 @@ mod tests {
         };
         assert!(f64::from_bits(nan).is_nan());
         assert_eq!(
+            call("_modf", 0x1050, (-12.75f64).to_bits()),
+            StubOutcome::ReturnFloat((-0.75f64).to_bits())
+        );
+        assert_eq!(
+            call("_modf", 0x1058, f64::NEG_INFINITY.to_bits()),
+            StubOutcome::ReturnFloat((-0.0f64).to_bits())
+        );
+        assert_eq!(
             call("_frexp", 0x1044, (-12.0f64).to_bits()),
             StubOutcome::ReturnFloat((-0.75f64).to_bits())
         );
+        assert_eq!(mem.read_u64(0x1050).unwrap(), (-12.0f64).to_bits());
+        assert_eq!(mem.read_u64(0x1058).unwrap(), f64::NEG_INFINITY.to_bits());
         assert_eq!(mem.read_u32(0x1044).unwrap(), 4);
         assert_eq!(mem.read_bytes(0x1040, 4).unwrap(), [0xa5; 4]);
         assert_eq!(mem.read_bytes(0x1048, 4).unwrap(), [0xa5; 4]);

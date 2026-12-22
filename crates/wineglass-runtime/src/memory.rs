@@ -79,7 +79,7 @@ impl GuestMemory {
     /// Allocate sparse, temporary guest storage disjoint from ordinary mappings.
     pub fn allocate_scratch(&mut self, len: u64) -> Option<u64> {
         const START: u64 = 0x6000_0000;
-        const END: u64 = 0x6800_0000;
+        const END: u64 = 0x7000_0000;
         let round = |value: u64| {
             value
                 .checked_add(PAGE_SIZE - 1)
@@ -109,16 +109,38 @@ impl GuestMemory {
         self.scratch.contains_key(&base)
     }
 
+    pub(crate) fn scratch_end(&self, base: u64) -> Option<u64> {
+        self.scratch.get(&base).copied()
+    }
+
+    pub(crate) fn scratch_reserved_bytes(&self) -> u64 {
+        self.scratch.iter().map(|(&lo, &hi)| hi - lo).sum()
+    }
+
     /// Revoke only storage allocated by allocate_scratch.
     pub fn release_scratch(&mut self, start: u64) {
-        let Some(end) = self.scratch.remove(&start) else {
-            return;
-        };
-        let idx = self
-            .mapped
-            .binary_search(&(start, end))
-            .expect("live scratch region");
+        if let Some(end) = self.scratch_end(start) {
+            self.release_scratch_pages(start, start, end);
+        }
+    }
+
+    /// Split one owned mapping without copying or invalidating either survivor.
+    /// The caller preflights ownership and page alignment for its entire range.
+    pub(crate) fn release_scratch_pages(&mut self, owner: u64, start: u64, end: u64) {
+        let owner_end = self.scratch_end(owner).expect("preflighted scratch mapping");
+        assert!(owner <= start && start < end && end <= owner_end);
+        assert!(start % PAGE_SIZE == 0 && end % PAGE_SIZE == 0);
+        let idx = self.mapped.binary_search(&(owner, owner_end)).expect("live scratch region");
+        self.scratch.remove(&owner);
         self.mapped.remove(idx);
+        if end < owner_end {
+            self.mapped.insert(idx, (end, owner_end));
+            self.scratch.insert(end, owner_end);
+        }
+        if owner < start {
+            self.mapped.insert(idx, (owner, start));
+            self.scratch.insert(owner, start);
+        }
         self.refresh_large_ranges();
         for page in (start..end).step_by(PAGE_SIZE as usize) {
             self.pages.remove(&page);
@@ -142,6 +164,70 @@ impl GuestMemory {
             return true;
         }
         self.mapped.iter().any(|(s, e)| addr >= *s && end <= *e)
+    }
+    /// A C byte fill may cross neighboring virtual allocations. Do not merge
+    /// ownership records or weaken the single-allocation checks used elsewhere.
+    /// Preflight the complete span before writing, including sub-page holes.
+    pub(crate) fn libc_fill(&mut self, start: u64, n: u64, pattern: &[u8; 16]) -> MemResult<usize> {
+        if n == 0 {
+            return Ok(0);
+        }
+        let invalid = || MemoryError::Unmapped {
+            addr: start,
+            len: n,
+        };
+        let end = start
+            .checked_add(n)
+            .ok_or(MemoryError::Overflow { addr: start })?;
+        let mut spans = Vec::new();
+        if !self.is_mapped(start, n) {
+            let mut covered = start;
+            for &(lo, hi) in &self.mapped {
+                if lo > covered {
+                    break;
+                }
+                if hi > covered {
+                    let next = hi.min(end);
+                    spans.push((covered, next));
+                    covered = next;
+                    if covered == end {
+                        break;
+                    }
+                }
+            }
+            if covered != end {
+                return Err(invalid());
+            }
+        }
+        let one = [(start, end)];
+        let spans = if spans.is_empty() {
+            &one[..]
+        } else {
+            &spans[..]
+        };
+        // Preserve the phase relative to the original destination even when
+        // a mapping ends halfway through the 16-byte pattern.
+        let mut block = [0u8; 4096 + 16];
+        if *pattern != [0; 16] {
+            if pattern.iter().all(|&b| b == pattern[0]) {
+                block.fill(pattern[0])
+            } else {
+                for row in block.chunks_exact_mut(16) {
+                    row.copy_from_slice(pattern)
+                }
+            }
+        }
+        for &(mut p, hi) in spans {
+            while p < hi {
+                let count = (hi - p).min(4096) as usize;
+                let phase = ((p - start) & 15) as usize;
+                // Each chunk lies within one owner; retains normal code
+                // invalidation and exclusive-monitor semantics.
+                self.write_bytes(p, &block[phase..phase + count])?;
+                p += count as u64;
+            }
+        }
+        Ok(spans.len())
     }
     fn page_mut(&mut self, addr: u64) -> &mut Box<[u8; 4096]> {
         self.pages.get_or_alloc(addr & !(PAGE_SIZE - 1))

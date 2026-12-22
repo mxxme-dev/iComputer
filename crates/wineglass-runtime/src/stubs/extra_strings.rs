@@ -64,6 +64,54 @@ fn find_any(mem: &GuestMemory, mut addr: u64, mut accept: u64) -> Option<u64> {
     }
 }
 
+fn reentrant_token(mem: &mut GuestMemory, input: u64, delim: u64, save: u64) -> Option<u64> {
+    if save == 0 || !mem.is_mapped(save, 8) {
+        return None;
+    }
+    // A non-null first argument starts a new scan even if *save is uninitialized.
+    let mut at = if input == 0 {
+        mem.read_u64(save).ok()?
+    } else {
+        input
+    };
+    if at == 0 {
+        return Some(0);
+    }
+    if delim == 0 {
+        return None;
+    }
+    let mut separators = [false; 256];
+    let mut p = delim;
+    loop {
+        let c = mem.read_u8(p).ok()?;
+        if c == 0 {
+            break;
+        }
+        separators[c as usize] = true;
+        p = p.checked_add(1)?;
+    }
+    let mut token = 0;
+    loop {
+        let c = mem.read_u8(at).ok()?;
+        if c == 0 {
+            // Darwin clears *save at the terminator, including all-delimiter input.
+            mem.write_u64(save, 0).ok()?;
+            return Some(token);
+        }
+        let next = at.checked_add(1)?;
+        if separators[c as usize] {
+            if token != 0 {
+                mem.write_bytes(at, &[0]).ok()?;
+                mem.write_u64(save, next).ok()?;
+                return Some(token);
+            }
+        } else if token == 0 {
+            token = at;
+        }
+        at = next;
+    }
+}
+
 fn invalid(value: u64) -> StubOutcome {
     StubOutcome::ReturnWithErrno {
         value,
@@ -72,6 +120,13 @@ fn invalid(value: u64) -> StubOutcome {
 }
 
 pub(super) fn install(reg: &mut StubRegistry) {
+    reg.register(
+        "strtok_r",
+        stub_handler(|a, mem, _| {
+            reentrant_token(mem, a.args[0], a.args[1], a.args[2])
+                .map_or_else(|| invalid(0), StubOutcome::Return)
+        }),
+    );
     for (name, bounded) in [("strcasecmp", false), ("strncasecmp", true)] {
         reg.register(
             name,
@@ -122,6 +177,65 @@ mod tests {
     ) -> StubOutcome {
         r.dispatch(name, [x, y, n, 0, 0, 0, 0, 0], 0, 0, 0, m)
             .unwrap()
+    }
+
+    #[test]
+    fn strtok_r_keeps_separate_guest_cursors_and_allows_delimiters_to_change() {
+        let (mut r, mut m) = setup();
+        m.write_bytes(0x1100, b"//a//b:c\0").unwrap();
+        m.write_bytes(0x1140, b"x:y\0").unwrap();
+        m.write_bytes(0x1180, b"/\0").unwrap();
+        m.write_bytes(0x1190, b":/\0").unwrap();
+        m.write_u64(0x1200, u64::MAX).unwrap();
+        for (input, delimiters, save, result, resume) in [
+            (0x1100, 0x1180, 0x1200, 0x1102, 0x1104),
+            (0x1140, 0x1190, 0x1210, 0x1140, 0x1142),
+            (0, 0x1190, 0x1200, 0x1105, 0x1107),
+            (0, 0x1190, 0x1210, 0x1142, 0),
+            (0, 0x1180, 0x1200, 0x1107, 0),
+            (0, 0x1180, 0x1200, 0, 0),
+        ] {
+            assert_eq!(
+                call(&mut r, &mut m, "_strtok_r", input, delimiters, save),
+                StubOutcome::Return(result)
+            );
+            assert_eq!(m.read_u64(save).unwrap(), resume);
+        }
+        assert_eq!(m.read_bytes(0x1100, 9).unwrap(), b"//a\0/b\0c\0".to_vec());
+    }
+
+    #[test]
+    fn strtok_r_handles_empty_delimiters_and_invalid_guest_ranges() {
+        let (mut r, mut m) = setup();
+        m.write_bytes(0x1100, b"\xff!\0").unwrap();
+        m.write_bytes(0x1180, b"\0").unwrap();
+        assert_eq!(
+            call(&mut r, &mut m, "_strtok_r", 0x1100, 0x1180, 0x1200),
+            StubOutcome::Return(0x1100)
+        );
+        assert_eq!(m.read_u64(0x1200).unwrap(), 0);
+        m.write_bytes(0x1180, b"!\xff\0").unwrap();
+        assert_eq!(
+            call(&mut r, &mut m, "_strtok_r", 0x1100, 0x1180, 0x1200),
+            StubOutcome::Return(0)
+        );
+        m.write_bytes(0x1100, b"a!b\0").unwrap();
+        assert_eq!(
+            call(&mut r, &mut m, "_strtok_r", 0x1100, 0x1180, 0x1fff),
+            invalid(0)
+        );
+        assert_eq!(m.read_bytes(0x1100, 4).unwrap(), b"a!b\0".to_vec());
+        m.write_bytes(0x1fff, b"X").unwrap();
+        m.write_u64(0x1200, 0x1234).unwrap();
+        assert_eq!(
+            call(&mut r, &mut m, "_strtok_r", 0x1100, 0x1fff, 0x1200),
+            invalid(0)
+        );
+        assert_eq!(
+            call(&mut r, &mut m, "_strtok_r", 0x1fff, 0x1180, 0x1200),
+            invalid(0)
+        );
+        assert_eq!(m.read_u64(0x1200).unwrap(), 0x1234);
     }
 
     #[test]

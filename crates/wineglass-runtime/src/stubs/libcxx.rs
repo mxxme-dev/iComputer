@@ -1,4 +1,5 @@
 //! arm64 libc++ alternate String layout. Bytes are not required to be UTF-8.
+mod exception_storage;
 mod nothrow;
 mod sort_i32;
 mod wide;
@@ -311,7 +312,114 @@ fn char_at(mem: &GuestMemory, object: u64, index: u64) -> Result<u64, &'static s
     Ok(addr)
 }
 
+// Legacy libc++ __grow_by leaves the new length, gap and terminator to its caller.
+fn grow_by(mem: &mut GuestMemory, heap: &mut HeapState, args: [u64; 8]) -> Option<()> {
+    let [obj, cap, delta, len, prefix, erase, gap, _] = args;
+    let header = mem.read_array::<24>(obj).ok()?;
+    let long = header[23] & 128 != 0;
+    let old = if long {
+        let stored = mem.read_u64(obj + 16).ok()? & !(1 << 63);
+        if stored != cap.checked_add(1)? || mem.read_u64(obj + 8).ok()? != len {
+            return None;
+        }
+        mem.read_u64(obj).ok()?
+    } else {
+        if cap != 22 || u64::from(header[23]) != len {
+            return None;
+        }
+        obj
+    };
+    let tail = prefix.checked_add(erase)?;
+    let remaining = len.checked_sub(tail)?;
+    let after = prefix.checked_add(gap)?;
+    let want = cap.checked_add(delta)?.max(cap.checked_mul(2)?);
+    let bytes = want.checked_add(16)? & !15;
+    if len > cap
+        || bytes > HEAP_SIZE
+        || after.checked_add(remaining)? >= bytes
+        || !mem.is_mapped(old, len)
+    {
+        return None;
+    }
+    let ptr = heap.alloc(bytes);
+    if ptr == 0 {
+        return None;
+    }
+    let result = (|| {
+        for (start, dest, length) in [(0, 0, prefix), (tail, after, remaining)] {
+            for at in (0..length).step_by(4096) {
+                let data = mem
+                    .read_bytes(old + start + at, (length - at).min(4096) as usize)
+                    .ok()?;
+                mem.write_bytes(ptr + dest + at, &data).ok()?;
+            }
+        }
+        let mut next = header;
+        next[..8].copy_from_slice(&ptr.to_le_bytes());
+        next[16..].copy_from_slice(&(bytes | (1 << 63)).to_le_bytes());
+        mem.write_bytes(obj, &next).ok()
+    })();
+    if result.is_none() {
+        heap.free(ptr);
+    } else if long {
+        heap.free(old);
+    }
+    result
+}
+
 pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
+    // The guest scheduler cannot switch threads inside a native handler.
+    // libc++ stores both counts biased by one, so -1 means expired.
+    reg.register(
+        "_ZNSt3__119__shared_weak_count4lockEv",
+        stub_handler(|a, mem, _| {
+            let control = a.args[0];
+            let Some(slot) = control.checked_add(8) else {
+                return StubOutcome::Return(0);
+            };
+            let Ok(count) = mem.read_u64(slot) else {
+                return StubOutcome::Return(0);
+            };
+            if count >= i64::MAX as u64 || mem.write_u64(slot, count + 1).is_err() {
+                return StubOutcome::Return(0);
+            }
+            StubOutcome::Return(control)
+        }),
+    );
+    reg.register(
+        "_ZNSt3__119__shared_weak_count14__release_weakEv",
+        stub_handler(|a, mem, _| {
+            let control = a.args[0];
+            let Some(slot) = control.checked_add(16) else {
+                return StubOutcome::Exit(134);
+            };
+            let Ok(count) = mem.read_u64(slot) else {
+                return StubOutcome::Exit(134);
+            };
+            if count > 0 {
+                if count > i64::MAX as u64 || mem.write_u64(slot, count - 1).is_err() {
+                    return StubOutcome::Exit(134);
+                }
+                return StubOutcome::Return(0);
+            }
+            // Dispatch __on_zero_shared_weak through the guest vtable.
+            let Some(target) = mem
+                .read_u64(control)
+                .ok()
+                .and_then(|v| v.checked_add(24))
+                .and_then(|slot| mem.read_u64(slot).ok())
+                .filter(|&v| v != 0)
+            else {
+                return StubOutcome::Exit(134);
+            };
+            StubOutcome::GuestCallback(GuestCallback::new(
+                target,
+                [control, 0, 0, 0, 0, 0, 0, 0],
+                |_, _| GuestCallbackResult::Return(0),
+            ))
+        }),
+    );
+
     // Narrow libc++ output streams. Store the buffer in the guest stringbuf's
     // own basic_string so its destructor follows the normal allocator path.
     reg.register(
@@ -385,6 +493,17 @@ pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
         reg.register(sym, stub_handler(|a, _, _| StubOutcome::Return(a.args[0])));
     }
     wide::install(reg, &heap);
+    exception_storage::install(reg, &heap);
+    let growth = heap.clone();
+    reg.register(
+        "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9__grow_byEmmmmmm",
+        stub_handler(
+            move |a, mem, _| match grow_by(mem, &mut growth.lock().unwrap(), a.args) {
+                Some(()) => StubOutcome::Return(0),
+                None => StubOutcome::Exit(134),
+            },
+        ),
+    );
     nothrow::install(reg, &heap);
     sort_i32::install(reg);
 
@@ -407,6 +526,86 @@ pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
                 return StubOutcome::Exit(134);
             }
             StubOutcome::Return(dst)
+        }),
+    );
+
+    for op in ["6__initEPKcm", "C1ERKS5_", "C2ERKS5_", "7reserveEm"] {
+        let h = heap.clone();
+        let symbol = format!("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE{op}");
+        reg.register(
+            &symbol,
+            stub_handler(move |a, mem, _| {
+                let [dst, src, n, ..] = a.args;
+                if op == "7reserveEm" {
+                    let Ok(header) = mem.read_array::<24>(dst) else {
+                        return StubOutcome::Exit(134);
+                    };
+                    let (len, cap) = if header[23] & 128 != 0 {
+                        (
+                            u64::from_le_bytes(header[8..16].try_into().unwrap()),
+                            u64::from_le_bytes(header[16..24].try_into().unwrap()) & !(1 << 63),
+                        )
+                    } else {
+                        (u64::from(header[23]), 23)
+                    };
+                    if src >= cap
+                        && (resize(mem, &h, dst, src, 0).is_err()
+                            || resize(mem, &h, dst, len, 0).is_err())
+                    {
+                        return StubOutcome::Exit(134);
+                    }
+                    return StubOutcome::Return(0);
+                }
+                let bytes = if op == "6__initEPKcm" {
+                    if n > HEAP_SIZE {
+                        return StubOutcome::Exit(134);
+                    }
+                    mem.read_bytes(src, n as usize).ok()
+                } else {
+                    read(mem, src)
+                };
+                let Some(data) = bytes else {
+                    return StubOutcome::Exit(134);
+                };
+                // Constructors receive uninitialized storage, never free its old bits.
+                if mem.write_bytes(dst, &[0; 24]).is_err()
+                    || assign(mem, &mut h.lock().unwrap(), dst, &data).is_none()
+                {
+                    return StubOutcome::Exit(134);
+                }
+                StubOutcome::Return(dst)
+            }),
+        );
+    }
+
+    let append_heap = heap.clone();
+    reg.register(
+        "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEmc",
+        stub_handler(move |a, mem, _| {
+            let [object, count, byte, ..] = a.args;
+            let length = match mem.read_bytes(object, 24) {
+                Ok(header) if header[23] & 128 != 0 => {
+                    u64::from_le_bytes(header[8..16].try_into().unwrap())
+                }
+                Ok(header) => u64::from(header[23]),
+                Err(_) => return StubOutcome::Exit(134),
+            };
+            match resize(
+                mem,
+                &append_heap,
+                object,
+                length.saturating_add(count),
+                byte as u8,
+            ) {
+                Ok(()) => StubOutcome::Return(object),
+                Err(message) => {
+                    eprintln!(
+                        "[compatibility] basic_string::append: {message} at call_site=0x{:x}",
+                        a.call_site
+                    );
+                    StubOutcome::Exit(134)
+                }
+            }
         }),
     );
 
@@ -772,6 +971,20 @@ mod resize_tests {
     }
 
     #[test]
+    fn append_count_and_char_crosses_inline_capacity() {
+        let (mut reg, mut mem) = fixture();
+        let symbol = "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEmc";
+        let args = [OBJECT, 20, b'/' as u64, 0, 0, 0, 0, 0];
+        assert_eq!(
+            reg.dispatch(symbol, args, 0, 0, 0, &mut mem),
+            Some(StubOutcome::Return(OBJECT))
+        );
+        let data = read(&mem, OBJECT).unwrap();
+        assert_eq!(&data[..3], &[0x61, 0, 0xff]);
+        assert_eq!(&data[3..], &[b'/'; 20]);
+    }
+
+    #[test]
     fn short_growth_preserves_nul_and_non_utf8_then_appends_the_fill_byte() {
         let (mut reg, mut mem) = fixture();
         assert_eq!(
@@ -956,4 +1169,36 @@ mod substring_tests {
             }
         }
     }
+}
+
+#[test]
+fn shared_weak_lock_cannot_revive_expired_objects() {
+    let mut reg = StubRegistry::with_builtins();
+    let mut mem = GuestMemory::new();
+    mem.map_region(0x1000, 4096);
+    let args = [0x1000, 0, 0, 0, 0, 0, 0, 0];
+    let lock = "__ZNSt3__119__shared_weak_count4lockEv";
+    let release = "__ZNSt3__119__shared_weak_count14__release_weakEv";
+    assert_eq!(
+        reg.dispatch(lock, args, 0, 0, 0, &mut mem),
+        Some(StubOutcome::Return(0x1000))
+    );
+    assert_eq!(mem.read_u64(0x1008).unwrap(), 1);
+    mem.write_u64(0x1008, u64::MAX).unwrap();
+    assert_eq!(
+        reg.dispatch(lock, args, 0, 0, 0, &mut mem),
+        Some(StubOutcome::Return(0))
+    );
+    mem.write_u64(0x1010, 1).unwrap();
+    mem.write_u64(0x1000, 0x1100).unwrap();
+    mem.write_u64(0x1118, 0x1200).unwrap();
+    assert_eq!(
+        reg.dispatch(release, args, 0, 0, 0, &mut mem),
+        Some(StubOutcome::Return(0))
+    );
+    let Some(StubOutcome::GuestCallback(cb)) = reg.dispatch(release, args, 0, 0, 0, &mut mem)
+    else {
+        panic!("no destructor")
+    };
+    assert_eq!((cb.addr, cb.args[0]), (0x1200, 0x1000));
 }

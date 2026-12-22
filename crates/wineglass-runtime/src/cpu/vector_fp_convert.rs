@@ -1,16 +1,69 @@
-//! AdvSIMD vector conversions between f32 and f64.
-
+//! AdvSIMD vector conversions between binary16, binary32 and binary64.
 use super::CpuState;
 
+fn widen_half(bits: u16) -> u32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = (bits >> 10) & 31;
+    let frac = u32::from(bits & 1023);
+    sign | match exp {
+        0 => (frac as f32 * (1.0 / 16777216.0)).to_bits(),
+        31 if frac == 0 => 0x7f80_0000,
+        31 => 0x7fc0_0000 | (frac << 13),
+        _ => ((u32::from(exp) + 112) << 23) | (frac << 13),
+    }
+}
+
+// Default round-to-nearest, ties-to-even, including the subnormal boundary.
+fn narrow_half(bits: u32) -> u16 {
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 255) as i32;
+    let frac = bits & 0x7f_ffff;
+    if exp == 255 && frac != 0 {
+        return sign | 0x7e00 | (frac >> 13) as u16;
+    }
+    if exp > 142 {
+        return sign | 0x7c00;
+    }
+    if exp < 102 {
+        return sign;
+    }
+    let (base, value, shift) = if exp <= 112 {
+        (0u32, frac | 0x80_0000, 126 - exp)
+    } else {
+        (((exp - 112) as u32) << 10, frac, 13)
+    };
+    let bias = (1u32 << (shift - 1)) - 1 + ((value >> shift) & 1);
+    sign | (base + ((value + bias) >> shift)) as u16
+}
+
 impl CpuState {
-    /// FCVTL/FCVTL2 and FCVTN/FCVTN2, single ↔ double. Half-precision and
-    /// FCVTXN's rounding-to-odd are distinct encodings, intentionally declined.
+    /// FCVTL/FCVTL2 and FCVTN/FCVTN2. FCVTXN uses a separate rounding mode.
     pub(super) fn vector_fp_convert(&mut self, w: u32) -> Option<()> {
         let upper = w & (1 << 30) != 0;
         let rn = ((w >> 5) & 31) as usize;
         let rd = (w & 31) as usize;
         let key = w & 0xbfff_fc00;
         let result = match key {
+            0x0e21_7800 => {
+                let src = self.get_q(rn) >> if upper { 64 } else { 0 };
+                let mut out = 0u128;
+                for i in 0..4 {
+                    out |= u128::from(widen_half((src >> (16 * i)) as u16)) << (32 * i);
+                }
+                out
+            }
+            0x0e21_6800 => {
+                let src = self.get_q(rn);
+                let mut out = 0u128;
+                for i in 0..4 {
+                    out |= u128::from(narrow_half((src >> (32 * i)) as u32)) << (16 * i);
+                }
+                if upper {
+                    (out << 64) | u128::from(self.get_q(rd) as u64)
+                } else {
+                    out
+                }
+            }
             0x0e61_7800 => {
                 let src = self.get_q(rn);
                 let lanes = if upper {
@@ -126,12 +179,34 @@ mod tests {
     }
 
     #[test]
-    fn vector_fp_convert_declines_half_and_round_to_odd_encodings() {
+    fn half_conversions_cover_subnormals_aliases_and_rounding() {
+        for h in 0..=u16::MAX {
+            let quiet = if h & 0x7fff > 0x7c00 { h | 0x200 } else { h };
+            assert_eq!(super::narrow_half(super::widen_half(h)), quiet);
+        }
+        assert_eq!(
+            super::narrow_half((1.0f32 + 1.0 / 2048.0).to_bits()),
+            0x3c00
+        );
+        assert_eq!(
+            super::narrow_half((1.0f32 + 3.0 / 2048.0).to_bits()),
+            0x3c02
+        );
+        let mut cpu = CpuState::new(0, 0);
+        cpu.set_q(0, 0x8000_7c00_bc00_0001);
+        assert_eq!(cpu.vector_fp_convert(0x0e21_7800), Some(()));
+        assert_eq!(cpu.get_q(0), 0x80000000_7f800000_bf800000_33800000);
+        assert_eq!(cpu.vector_fp_convert(0x4e21_6800), Some(()));
+        assert_eq!(cpu.get_q(0), 0x80007c00_bc000001_bf800000_33800000);
+        assert_eq!(cpu.vector_fp_convert(0x4e21_7800), Some(()));
+        assert_eq!(cpu.get_q(0), 0x80000000_7f800000_bf800000_33800000);
+    }
+
+    #[test]
+    fn vector_fp_convert_declines_round_to_odd_and_adjacent_encodings() {
         let mut cpu = CpuState::new(0, 0);
         cpu.set_q(2, u128::MAX);
         for w in [
-            0x0e21_7842, // FCVTL from half-precision.
-            0x4e21_6842, // FCVTN2 to half-precision.
             0x2e61_6842, // FCVTXN, round-to-odd, not FCVTN.
             0x0e61_7442, // Adjacent encoding.
         ] {

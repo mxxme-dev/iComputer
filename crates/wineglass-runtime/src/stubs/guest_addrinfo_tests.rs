@@ -192,7 +192,7 @@ fn darwin_addrinfo_observer_sees_only_exact_published_named_endpoints() {
 
     let mut exhausted = GuestMemory::new();
     exhausted.map_region(0x1000, 0x1000);
-    exhausted.map_region(0x6000_0000, 0x0800_0000); // Reserve all guest scratch space.
+    exhausted.map_region(0x6000_0000, 0x1000_0000); // Reserve all guest scratch space.
     exhausted
         .write_bytes(HOST, b"allocation.example.com\0")
         .unwrap();

@@ -47,11 +47,14 @@ impl CpuState {
 
     /// Signed/unsigned ADD/SUB long and wide, including upper-half forms.
     fn vector_widen_arithmetic(&mut self, w: u32) -> Option<()> {
-        let (wide_lhs, subtract) = match w & 0x9f20_fc00 {
-            0x0e20_0000 => (false, false), // SADDL/UADDL.
-            0x0e20_1000 => (true, false),  // SADDW/UADDW.
-            0x0e20_2000 => (false, true),  // SSUBL/USUBL.
-            0x0e20_3000 => (true, true),   // SSUBW/USUBW.
+        let opcode = w & 0x9f20_fc00;
+        let (wide_lhs, subtract) = match opcode {
+            0x0e20_8000 | 0x0e20_a000 | 0x0e20_c000 => (false, false), // MLAL, MLSL, MULL
+            0x0e20_5000 | 0x0e20_7000 => (false, false),               // ABAL, ABDL
+            0x0e20_0000 => (false, false),                             // SADDL/UADDL.
+            0x0e20_1000 => (true, false),                              // SADDW/UADDW.
+            0x0e20_2000 => (false, true),                              // SSUBL/USUBL.
+            0x0e20_3000 => (true, true),                               // SSUBW/USUBW.
             _ => return None,
         };
         let size = (w >> 22) & 3;
@@ -76,6 +79,7 @@ impl CpuState {
                 sign_extend(raw as i64, src_bits) as u128
             }
         };
+        let old = self.get_q((w & 31) as usize);
         let mut result = 0u128;
         for lane in 0..(64 / src_bits) {
             let destination_shift = lane * dst_bits;
@@ -85,10 +89,15 @@ impl CpuState {
                 extend(n, lane)
             };
             let rhs = extend(m, lane);
-            let value = if subtract {
-                lhs.wrapping_sub(rhs)
-            } else {
-                lhs.wrapping_add(rhs)
+            let acc = old >> destination_shift;
+            let value = match opcode {
+                0x0e20_8000 => acc.wrapping_add(lhs.wrapping_mul(rhs)),
+                0x0e20_a000 => acc.wrapping_sub(lhs.wrapping_mul(rhs)),
+                0x0e20_c000 => lhs.wrapping_mul(rhs),
+                0x0e20_5000 => acc.wrapping_add((lhs as i128).abs_diff(rhs as i128)),
+                0x0e20_7000 => (lhs as i128).abs_diff(rhs as i128),
+                _ if subtract => lhs.wrapping_sub(rhs),
+                _ => lhs.wrapping_add(rhs),
             };
             result |= (value & dst_mask) << destination_shift;
         }
@@ -242,7 +251,7 @@ mod tests {
         cpu.set_q(0, u128::MAX);
         for word in [
             0x0ee0_1040, // Would widen D lanes to 128 bits.
-            0x0ea0_8000, // SMLAL, not widening add/sub.
+            0x0ea0_9000, // SQDMLAL is a separate saturating instruction.
             0x0ea0_8400, // Integer vector ADD, not widening.
         ] {
             assert_eq!(cpu.vector_widen(word), None);
@@ -263,5 +272,27 @@ mod tests {
             assert_eq!(cpu.vector_widen(w), None, "{w:#010x}");
             assert_eq!(cpu.get_q(0), u128::MAX);
         }
+    }
+}
+
+#[test]
+fn widening_products_and_differences() {
+    let mut c = CpuState::new(0, 0);
+    c.set_q(1, u64::MAX as u128);
+    c.set_q(19, (3 << 32) | 0xffff_ffff);
+    c.set_q(17, (4 << 32) | 2);
+    assert_eq!(c.vector_widen(0x2eb1_8261), Some(()));
+    assert_eq!(c.get_q(1), (12 << 64) | 0x1_ffff_fffd);
+    for (op, expected) in [
+        (0x4e22_c020, 0xfffa),
+        (0x4e22_a020, 7),
+        (0x4e22_5020, 6),
+        (0x4e22_7020, 5),
+    ] {
+        c.set_q(0, 1);
+        c.set_q(1, 254 << 64);
+        c.set_q(2, 3 << 64);
+        assert_eq!(c.vector_widen(op), Some(()));
+        assert_eq!(c.get_q(0), expected);
     }
 }

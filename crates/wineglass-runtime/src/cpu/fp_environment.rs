@@ -72,6 +72,11 @@ impl FpEnvironment {
 }
 
 impl CpuState {
+    /// Guest floating-point control mode for exact native asset-cache keys.
+    pub fn fp_control_register(&self) -> u32 {
+        self.fp_environment.control
+    }
+
     pub(super) fn fp_system_register(&mut self, w: u32) -> Option<()> {
         let rt = w & 31;
         match w & 0xffff_ffe0 {
@@ -243,5 +248,10 @@ mod tests {
         assert_eq!(m.cpu.get_q(21), 0xeedd_ccbb_aa99_8877_6655_4433_2211_00ff);
         m.step().unwrap();
         assert_eq!(m.cpu.get_q(22), singles([0, u32::MAX, 0, u32::MAX]));
+    }
+}
+impl FpEnvironment {
+    pub(super) fn mark_saturated(&mut self) {
+        self.status |= 1 << 27;
     }
 }

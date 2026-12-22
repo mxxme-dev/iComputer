@@ -5,6 +5,19 @@ use std::time::{Duration, Instant};
 const EOVERFLOW: u32 = 84;
 
 impl Threads {
+    pub(in crate::cpu) fn active_is_asleep(&self) -> bool {
+        if self.on_main_thread() && !self.main_waiting() { return false; }
+        self.blocked.iter().any(|&(id, wait)| id == self.active && matches!(wait, Wait::Sleep(_)))
+    }
+
+    pub(in crate::cpu) fn abandon_active_sleep(&mut self) {
+        let active = self.active;
+        let pos = self.blocked.iter().position(|&(id, wait)| id == active && matches!(wait, Wait::Sleep(_)));
+        if let Some(i) = pos {
+            self.blocked.remove(i);
+        }
+    }
+
     pub(super) fn next_sleep_deadline(&self) -> Option<Instant> {
         self.blocked
             .iter()
@@ -30,14 +43,39 @@ impl Threads {
 
 impl Machine {
     pub(super) fn pthread_usleep(&mut self, useconds: u32) -> Result<u64, ExecError> {
-        if useconds == 0 {
-            return Ok(0);
+        self.pthread_sleep_for(Duration::from_micros(u64::from(useconds)))
+    }
+
+    fn sleep_error(&mut self, code: u32) -> Result<u64, ExecError> {
+        let errno = self.pthread_errno_address()?;
+        self.memory.write_u32(errno, code)?;
+        Ok(u64::from(u32::MAX)) // Darwin C int -1.
+    }
+
+    pub(super) fn pthread_nanosleep(&mut self, req: u64, rem: u64) -> Result<u64, ExecError> {
+        // Darwin arm64 timespec is a signed 64-bit time_t and long. Snapshot
+        // both before parking; rem is permitted to alias req.
+        if req == 0 || (rem != 0 && !self.memory.is_mapped(rem, 16)) {
+            return self.sleep_error(14); // EFAULT
         }
-        let interval = Duration::from_micros(u64::from(useconds));
+        let Ok(raw) = self.memory.read_array::<16>(req) else {
+            return self.sleep_error(14);
+        };
+        let sec = i64::from_le_bytes(raw[..8].try_into().unwrap());
+        let nsec = i64::from_le_bytes(raw[8..].try_into().unwrap());
+        if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+            return self.sleep_error(22); // EINVAL
+        }
+        // A remaining interval is returned on signal interruption. Guest
+        // signal delivery is not implemented: never invent EINTR or write
+        // the optional remainder on ordinary completion.
+        self.pthread_sleep_for(Duration::new(sec as u64, nsec as u32))
+    }
+
+    fn pthread_sleep_for(&mut self, interval: Duration) -> Result<u64, ExecError> {
+        if interval.is_zero() { return Ok(0); }
         let Some(deadline) = Instant::now().checked_add(interval) else {
-            let errno = self.pthread_errno_address()?;
-            self.memory.write_u32(errno, EOVERFLOW)?;
-            return Ok(u64::from(u32::MAX)); // C int -1.
+            return self.sleep_error(EOVERFLOW);
         };
         // Its return PC/status is saved in the parked context. The guest has
         // no signal-delivery mechanism yet, so only this deadline wakes it.
@@ -55,9 +93,12 @@ impl Machine {
             if !self.threads.main_waiting() || !self.threads.ready.is_empty() {
                 break;
             }
-            // With both main and all workers parked, wait for the nearest
-            // deadline rather than spinning. Never do this in a worker slice.
-            std::thread::sleep(deadline.duration_since(now));
+            // No runnable guest: idle for at most a few milliseconds, then
+            // return to the outer scheduler for cancellation and watchdogs.
+            // Never wait on a worker slice or shorten the guest's deadline.
+            std::thread::sleep(deadline.duration_since(now).min(Duration::from_millis(5)));
+            self.threads.wake_sleepers(Instant::now());
+            break;
         }
         if let Some(status) = self.threads.main_status.take() {
             self.cpu.x[0] = status;
@@ -77,6 +118,9 @@ mod tests {
     const HANDLE: u64 = 0x1410;
     const RESULT: u64 = 0x1420;
     const USLEEP: u64 = 0x1800;
+    const NANO: u64 = 0x1820;
+    const REQ: u64 = 0x1460;
+    const REM: u64 = 0x1480;
     const JOIN: u64 = 0x1810;
     const SHORT_US: u64 = 2500;
 
@@ -103,7 +147,7 @@ mod tests {
             }
         }
         let stubs = StubRegistry::with_builtins();
-        let imports = [("_usleep", USLEEP), ("_pthread_join", JOIN)]
+        let imports = [("_usleep", USLEEP), ("_pthread_join", JOIN), ("_nanosleep", NANO)]
             .into_iter()
             .map(|(name, stub_addr)| ResolvedImport {
                 known: stubs.has_handler(name),
@@ -120,6 +164,59 @@ mod tests {
             .unwrap();
         assert_eq!(m.cpu.x[0], 0);
         m.memory.read_u64(HANDLE).unwrap()
+    }
+
+    fn request(m: &mut Machine, sec: i64, ns: i64) {
+        m.memory.write_u64(REQ, sec as u64).unwrap();
+        m.memory.write_u64(REQ+8, ns as u64).unwrap();
+    }
+
+    #[test]
+    fn nanosleep_checks_both_timespec_fields_and_pointer_bounds() {
+        let mut m=machine();
+        let err=m.pthread_errno_address().unwrap();
+        m.memory.write_bytes(REM,&[0x5a;16]).unwrap();
+        for (sec,ns,p,r,code) in [(-1,0,REQ,REM,22),(0,-1,REQ,REM,22),(0,1_000_000_000,REQ,REM,22),
+                                    (0,0,0,REM,14),(0,0,0x1ff8,REM,14),(0,0,REQ,0x1ff8,14)] {
+            request(&mut m,sec,ns);
+            assert_eq!(m.call_guest_callback(NANO,&[p,r],&[],16).unwrap(),i64::from(u32::MAX));
+            assert_eq!(m.memory.read_u32(err).unwrap(),code);
+            assert!(!m.threads.main_waiting());
+        }
+        assert_eq!(m.memory.read_array::<16>(REM).unwrap(),[0x5a;16]);
+        request(&mut m,0,0);
+        assert_eq!(m.call_guest_callback(NANO,&[REQ,REQ],&[],16).unwrap(),0);
+    }
+
+    #[test]
+    fn nanosleep_parks_only_the_caller_and_keeps_remainder_on_completion() {
+        let mut m=machine();
+        m.memory.write_bytes(REM,&[0x5a;16]).unwrap();
+        spawn(&mut m,WORKER_WRITE,FLAG);
+        request(&mut m,0,16_777_216); // top of the Unity lock-backoff range
+        let now=Instant::now();
+        m.cpu.pc=NANO;
+        m.cpu.x[30]=PC;
+        m.cpu.x[0]=REQ;
+        m.cpu.x[1]=REM;
+        m.step().unwrap();
+        assert!(m.threads.main_waiting());
+        m.pump_pthreads().unwrap();
+        assert_eq!(m.memory.read_u32(FLAG).unwrap(),42);
+        while m.threads.main_waiting() { m.pump_pthreads().unwrap(); }
+        assert!(now.elapsed()>=Duration::from_nanos(16_777_216));
+        assert_eq!(m.memory.read_array::<16>(REM).unwrap(),[0x5a;16]);
+    }
+
+    #[test]
+    fn nanosleep_watchdog_can_abandon_an_idle_call_without_poisoning_next_callback() {
+        let mut m=machine();
+        request(&mut m,10,0);
+        assert!(matches!(m.call_guest_callback_with_timeout(NANO,&[REQ,0],&[],Duration::from_millis(10)),
+                         Err(crate::ExecError::CallbackDeadline{..})));
+        assert!(!m.threads.main_waiting());
+        request(&mut m,0,0);
+        assert_eq!(m.call_guest_callback(NANO,&[REQ,0],&[],16).unwrap(),0);
     }
 
     #[test]

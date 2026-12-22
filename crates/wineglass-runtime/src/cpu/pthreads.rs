@@ -148,6 +148,7 @@ mod wait_queue {
 
 pub(super) struct Threads {
     active: u64,
+    main_stack: (u64, u64),
     next_id: u64,
     addressable: bool,
     workers: BTreeMap<u64, Worker>,
@@ -160,9 +161,10 @@ pub(super) struct Threads {
     destroyed_locks: BTreeSet<u64>,
     conditions: BTreeSet<u64>,
     names: BTreeMap<u64, String>,
+    cancellation_disabled: BTreeSet<u64>,
+    tsd_bases: BTreeMap<u64, u64>,
     errno_slots: BTreeMap<u64, u64>,
     keys: BTreeMap<u64, TlsDestructor>,
-    values: BTreeMap<(u64, u64), u64>,
     libcpp_key: Option<u64>,
     main_status: Option<u64>,
 }
@@ -171,6 +173,7 @@ impl Default for Threads {
     fn default() -> Self {
         Self {
             active: MAIN,
+            main_stack: (0, 0),
             next_id: MAIN + 1,
             addressable: false,
             workers: BTreeMap::new(),
@@ -183,9 +186,10 @@ impl Default for Threads {
             destroyed_locks: BTreeSet::new(),
             conditions: BTreeSet::new(),
             names: BTreeMap::new(),
+            cancellation_disabled: BTreeSet::new(),
+            tsd_bases: BTreeMap::new(),
             errno_slots: BTreeMap::new(),
             keys: BTreeMap::new(),
-            values: BTreeMap::new(),
             libcpp_key: None,
             main_status: None,
         }
@@ -216,7 +220,8 @@ impl Threads {
     }
 
     fn available_key(&self) -> Option<u64> {
-        (1..=MAX_TLS_KEYS).find(|key| !self.keys.contains_key(key))
+        // Keep low system slots separate from dynamically allocated keys.
+        (256..256 + MAX_TLS_KEYS).find(|key| !self.keys.contains_key(key))
     }
 
     pub(super) fn main_waiting(&self) -> bool {
@@ -225,6 +230,16 @@ impl Threads {
 
     pub(super) fn on_main_thread(&self) -> bool {
         self.active == MAIN
+    }
+
+    pub(super) fn cxx_stack(&self) -> Option<std::ops::Range<u64>> {
+        if self.active == MAIN {
+            let (top, size) = self.main_stack;
+            (size != 0).then_some(top.checked_sub(size)?..top)
+        } else {
+            let w = self.workers.get(&self.active)?;
+            (w.result.is_none()).then_some(w.stack..w.stack_top)
+        }
     }
 
     pub(super) fn current_id(&self) -> u64 {
@@ -373,10 +388,17 @@ impl Machine {
         };
         let active = self.threads.active;
         let status = match op {
+            "dispatch_retain" | "dispatch_release" => {
+                self.dispatch_object_ref(a, op == "dispatch_retain")?
+            }
+            "dispatch_semaphore_create"
+            | "dispatch_semaphore_wait"
+            | "dispatch_semaphore_signal" => self.dispatch_semaphore_call(op, a, b),
             "semaphore_create" | "semaphore_destroy" | "semaphore_signal" | "semaphore_wait" => {
                 self.mach_semaphore_call(op, a, b, c, d)
             }
             "usleep" => self.pthread_usleep(a as u32)?,
+            "nanosleep" => self.pthread_nanosleep(a, b)?,
             "pthread_create" => self.pthread_create(a, b, c, d),
             "pthread_join" => self.pthread_join(a, JoinCompletion::PthreadResult(b)),
             "ZNSt3__16thread4joinEv" => {
@@ -443,24 +465,57 @@ impl Machine {
                     EINVAL
                 } else {
                     self.threads.keys.remove(&a);
-                    self.threads.values.retain(|&(_, key), _| key != a);
+                    for &base in self.threads.tsd_bases.values() {
+                        self.memory.write_u64(base + a * 8, 0)?;
+                    }
                     0
                 }
             }
-            "pthread_getspecific" => self.threads.values.get(&(active, a)).copied().unwrap_or(0),
+            "pthread_getspecific" => match self.threads.tsd_bases.get(&active) {
+                Some(&base) if self.threads.keys.contains_key(&a) => {
+                    self.memory.read_u64(base + a * 8)?
+                }
+                _ => 0,
+            },
             "pthread_setspecific" => {
                 if !self.threads.keys.contains_key(&a) {
                     EINVAL
                 } else {
-                    if b == 0 {
-                        self.threads.values.remove(&(active, a));
+                    let base = self.pthread_tsd_base()?;
+                    self.memory.write_u64(base + a * 8, b)?;
+                    0
+                }
+            }
+            // Darwin uses 1 for enabled (initial state) and 0 for disabled.
+            // This tracks the state only. No cancellation requests are delivered.
+            "pthread_setcancelstate" => {
+                let state = a as u32;
+                if state > 1 {
+                    EINVAL
+                } else {
+                    let old = !self.threads.cancellation_disabled.contains(&active);
+                    if b != 0 {
+                        self.memory.write_u32(b, u32::from(old))?;
+                    }
+                    if state == 0 {
+                        self.threads.cancellation_disabled.insert(active);
                     } else {
-                        self.threads.values.insert((active, a), b);
+                        self.threads.cancellation_disabled.remove(&active);
                     }
                     0
                 }
             }
             "pthread_self" => active,
+            op @ ("pthread_get_stackaddr_np" | "pthread_get_stacksize_np") => {
+                let (top, size) = if a == MAIN {
+                    self.threads.main_stack
+                } else if let Some(worker) = self.threads.workers.get(&a).filter(|w| w.result.is_none()) {
+                    (worker.stack_top, worker.stack_top - worker.stack)
+                } else {
+                    (0, 0)
+                };
+                if op == "pthread_get_stackaddr_np" { top } else { size }
+            }
             "pthread_equal" => u64::from(a == b),
             "pthread_threadid_np" => {
                 let id = if a == 0 { active } else { a };
@@ -674,6 +729,10 @@ impl Machine {
         }
     }
 
+    pub fn set_main_stack_bounds(&mut self, top: u64, size: u64) {
+        self.threads.main_stack = (top, size);
+    }
+
     /// Some Darwin runtimes store cleanup handlers at pthread_self() + 8.
     pub fn enable_addressable_workers(&mut self) {
         self.threads.addressable = true;
@@ -801,6 +860,22 @@ impl Machine {
         0
     }
 
+    pub(super) fn pthread_tsd_base(&mut self) -> Result<u64, ExecError> {
+        let id = self.threads.active;
+        if let Some(&base) = self.threads.tsd_bases.get(&id) {
+            return Ok(base);
+        }
+        let errno = self.pthread_errno_address()?;
+        let base = self
+            .memory
+            .allocate_scratch(8192)
+            .ok_or(ExecError::Pthread("cannot allocate guest TSD"))?;
+        self.memory.write_u64(base, id)?;
+        self.memory.write_u64(base + 8, errno)?;
+        self.threads.tsd_bases.insert(id, base);
+        Ok(base)
+    }
+
     pub(super) fn pthread_errno_address(&mut self) -> Result<u64, ExecError> {
         let id = self.threads.active;
         if let Some(&address) = self.threads.errno_slots.get(&id) {
@@ -844,16 +919,17 @@ impl Machine {
         }
         let candidate = {
             let worker = self.threads.workers.get_mut(&id).unwrap();
-            let entries = &self.threads.values;
-            let keys = &self.threads.keys;
+            let Some(&base) = self.threads.tsd_bases.get(&id) else {
+                return Ok(false);
+            };
             let eligible = |seen: &BTreeSet<u64>| {
-                entries
-                    .range((id, 0)..=(id, u64::MAX))
-                    .find_map(|(&(_, key), &value)| {
-                        let destructor = *keys.get(&key)?;
-                        (!seen.contains(&key) && !matches!(destructor, TlsDestructor::None))
-                            .then_some((key, value, destructor))
-                    })
+                self.threads.keys.iter().find_map(|(&key, &destructor)| {
+                    if seen.contains(&key) || matches!(destructor, TlsDestructor::None) {
+                        return None;
+                    }
+                    let value = self.memory.read_u64(base + key * 8).ok()?;
+                    (value != 0).then_some((key, value, destructor))
+                })
             };
             let mut item = eligible(&worker.tls_seen);
             if item.is_none()
@@ -872,7 +948,8 @@ impl Machine {
         let Some((key, value, destructor)) = candidate else {
             return Ok(false);
         };
-        self.threads.values.remove(&(id, key));
+        self.memory
+            .write_u64(self.threads.tsd_bases[&id] + key * 8, 0)?;
         match destructor {
             TlsDestructor::Guest(address) => {
                 self.cpu.pc = address;
@@ -900,7 +977,10 @@ impl Machine {
     fn pthread_finish_worker(&mut self, id: u64, value: u64) -> Result<(), ExecError> {
         self.threads.stub_waits.remove(&id);
         self.discard_macho_tlv(id);
-        self.threads.values.retain(|&(thread, _), _| thread != id);
+        self.threads.cancellation_disabled.remove(&id);
+        if let Some(base) = self.threads.tsd_bases.remove(&id) {
+            self.memory.release_scratch(base);
+        }
         if let Some(address) = self.threads.errno_slots.remove(&id) {
             self.memory.release_scratch(address);
         }
@@ -938,7 +1018,10 @@ impl Machine {
             self.threads.blocked.discard_thread(id);
             self.threads.stub_waits.remove(&id);
             self.threads.names.remove(&id);
-            self.threads.values.retain(|&(thread, _), _| thread != id);
+            self.threads.cancellation_disabled.remove(&id);
+            if let Some(base) = self.threads.tsd_bases.remove(&id) {
+                self.memory.release_scratch(base);
+            }
             if let Some(address) = self.threads.errno_slots.remove(&id) {
                 self.memory.release_scratch(address);
             }
@@ -977,6 +1060,9 @@ impl Machine {
     pub(super) fn pump_pthreads(&mut self) -> Result<(), ExecError> {
         if self.threads.active != MAIN {
             return Err(ExecError::Pthread("recursive scheduling is unsupported"));
+        }
+        if let Some(s) = &mut self.pc_bins {
+            s.main_boundary(self.steps, self.cpu.pc);
         }
         self.service_guest_stub_waiters()?;
         self.service_thread_sleepers();
@@ -1025,6 +1111,9 @@ impl Machine {
                         break;
                     }
                 }
+            }
+            if let Some(s) = &mut self.pc_bins {
+                s.worker_boundary(self.steps, self.cpu.pc);
             }
             if result.is_err() {
                 self.unwind_active_guest_callbacks();

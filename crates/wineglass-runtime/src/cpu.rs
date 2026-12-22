@@ -2,12 +2,14 @@
 //! and small hand-written test programs. This is a spike, not Dynarmic:
 //! see docs/ARCHITECTURE.md for the documented migration path.
 
+mod cxx_unwind;
 mod diagnostic_markers;
 mod fp_environment;
 mod int_bitops;
 #[cfg(test)]
 mod memory_perf_tests;
 mod performance;
+mod pc_bins;
 mod pthreads;
 mod scalar_fp_route;
 mod scalar_lane;
@@ -31,9 +33,11 @@ mod vector_permute;
 mod vector_reduce;
 mod vector_replicate;
 mod vector_round;
+mod memory_fault_trace;
 mod vector_shift;
 mod vector_table;
 mod vector_widen;
+mod vector_extended;
 
 use crate::memory::{GuestMemory, MemoryError};
 use crate::stubs::{ResolvedImport, StubOutcome, StubRegistry};
@@ -45,6 +49,7 @@ pub use performance::SlowCallbackReport;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecError {
+    StartupCancelled,
     GuestAssertion {
         function: String,
         file: String,
@@ -66,6 +71,10 @@ pub enum ExecError {
         thread: u64,
         entry: u64,
         error: Box<ExecError>,
+    },
+    UnsupportedExceptionUnwind {
+        symbol: String,
+        call_site: u64,
     },
     UnknownImport {
         name: String,
@@ -118,6 +127,10 @@ impl fmt::Display for ExecError {
             Self::GuestWorkerFault { thread, entry, error } => {
                 write!(f, "guest pthread {thread} (entry={entry:#x}) failed: {error}")
             }
+            Self::UnsupportedExceptionUnwind { symbol, call_site } => write!(
+                f,
+                "guest C++ exception unwinding is not supported: {symbol} called from {call_site:#x}"
+            ),
             Self::UnknownImport {
                 name,
                 library,
@@ -136,6 +149,7 @@ impl fmt::Display for ExecError {
                     "unsupported AArch64 instruction 0x{word:08x} at pc=0x{pc:x} (interpreter subset; Dynarmic migration documented)"
                 )
             }
+            Self::StartupCancelled => f.write_str("startup cancelled"),
             Self::StepLimit { max_steps, pc } => write!(
                 f,
                 "step limit {max_steps} exceeded at {pc:#x}"
@@ -318,7 +332,9 @@ pub struct Machine {
     pub trace: bool,
     instruction_observer: Option<InstructionObservation>,
     display_profile: Option<Box<performance::Profile>>,
+    pc_bins: Option<Box<pc_bins::Sample>>,
     diagnostic_markers: diagnostic_markers::DiagnosticMarkers,
+    cxx_images: Vec<cxx_unwind::Image>,
     sorting: bool,
     threads: pthreads::Threads,
     guest_callbacks: stub_callbacks::GuestCallbacks,
@@ -326,6 +342,7 @@ pub struct Machine {
     next_thread_slice: u64,
     fast_pair_probe: bool,
     fast_scalar_fp_memory: bool,
+    pub startup_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     fast_instruction_slice: bool,
     pub auto_stub: bool,
     auto_stub_calls: BTreeMap<u64, u64>,
@@ -353,7 +370,9 @@ impl Machine {
             trace: false,
             instruction_observer: None,
             display_profile: None,
+            pc_bins: None,
             diagnostic_markers: diagnostic_markers::DiagnosticMarkers::default(),
+            cxx_images: Vec::new(),
             sorting: false,
             threads: pthreads::Threads::default(),
             guest_callbacks: stub_callbacks::GuestCallbacks::default(),
@@ -361,6 +380,7 @@ impl Machine {
             next_thread_slice: 2048,
             fast_pair_probe: std::env::var_os("WINEGLASS_FAST_PAIR_PROBE").as_deref()
                 == Some(std::ffi::OsStr::new("1")),
+            startup_cancel: None,
             fast_instruction_slice: std::env::var_os("WINEGLASS_FAST_INSTRUCTION_SLICE").as_deref()
                 == Some(std::ffi::OsStr::new("1")),
             fast_scalar_fp_memory: std::env::var_os("WINEGLASS_FAST_SCALAR_FP_MEMORY").as_deref()
@@ -466,7 +486,7 @@ impl Machine {
         self.call_guest_callback_with_budget(fn_addr, args, fp_args, None, Some(timeout))
     }
 
-    fn call_guest_callback_with_budget(
+    pub fn call_guest_callback_with_budget(
         &mut self,
         fn_addr: u64,
         args: &[u64],
@@ -475,6 +495,7 @@ impl Machine {
         timeout: Option<Duration>,
     ) -> Result<i64, ExecError> {
         let saved = self.cpu.clone();
+        let entered_asleep = self.threads.active_is_asleep();
         self.cpu.pc = fn_addr;
         self.cpu.x[30] = EXIT_SENTINEL;
         for (i, &v) in args.iter().take(8).enumerate() {
@@ -488,10 +509,20 @@ impl Machine {
             max_steps.map(|limit| start_steps.saturating_add(limit)),
             timeout,
         );
+        if result.is_err() && !entered_asleep {
+            // The caller's CPU is about to be restored. Do not retain a sleep
+            // begun by this abandoned callback and block the following one.
+            self.threads.abandon_active_sleep();
+        }
         let fp_environment = self.cpu.fp_environment;
         self.cpu = saved;
         self.cpu.fp_environment = fp_environment;
         result
+    }
+
+    pub fn run_unlimited(&mut self) -> Result<RunOutcome, ExecError> {
+        let code = self.run_to_exit_with_budget(None, None)?;
+        Ok(self.outcome(code))
     }
 
     pub fn run(&mut self, max_steps: u64) -> Result<RunOutcome, ExecError> {
@@ -731,7 +762,10 @@ impl Machine {
             self.cpu.pc = next;
             if let Err(e) = self.execute(word, pc, next) {
                 return Err(match e {
-                    ExecError::Memory(error) => ExecError::GuestMemoryFault { pc, lr, error },
+                    ExecError::Memory(error) => {
+                        memory_fault_trace::note(self, pc, lr, &error);
+                        ExecError::GuestMemoryFault { pc, lr, error }
+                    },
                     other => other,
                 });
             }
@@ -763,7 +797,7 @@ impl Machine {
         let mut iterations = 0u32;
         loop {
             if let Some((started, timeout)) = watchdog {
-                if iterations % 1024 == 0 && started.elapsed() >= timeout {
+                if (iterations % 1024 == 0 || self.threads.main_waiting()) && started.elapsed() >= timeout {
                     return Err(ExecError::CallbackDeadline {
                         timeout,
                         pc: self.cpu.pc,
@@ -773,6 +807,9 @@ impl Machine {
             }
             let mut waiting = self.threads.main_waiting();
             if waiting || self.steps >= self.next_thread_slice {
+                if self.startup_cancel.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                    return Err(ExecError::StartupCancelled);
+                }
                 self.pump_pthreads()?;
                 self.next_thread_slice = self.steps.saturating_add(2048);
                 waiting = self.threads.main_waiting();
@@ -904,7 +941,10 @@ impl Machine {
         let pc = self.cpu.pc;
         let lr = self.cpu.x[30];
         let result = self.step().map_err(|error| match error {
-            ExecError::Memory(error) => ExecError::GuestMemoryFault { pc, lr, error },
+            ExecError::Memory(error) => {
+                        memory_fault_trace::note(self, pc, lr, &error);
+                        ExecError::GuestMemoryFault { pc, lr, error }
+                    },
             other => other,
         })?;
         if result.is_none()
@@ -1134,6 +1174,79 @@ impl Machine {
                 Some(StubOutcome::MissingMessage) => {
                     self.return_empty(call_site);
                     return Ok(None);
+                }
+                // Throw never returns. Falling through an unresolved throw would
+                // execute unreachable guest code as if the exception were handled.
+                None if matches!(
+                    res.name.as_str(),
+                    "__cxa_throw" | "___cxa_throw" | "__cxa_rethrow" | "___cxa_rethrow"
+                ) => {
+                    let event = if res.name.trim_start_matches('_') == "cxa_rethrow" {
+                        crate::crash_summary::Event::Rethrow
+                    } else {
+                        crate::crash_summary::Event::Throw
+                    };
+                    crate::crash_summary::event(event, self.threads.on_main_thread(), call_site,
+                        self.cpu.sp, self.cpu.x[29], |p| self.memory.read_u64(p).ok(),
+                        |p,n| self.memory.is_mapped(p,n));
+                    // Explicit legacy developer trace. The GUI never enables this
+                    // raw stream; its safe crash report above reads no object data.
+                    if std::env::var_os("WINEGLASS_TRACE_EXCEPTION").is_some() {
+                        let read = |p| self.memory.read_u64(p).unwrap_or_default();
+                        let name = |p| self.memory.read_cstring(p, 160).unwrap_or_default();
+                        let obj = read(args[0]);
+                        let class = read(obj);
+                        eprintln!("[exception] args={:x?} type={} object={obj:#x} class={}", &args[..3],
+                            name(read(args[1].wrapping_add(8))), name(read(class.wrapping_add(16))));
+                        if name(read(args[1].wrapping_add(8))) == "22Il2CppExceptionWrapper" {
+                            for offset in (16..192).step_by(8) {
+                            let msg = read(obj.wrapping_add(offset));
+                            let ty = name(read(read(msg).wrapping_add(16)));
+                            if msg == 0 { continue; }
+                            eprintln!("[exception] +{offset} {msg:#x} {ty:?}");
+                            if ty != "String" {continue;}
+                            let n = self.memory.read_u32(msg.wrapping_add(16)).unwrap_or(0).min(512);
+                            let bytes = self.memory.read_bytes(msg.wrapping_add(20), n as usize * 2).unwrap_or_default();
+                            let units: Vec<_> = bytes.chunks_exact(2).map(|p| u16::from_le_bytes([p[0],p[1]])).collect();
+                            eprintln!("[exception] message={:?}", String::from_utf16_lossy(&units));
+                            }
+                        }
+                        let mut fp = self.cpu.x[29];
+                        for _ in 0..28 {
+                            if fp == 0 { break; }
+                            eprintln!("[exception] frame {fp:#x} return={:#x}", read(fp.wrapping_add(8)));
+                            fp = read(fp);
+                        }
+                    }
+                    if res.name.trim_start_matches('_')=="cxa_throw" && self.try_primary_throw(args,call_site) {
+                        return Ok(None);
+                    }
+                    return Err(ExecError::UnsupportedExceptionUnwind {
+                        symbol: res.name.clone(),
+                        call_site,
+                    });
+                }
+                None if res.name.trim_start_matches('_') == "cxa_begin_catch" => {
+                    let Some(obj)=self.stubs.cxx_begin(self.threads.current_id(),&mut self.memory,args[0]) else {
+                        return Err(ExecError::UnsupportedExceptionUnwind {symbol:res.name.clone(),call_site})
+                    };
+                    self.cpu.x[0]=obj;self.cpu.pc=call_site;return Ok(None)
+                }
+                None if res.name.trim_start_matches('_') == "cxa_end_catch" => {
+                    if !self.stubs.cxx_end(self.threads.current_id(),&mut self.memory) {
+                        return Err(ExecError::UnsupportedExceptionUnwind {symbol:res.name.clone(),call_site})
+                    }
+                    self.cpu.pc=call_site;return Ok(None)
+                }
+                // Refcounts, dependent exceptions, rethrow/resume and foreign
+                // cleanup are NOT equivalent to returning zero from an import.
+                None if matches!(res.name.trim_start_matches('_'),
+                    "Unwind_Resume"|"Unwind_Resume_or_Rethrow"|"Unwind_DeleteException"|"Unwind_RaiseException"|
+                    "cxa_allocate_dependent_exception"|"cxa_free_dependent_exception"|"cxa_init_primary_exception"|
+                    "cxa_current_primary_exception"|"cxa_rethrow_primary_exception"|"cxa_get_globals"|"cxa_get_globals_fast"|
+                    "cxa_increment_exception_refcount"|"cxa_decrement_exception_refcount"|"cxa_get_exception_ptr"|
+                    "cxa_current_exception_type"|"cxa_uncaught_exception"|"cxa_uncaught_exceptions"|"cxa_call_unexpected") => {
+                    return Err(ExecError::UnsupportedExceptionUnwind {symbol:res.name.clone(),call_site})
                 }
                 None if self.auto_stub && !res.known => {
                     let count = self.auto_stub_calls.entry(pc).or_default();
@@ -1397,6 +1510,15 @@ impl Machine {
     }
 
     fn execute_integer_memory(&mut self, w: u32) -> Result<(), ExecError> {
+        // PRFM and PRFUM are cache hints. In particular a conservative GC
+        // can prefetch a possible pointer before verifying that it is mapped.
+        if w & 0xffc0_0000 == 0xf980_0000
+            || w & 0xffe0_0c00 == 0xf880_0000
+            || w & 0xffe0_0c00 == 0xf8a0_0800
+        {
+            return Ok(());
+        }
+
         // LDR/STR register offset & unscaled/pre/post immediate:
         // bits 29..24 = 111000 (bit21 distinguishes register-offset form)
         if (w & 0x0100_0000) == 0 {
@@ -1515,8 +1637,8 @@ impl Machine {
     }
 
     fn execute_legacy(&mut self, w: u32, pc: u64, next: u64) -> Result<(), ExecError> {
-        // NOP
-        if w == 0xD503_201F {
+        // YIELD and SEVL are hints on this non-blocking scheduler. Guest threads already rotate on bounded slices.
+        if matches!(w, 0xd503_201f | 0xd503_203f | 0xd503_20bf) {
             return Ok(());
         }
         // SVC
@@ -2031,6 +2153,12 @@ impl Machine {
                 .write(rd, if sf == 1 { r } else { (r as u32) as u64 });
             return Ok(());
         }
+        // Darwin uses TPIDRRO_EL0 as the current thread's TSD base.
+        if w & 0xffff_ffe0 == 0xd53b_d060 {
+            let base = self.pthread_tsd_base()?;
+            self.cpu.write(w & 31, base);
+            return Ok(());
+        }
         // EL0 NZCV accesses expose only the current CPU's four condition flags.
         if w & 0xffdf_ffe0 == 0xd51b_4200 {
             let rt = w & 31;
@@ -2076,6 +2204,11 @@ impl Machine {
                 }
                 self.cpu.write((w >> 16) & 31, (!ok) as u64);
             }
+            return Ok(());
+        }
+        // DMB, DSB and ISB SY: guest threads run cooperatively, memory
+        // writes are synchronous and code fetches observe invalidations.
+        if matches!(w & 0xffff_f0ff,0xd503_309f|0xd503_30bf) || w==0xd503_3fdf {
             return Ok(());
         }
         // Exclusive operations in the single-threaded guest memory model.
@@ -2209,6 +2342,9 @@ impl Machine {
         if let Some(result) = self.vector_replicate(w) {
             return result;
         }
+        if let Some(result) = self.structure_lane(w) {
+            return result;
+        }
         if self.cpu.extra_vector_op(w) {
             return Ok(());
         }
@@ -2221,6 +2357,7 @@ impl Machine {
             || self.cpu.vector_misc(w).is_some()
             || self.cpu.vector_round(w).is_some()
             || self.cpu.vector_mul(w).is_some()
+            || self.cpu.extended_simd(w).is_some()
             || self.cpu.vector_narrow(w).is_some()
             || self.cpu.vector_compare(w).is_some()
             || self.cpu.vector_int_convert(w).is_some()
@@ -2311,11 +2448,16 @@ impl Machine {
             return Ok(());
         }
         // MOVI/MVNI or ORR/BIC: 16-bit and 32-bit lanes with a byte shift.
-        if w & 0x9ff8_0c00 == 0x0f00_0400 && (w >> 12) & 15 < 12 {
+        if w & 0x9ff8_0c00 == 0x0f00_0400 && (w >> 12) & 15 < 14 {
             let cmode = (w >> 12) & 15;
             let imm = ((w >> 16) & 7) << 5 | ((w >> 5) & 31);
-            let lane = imm << ((cmode >> 1 & 3) * 8);
-            let value = if cmode & 8 != 0 {
+            let lane = match cmode {
+                // MSL fills the low bits with ones before optional inversion.
+                12 => (imm << 8) | 0xff,
+                13 => (imm << 16) | 0xffff,
+                _ => imm << ((cmode >> 1 & 3) * 8),
+            };
+            let value = if (8..12).contains(&cmode) {
                 (lane as u64) * 0x0001_0001_0001_0001
             } else {
                 (lane as u64) * 0x0000_0001_0000_0001
@@ -2323,7 +2465,7 @@ impl Machine {
             let rd = (w & 31) as usize;
             let immediate = u128::from(value) | (u128::from(value) << 64);
             let invert = w & (1 << 29) != 0;
-            let result = match (cmode & 1 != 0, invert) {
+            let result = match (cmode < 12 && cmode & 1 != 0, invert) {
                 (false, false) => immediate,
                 (false, true) => !immediate,
                 (true, false) => self.cpu.get_q(rd) | immediate,
@@ -2444,16 +2586,20 @@ impl Machine {
                 .write(w & 31, (value & ((1u128 << width) - 1)) as u64);
             return Ok(());
         }
-        // Double-precision 2D FADD/FSUB; Q=0 is reserved.
+        // Double-precision 2D FADD/FSUB/FABD; Q=0 is reserved.
         match w & 0xffe0_fc00 {
-            op @ (0x4e60_d400 | 0x4ee0_d400) => {
+            op @ (0x4e60_d400 | 0x4ee0_d400 | 0x6ee0_d400) => {
                 let left = self.cpu.get_q(((w >> 5) & 31) as usize);
                 let right = self.cpu.get_q(((w >> 16) & 31) as usize);
                 let mut out = 0u128;
                 for shift in [0, 64] {
                     let a = f64::from_bits((left >> shift) as u64);
                     let b = f64::from_bits((right >> shift) as u64);
-                    let lane = if op == 0x4e60_d400 { a + b } else { a - b };
+                    let lane = match op {
+                        0x4e60_d400 => a + b,
+                        0x4ee0_d400 => a - b,
+                        _ => (a - b).abs(),
+                    };
                     out |= u128::from(lane.to_bits()) << shift;
                 }
                 self.cpu.set_q((w & 31) as usize, out);
@@ -2467,7 +2613,7 @@ impl Machine {
         if matches!(indexed, 0x0f80_9000 | 0x0f80_1000 | 0x0f80_5000)
             || matches!(
                 vector,
-                0x0e20_d400 | 0x0ea0_d400 | 0x2e20_dc00 | 0x2e20_fc00 | 0x0e20_cc00 | 0x0ea0_cc00
+                0x0e20_d400 | 0x0ea0_d400 | 0x2ea0_d400 | 0x2e20_dc00 | 0x2e20_fc00 | 0x0e20_cc00 | 0x0ea0_cc00
             )
         {
             let rd = (w & 31) as usize;
@@ -2489,6 +2635,7 @@ impl Machine {
                 let value = match if w & (1 << 24) != 0 { indexed } else { vector } {
                     0x0e20_d400 => a + b,
                     0x0ea0_d400 => a - b,
+                    0x2ea0_d400 => (a - b).abs(),
                     0x2e20_fc00 => a / b,
                     0x0f80_1000 | 0x0e20_cc00 => a.mul_add(b, lane(z, i)),
                     0x0f80_5000 | 0x0ea0_cc00 => (-a).mul_add(b, lane(z, i)),
@@ -3546,6 +3693,14 @@ mod tests {
     }
 
     #[test]
+    fn memory_barriers_retire_without_changing_registers(){
+        let mut m=machine_with_code(&[0xd5033bbf,0xd5033f9f,0xd5033fdf,0xd65f03c0],0x1000);
+        let before=m.cpu.x;
+        assert_eq!(m.try_unobserved_slice(3).unwrap(),3);
+        assert_eq!(m.cpu.x,before);
+        assert_eq!(m.cpu.pc,0x100c);
+    }
+    #[test]
     fn native_block_respects_slice_budget() {
         let mut m = machine_with_code(&[0xd503201f, 0xd503201f, 0xd65f03c0], 0x1000);
         m.native_block = Some((0x1000, 2, |cpu, _| {
@@ -3786,6 +3941,23 @@ mod tests {
         ));
     }
     #[test]
+    fn fabd_vector_preserves_inputs_when_destination_aliases() {
+        let mut m = machine_with_code(&[0x6ea2_d402, 0x2ea2_d402, 0x6ee2_d402], 0x1000);
+        let lanes = |x: f32| u128::from(x.to_bits()) * 0x0000_0001_0000_0001_0000_0001_0000_0001;
+        m.cpu.set_q(0, lanes(-1.0));
+        m.cpu.set_q(2, lanes(2.0));
+        m.step().unwrap();
+        assert_eq!(m.cpu.get_q(2), lanes(3.0));
+        m.step().unwrap();
+        assert_eq!(m.cpu.get_q(2), lanes(4.0) & u128::from(u64::MAX));
+        m.cpu.set_q(0, u128::from((-1.5f64).to_bits()));
+        m.cpu.set_q(2, u128::from(2.0f64.to_bits()) << 64);
+        m.step().unwrap();
+        assert_eq!(m.cpu.fp[2], 1.5f64.to_bits());
+        assert_eq!(m.cpu.fp_hi[2], 2.0f64.to_bits());
+    }
+
+    #[test]
     fn double_vector_arithmetic_keeps_both_lanes_and_aliases() {
         // FADD v0.2d,v1.2d,v0.2d (observed), FSUB v0.2d,v1.2d,v0.2d,
         // followed by the reserved Q=0 double-vector FADD form.
@@ -3893,6 +4065,44 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn pthread_stack_queries_report_main_and_worker_regions() {
+        let mut m = machine_with_code(&[0xd65f_03c0], 0x1000);
+        m.set_main_stack_bounds(0x9000, 0x3000);
+        let mut query = |symbol, thread| {
+            m.pthread_call(symbol, [thread, 0, 0, 0, 0, 0, 0, 0], 0x1000).unwrap();
+            m.cpu.x[0]
+        };
+        assert_eq!(query("pthread_get_stackaddr_np", 1), 0x9000);
+        assert_eq!(query("pthread_get_stacksize_np", 1), 0x3000);
+        assert_eq!(query("pthread_get_stackaddr_np", 42), 0);
+        m.memory.map_region(0x2000, 4096);
+        m.pthread_call("pthread_create", [0x2000, 0, 0x1000, 0, 0, 0, 0, 0], 0x1000).unwrap();
+        let id = m.memory.read_u64(0x2000).unwrap();
+        assert!(id > 1);
+        let args = [id, 0, 0, 0, 0, 0, 0, 0];
+        m.pthread_call("pthread_get_stackaddr_np", args, 0x1000).unwrap();
+        let top = m.cpu.x[0];
+        m.pthread_call("pthread_get_stacksize_np", args, 0x1000).unwrap();
+        let size = m.cpu.x[0];
+        assert!(size > 0 && m.memory.is_mapped(top - size, size));
+    }
+
+    #[test]
+    fn darwin_thread_pointer_is_stable_and_exposes_errno() {
+        let mut m = machine_with_code(&[0xd53b_d069, 0xd53b_d07f, 0xd53b_d06a], 0x1000);
+        let sp = m.cpu.sp;
+        for _ in 0..3 {
+            m.step().unwrap();
+        }
+        let base = m.cpu.x[9];
+        assert_eq!(base, m.cpu.x[10]);
+        assert_eq!(base & 7, 0);
+        assert_eq!(m.cpu.sp, sp);
+        assert_eq!(m.memory.read_u64(base).unwrap(), 1);
+        assert_eq!(m.memory.read_u64(base + 8).unwrap(), m.pthread_errno_address().unwrap());
     }
 
     #[test]
@@ -4021,6 +4231,33 @@ mod tests {
 
     use super::*;
     use crate::stubs::StubRegistry;
+
+    #[test]
+    fn structure_lanes_keep_neighbours_and_apply_writeback() {
+        let mut m = machine_with_code(&[], 0x10000);
+        m.cpu.x[15] = 0x10100;
+        m.memory.write_bytes(0x10100, &[1, 2, 3]).unwrap();
+        m.execute(0x0d40_25e0, 0x10000, 0x10004).unwrap();
+        assert_eq!(m.cpu.get_q(2), 0x300);
+        m.execute(0x0d40_e1e0, 0x10000, 0x10004).unwrap();
+        assert_eq!(m.cpu.get_q(1), 0x0202_0202_0202_0202);
+        m.cpu.x[1] = 0x10200;
+        m.execute(0x0dbf_a020, 0x10000, 0x10004).unwrap();
+        assert_eq!(m.cpu.x[1], 0x10210);
+        assert_eq!(m.memory.read_u32(0x10208).unwrap(), 0x0303_0303);
+    }
+
+    #[test]
+    fn cancellation_state_round_trip_and_invalid_input() {
+        let mut m = machine_with_code(&[], 0x10000);
+        for (state, expected, result) in [(0, 1, 0), (3, 99, 22), (1, 0, 0), (1, 1, 0)] {
+            m.memory.write_u32(0x10100, 99).unwrap();
+            let args = [state, 0x10100, 0, 0, 0, 0, 0, 0];
+            m.pthread_call("pthread_setcancelstate", args, 0x10004).unwrap();
+            assert_eq!(m.cpu.x[0], result);
+            assert_eq!(m.memory.read_u32(0x10100).unwrap(), expected);
+        }
+    }
 
     fn machine_with_code(code: &[u32], base: u64) -> Machine {
         let mut mem = GuestMemory::new();
@@ -4177,6 +4414,11 @@ mod tests {
                 .unwrap(),
             0
         );
+        let slot = machine.pthread_tsd_base().unwrap() + key * 8;
+        assert_eq!(machine.memory.read_u64(slot).unwrap(), 0x2030);
+        machine.memory.write_u64(slot, 0x2040).unwrap();
+        assert_eq!(machine.call_guest_callback(0x5040, &[key], &[], 10_000).unwrap(), 0x2040);
+        machine.memory.write_u64(slot, 0x2030).unwrap();
         assert_eq!(
             machine
                 .call_guest_callback(0x5010, &[0x2008, 0, 0x1000, key], &[], 10_000)
@@ -4262,6 +4504,46 @@ mod tests {
         );
         assert_eq!(bitfield_move(1, 64, 1, 1, 61, 31), 9);
         assert_eq!(bitfield_move(1, 32, 0xab00, 0xff00, 8, 15), 0xffab);
+    }
+
+    #[test]
+    fn unlimited_startup_observes_cancellation_at_scheduler_boundary() {
+        let mut m = machine_with_code(&[0x1400_0000], 0x1000);
+        m.next_thread_slice = 8;
+        m.startup_cancel = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        assert!(matches!(m.run_unlimited(), Err(ExecError::StartupCancelled)));
+        assert_eq!(m.steps, 8);
+    }
+
+    #[test]
+    fn prefetch_does_not_read_guest_memory_or_clobber_the_hint_register() {
+        let mut m = machine_with_code(&[0xf980_0001, 0xf880_0001, 0xf8a2_6801, 0xf940_0001], 0x1000);
+        m.cpu.x[0] = 0x7_0000_0027;
+        m.cpu.x[1] = 77;
+        for _ in 0..3 {
+            m.step().unwrap();
+            assert_eq!(m.cpu.x[1], 77);
+        }
+        assert!(m.step().is_err()); // actual LDR still faults
+    }
+
+    #[test]
+    fn yield_preserves_registers_and_advances_pc() {
+        let mut m = machine_with_code(&[0xd503_203f], 0x1000);
+        m.cpu.x[0] = 77;
+        m.step().unwrap();
+        assert_eq!(m.cpu.pc, 0x1004);
+        assert_eq!(m.cpu.x[0], 77);
+    }
+
+    #[test]
+    fn movi_msl_and_mvni_msl_expand_per_word() {
+        let mut m = machine_with_code(&[0x6f03_d7e1, 0x0f03_c7e1], 0x1000);
+        m.cpu.set_q(1, u128::MAX);
+        m.step().unwrap();
+        assert_eq!(m.cpu.get_q(1), 0xff80_0000_ff80_0000_ff80_0000_ff80_0000);
+        m.step().unwrap();
+        assert_eq!(m.cpu.get_q(1), 0x0000_7fff_0000_7fff);
     }
 
     #[test]

@@ -1,12 +1,12 @@
-//! AdvSIMD unsigned comparisons with per-element integer predicates.
+//! AdvSIMD signed and unsigned comparisons with per-element integer predicates.
 use super::CpuState;
 
 impl CpuState {
     #[inline]
     pub(super) fn vector_compare(&mut self, w: u32) -> Option<()> {
-        let strict = match w & 0xbf20_fc00 {
-            0x2e20_3400 => true,  // CMHI: unsigned higher.
-            0x2e20_3c00 => false, // CMHS: unsigned higher or same.
+        let strict = match w & 0x9f20_fc00 {
+            0x0e20_3400 => true,  // CMGT, CMHI.
+            0x0e20_3c00 => false, // CMGE, CMHS.
             _ => return None,
         };
         let q = (w >> 30) & 1;
@@ -17,12 +17,17 @@ impl CpuState {
         let bits = 8 << size;
         let width = 64 << q;
         let mask = (1u128 << bits) - 1;
+        let bias = if w & (1 << 29) == 0 {
+            1u128 << (bits - 1)
+        } else {
+            0
+        };
         let n = self.get_q(((w >> 5) & 31) as usize);
         let m = self.get_q(((w >> 16) & 31) as usize);
         let mut result = 0u128;
         for shift in (0..width).step_by(bits) {
-            let lhs = (n >> shift) & mask;
-            let rhs = (m >> shift) & mask;
+            let lhs = ((n >> shift) & mask) ^ bias;
+            let rhs = ((m >> shift) & mask) ^ bias;
             if lhs > rhs || (!strict && lhs == rhs) {
                 result |= mask << shift;
             }
@@ -90,13 +95,29 @@ mod tests {
     }
 
     #[test]
-    fn unallocated_vector_1d_and_separate_scalar_or_signed_forms_do_not_match() {
+    fn unallocated_vector_1d_and_separate_scalar_forms_do_not_match() {
         let mut cpu = CpuState::default();
         cpu.set_q(5, u128::MAX);
         assert_eq!(cpu.vector_compare(0x2ee5_3c25), None); // Unallocated CMHS Q=0, size=3.
         assert_eq!(cpu.vector_compare(0x2ee5_3425), None); // Unallocated CMHI Q=0, size=3.
         assert_eq!(cpu.vector_compare(0x7ee5_3c25), None); // CMHS D5, D1, D5 (separate scalar).
-        assert_eq!(cpu.vector_compare(0x4ee5_3c25), None); // Signed CMGE V5.2D, V1.2D, V5.2D.
+
         assert_eq!(cpu.get_q(5), u128::MAX);
     }
+}
+
+#[test]
+fn signed_compare_alias_and_equality() {
+    let mut cpu = CpuState::default();
+    cpu.set_q(0, 0x80000000_00000004_00000003_ffffffff);
+    cpu.set_q(4, 0x00000003_00000003_00000003_00000003);
+    assert_eq!(cpu.vector_compare(0x4ea4_3404), Some(()));
+    assert_eq!(cpu.get_q(4), 0x00000000_ffffffff_00000000_00000000);
+    cpu.set_q(1, 0);
+    cpu.set_q(5, u128::MAX);
+    assert_eq!(cpu.vector_compare(0x4ee5_3c25), Some(()));
+    assert_eq!(cpu.get_q(5), u128::MAX);
+    cpu.set_q(5, 0);
+    assert_eq!(cpu.vector_compare(0x4ee5_3c25), Some(()));
+    assert_eq!(cpu.get_q(5), u128::MAX);
 }

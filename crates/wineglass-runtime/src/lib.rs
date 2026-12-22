@@ -1,6 +1,7 @@
 //! Guest memory, CPU state, and the phase-1 ARM64 interpreter spike.
 
 pub mod cpu;
+mod crash_summary;
 pub mod memory;
 pub mod stubs;
 

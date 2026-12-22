@@ -154,3 +154,71 @@ mod tests {
         );
     }
 }
+impl Machine {
+    // Single-lane LD1..4/ST1..4 and replicated LD2R..4R.
+    pub(super) fn structure_lane(&mut self, w: u32) -> Option<Result<(), ExecError>> {
+        if w & 0xbf00_0000 != 0x0d00_0000 {
+            return None;
+        }
+        let post = w >> 23 & 1 != 0;
+        let load = w >> 22 & 1 != 0;
+        let rm = w >> 16 & 31;
+        if !post && rm != 0 {
+            return None;
+        }
+        let n = (1 + (w >> 21 & 1) + 2 * (w >> 13 & 1)) as usize;
+        let q = w >> 30 & 1;
+        let idx = (q << 3) | (w >> 10 & 7);
+        let mode = w >> 14 & 3;
+        let replicate = mode == 3;
+        let size = match mode {
+            0 => 0,
+            1 if idx & 1 == 0 => 1,
+            2 if idx & 3 == 0 => 2,
+            2 if idx & 7 == 1 => 3,
+            3 if load && idx & 4 == 0 => idx & 3,
+            _ => return None,
+        };
+        let bytes = 1usize << size;
+        let start = (idx as usize >> size) * bytes;
+        let rn = w >> 5 & 31;
+        let addr = self.cpu.read_sp(rn);
+        let reg = |i: usize| (w as usize + i) & 31;
+        if load {
+            let data = match self.memory.read_bytes(addr, bytes * n) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e.into())),
+            };
+            for (i, chunk) in data.chunks_exact(bytes).enumerate() {
+                let mut dst = self.cpu.get_q(reg(i)).to_le_bytes();
+                if replicate {
+                    dst.fill(0);
+                    for lane in dst[..8 << q].chunks_exact_mut(bytes) {
+                        lane.copy_from_slice(chunk);
+                    }
+                } else {
+                    dst[start..start + bytes].copy_from_slice(chunk);
+                }
+                self.cpu.set_q(reg(i), u128::from_le_bytes(dst));
+            }
+        } else {
+            let mut data = [0; 32];
+            for i in 0..n {
+                data[i * bytes..(i + 1) * bytes]
+                    .copy_from_slice(&self.cpu.get_q(reg(i)).to_le_bytes()[start..start + bytes]);
+            }
+            if let Err(e) = self.memory.write_bytes(addr, &data[..bytes * n]) {
+                return Some(Err(e.into()));
+            }
+        }
+        if post {
+            let delta = if rm == 31 {
+                (bytes * n) as u64
+            } else {
+                self.cpu.read(rm)
+            };
+            self.cpu.write_sp(rn, addr.wrapping_add(delta));
+        }
+        Some(Ok(()))
+    }
+}
