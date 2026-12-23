@@ -4,7 +4,7 @@ mod library;
 mod prefs;
 pub use launch::LaunchPlan;
 pub use library::{is_ipa, read_ipa, scan_folder, AppIcon, AppInfo};
-pub use prefs::{Folder, NetworkMode, Preferences, Theme};
+pub use prefs::{AstcMode, Folder, NetworkMode, Preferences, Theme};
 
 mod log_tail;
 pub use log_tail::{LogTail, LogTarget};

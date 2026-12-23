@@ -23,6 +23,25 @@ Appearance and library settings affect the launcher. Settings passed to an app w
 
 Invalid values fall back only for the affected setting. Presence of `WINEGLASS_WINDOW_MAXIMIZED` starts maximized; window scale still determines the windowed size.
 
+## Performance settings
+
+New installations and older preference files retain their original compatibility defaults: acceleration switches off and one software raster worker, unless previously saved options were enabled. **Enable acceleration** activates the CPU, ASTC and Metal preview options below; **Reset acceleration** restores their defaults. Display, sound output, networking, diagnostic settings and the separate OpenGL ES previews are unchanged. The settings are passed to the next app only.
+
+| Setting | Worker environment when enabled | Effective behavior |
+|---|---|---|
+| Fast instruction slices | `WINEGLASS_FAST_INSTRUCTION_SLICE=1` | Checked guest instruction dispatch paths. |
+| Fast worker slices | `WINEGLASS_FAST_WORKER_SLICE=1` | Background guest CPU slice path; requires fast instruction slices. |
+| Paired memory access | `WINEGLASS_FAST_PAIR_PROBE=1` | Checked combined register-pair memory accesses. |
+| Scalar FP memory | `WINEGLASS_FAST_SCALAR_FP_MEMORY=1` | Scalar floating-point load/store path (also enabled by the GL effect performance option). |
+| String fast paths | `WINEGLASS_FAST_STRING_PATHS=1` | Supported guest string operations. |
+| GC scan acceleration | `WINEGLASS_FAST_GC_SCAN=1` | Verified pointer-rejection loops, without skipping collection. |
+| Guest audio DSP fast paths | `WINEGLASS_FAST_AUDIO_DSP=1` | Verified DSP loops, independent of host audio output. |
+| ASTC decode | Guest: unset; Verified cache: `WINEGLASS_ASTC_CACHE=1`; Native + cache: also `WINEGLASS_ASTC_NATIVE=1` | Only the compatible runtime-verified Crossy Road decoder. Disabled while detailed guest callback profiling is active. |
+| GPU draw batches | `WINEGLASS_METAL_GPU_BATCH=1` | Compatible Metal work uses GPU batches; other draws use software. Experimental. |
+| Software raster workers | `WINEGLASS_METAL_RASTER_THREADS=2`, `3` or `4`; unset for 1 | Supported large software draws, limited by available host cores; applies to GPU fallback. |
+
+The separate OpenGL ES previews retain the existing dependency guards: wide Vulkan batches need the Vulkan framebuffer preview, effect readback reuse needs that same preview, and resident plain targets need resident presentation. Developer settings expose independent asset phase profiling, detailed guest callback profiling, and rejected GL shader tracing. These options add local diagnostic detail and can affect timings. See [Performance](PERFORMANCE.md).
+
 ## Other worker options
 
 - `WINEGLASS_GUEST_SCREEN=WIDTHxHEIGHT` sets logical guest points (240–2048 per side). The app orientation still determines width versus height. `WINEGLASS_GUEST_SCALE=2` selects 2× guest drawable density where supported; it is not the native window scale.

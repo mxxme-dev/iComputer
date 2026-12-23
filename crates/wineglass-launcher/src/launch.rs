@@ -1,4 +1,4 @@
-use crate::{NetworkMode, Preferences};
+use crate::{AstcMode, NetworkMode, Preferences};
 use anyhow::{ensure, Context, Result};
 use std::{
     collections::BTreeMap,
@@ -162,8 +162,10 @@ impl LaunchPlan {
         if settings.experimental_wide_vulkan_batch && settings.experimental_vulkan_fbo {
             env.insert("WINEGLASS_EXPERIMENTAL_WIDE_VULKAN_BATCH", "1".into());
         }
-        if settings.experimental_effect_performance {
+        if settings.fast_scalar_fp_memory() {
             env.insert("WINEGLASS_FAST_SCALAR_FP_MEMORY", "1".into());
+        }
+        if settings.experimental_effect_performance {
             env.insert("WINEGLASS_EXPERIMENTAL_INDEXED_ENDPOINT_CACHE", "1".into());
             if settings.experimental_vulkan_fbo {
                 env.insert("WINEGLASS_EXPERIMENTAL_REUSE_EFFECT_READBACK", "1".into());
@@ -177,6 +179,39 @@ impl LaunchPlan {
         }
         if settings.experimental_fast_cpu_pairs {
             env.insert("WINEGLASS_FAST_PAIR_PROBE", "1".into());
+        }
+        if settings.experimental_fast_instruction_slice && settings.experimental_fast_worker_slice {
+            env.insert("WINEGLASS_FAST_WORKER_SLICE", "1".into());
+        }
+        if settings.experimental_fast_gc_scan {
+            env.insert("WINEGLASS_FAST_GC_SCAN", "1".into());
+        }
+        if settings.experimental_fast_audio_dsp {
+            // Guest DSP may run even if host sound output is disabled.
+            env.insert("WINEGLASS_FAST_AUDIO_DSP", "1".into());
+        }
+        match settings.effective_astc_mode() {
+            AstcMode::Off => {}
+            AstcMode::VerifiedCache => {
+                env.insert("WINEGLASS_ASTC_CACHE", "1".into());
+            }
+            AstcMode::NativeAndCache => {
+                env.insert("WINEGLASS_ASTC_CACHE", "1".into());
+                env.insert("WINEGLASS_ASTC_NATIVE", "1".into());
+            }
+        }
+        if settings.experimental_metal_gpu_batch {
+            env.insert("WINEGLASS_METAL_GPU_BATCH", "1".into());
+        }
+        ensure!(
+            (1..=4).contains(&settings.metal_raster_threads),
+            "Metal raster workers must be 1 to 4"
+        );
+        if settings.metal_raster_threads > 1 {
+            env.insert(
+                "WINEGLASS_METAL_RASTER_THREADS",
+                settings.metal_raster_threads.to_string(),
+            );
         }
         if settings.experimental_resident_plain && settings.experimental_resident_present {
             env.insert("WINEGLASS_EXPERIMENTAL_RESIDENT_PLAIN", "1".into());

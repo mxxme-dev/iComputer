@@ -187,6 +187,8 @@ impl Launcher {
         self.page = match screen {
             "appearance" => Page::Appearance,
             "folders" => Page::Folders,
+            "performance" => Page::Performance,
+            "developer" => Page::Developer,
             _ => Page::Library,
         };
         self.detail = if screen == "info" {

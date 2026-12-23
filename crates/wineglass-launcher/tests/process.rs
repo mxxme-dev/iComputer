@@ -4,7 +4,7 @@ use std::{
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
-use wineglass_launcher::{LaunchPlan, Preferences};
+use wineglass_launcher::{AstcMode, LaunchPlan, Preferences};
 
 fn isolated_dir() -> PathBuf {
     let path = std::env::temp_dir().join(format!(
@@ -130,6 +130,74 @@ fn fake_runtime_receives_only_typed_settings_and_one_quoted_ipa() {
     std::env::remove_var(watchdog);
     let default = String::from_utf8(default.unwrap().stdout).unwrap();
     assert!(!default.contains(budget) && !default.contains(watchdog));
+    let acceleration = [
+        "WINEGLASS_FAST_INSTRUCTION_SLICE",
+        "WINEGLASS_FAST_WORKER_SLICE",
+        "WINEGLASS_FAST_PAIR_PROBE",
+        "WINEGLASS_FAST_SCALAR_FP_MEMORY",
+        "WINEGLASS_FAST_STRING_PATHS",
+        "WINEGLASS_FAST_GC_SCAN",
+        "WINEGLASS_FAST_AUDIO_DSP",
+        "WINEGLASS_ASTC_CACHE",
+        "WINEGLASS_ASTC_NATIVE",
+        "WINEGLASS_METAL_GPU_BATCH",
+        "WINEGLASS_METAL_RASTER_THREADS",
+    ];
+    let excluded = ["WINEGLASS_FAST_DECODED_BLOCKS", "WINEGLASS_FAST_LEAF_MASK"];
+    for key in acceleration.iter().chain(excluded.iter()) {
+        std::env::set_var(key, "untrusted");
+    }
+    let capture = |prefs: &Preferences| {
+        let out = LaunchPlan::new(&exe, &ipa, prefs)
+            .unwrap()
+            .command()
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let mut prefs = Preferences::default();
+    let default = capture(&prefs);
+    for key in acceleration.iter().chain(excluded.iter()) {
+        assert!(!default.contains(key), "{default}");
+    }
+    prefs.set_acceleration_preview(true);
+    let fast = capture(&prefs);
+    for key in acceleration {
+        let value = if key == "WINEGLASS_METAL_RASTER_THREADS" {
+            "4"
+        } else {
+            "1"
+        };
+        assert!(
+            fast.lines()
+                .any(|line| line == format!("env:{key}={value}")),
+            "{fast}"
+        );
+    }
+    assert!(excluded.iter().all(|key| !fast.contains(key)));
+    assert!(fast.lines().any(|line| line == "env:WINEGLASS_OFFLINE=1"));
+    assert_eq!(
+        fast.lines()
+            .filter(|line| line.starts_with("arg:"))
+            .collect::<Vec<_>>(),
+        [format!("arg:{}", ipa.canonicalize().unwrap().display())]
+    );
+    prefs.experimental_fast_instruction_slice = false;
+    prefs.astc_mode = AstcMode::VerifiedCache;
+    let gated = capture(&prefs);
+    assert!(!gated.contains("WINEGLASS_FAST_WORKER_SLICE"));
+    assert!(!gated.contains("WINEGLASS_ASTC_NATIVE"));
+    assert!(gated
+        .lines()
+        .any(|line| line == "env:WINEGLASS_ASTC_CACHE=1"));
+    prefs.profile_guest_callbacks = true;
+    let profiling = capture(&prefs);
+    assert!(!profiling.contains("WINEGLASS_ASTC_CACHE"));
+    assert!(!profiling.contains("WINEGLASS_ASTC_NATIVE"));
+    for key in acceleration.iter().chain(excluded.iter()) {
+        std::env::remove_var(key);
+    }
     let invalid_watchdog = Preferences {
         live_display_timeout_ms: Some(60_001),
         ..Preferences::default()
@@ -141,13 +209,30 @@ fn fake_runtime_receives_only_typed_settings_and_one_quoted_ipa() {
     };
     assert!(LaunchPlan::new(&exe, &ipa, &invalid).is_err());
     // Check the actual launcher -> runtime argv, not just the stored preference.
-    let debug = Preferences { debug_logging: true, ..Preferences::default() };
-    let observed = LaunchPlan::new(&exe, &ipa, &debug).unwrap().command().output().unwrap();
+    let debug = Preferences {
+        debug_logging: true,
+        ..Preferences::default()
+    };
+    let observed = LaunchPlan::new(&exe, &ipa, &debug)
+        .unwrap()
+        .command()
+        .output()
+        .unwrap();
     assert!(observed.status.success());
     let observed = String::from_utf8(observed.stdout).unwrap();
-    assert!(observed.lines().any(|line| line == "arg:--debug"), "{observed}");
-    assert!(observed.lines().any(|line| line == "env:WINEGLASS_OFFLINE=1"), "{observed}");
-    assert!(!observed.lines().any(|line| line.starts_with("env:WINEGLASS_TRACE_EXCEPTION=")));
+    assert!(
+        observed.lines().any(|line| line == "arg:--debug"),
+        "{observed}"
+    );
+    assert!(
+        observed
+            .lines()
+            .any(|line| line == "env:WINEGLASS_OFFLINE=1"),
+        "{observed}"
+    );
+    assert!(!observed
+        .lines()
+        .any(|line| line.starts_with("env:WINEGLASS_TRACE_EXCEPTION=")));
     for file in [ipa, exe, source] {
         fs::remove_file(file).unwrap();
     }

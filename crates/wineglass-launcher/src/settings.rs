@@ -1,7 +1,7 @@
 use crate::icons::Icon;
 use crate::ui::{display_path, elide, row, toggle, Launcher, Page, ACCENTS, PAGES};
 use egui::*;
-use wineglass_launcher::{NetworkMode, PickKind, Theme};
+use wineglass_launcher::{AstcMode, NetworkMode, PickKind, Theme};
 
 pub fn settings(app: &mut Launcher, ui: &mut Ui) {
     let p = app.color;
@@ -273,10 +273,111 @@ fn display(app: &mut Launcher, ui: &mut Ui) {
 
 fn performance(app: &mut Launcher, ui: &mut Ui) {
     let p = app.color;
+    ui.label(RichText::new("Acceleration preview").strong().size(11.));
+    ui.label(
+        RichText::new("Try tested CPU fast paths, verified texture loading and GPU rendering. Compatibility varies by app; reset if rendering or execution fails.")
+            .color(p.muted).size(10.),
+    );
+    ui.horizontal_wrapped(|ui| {
+        if ui.small_button("Enable acceleration").clicked() {
+            app.prefs.set_acceleration_preview(true);
+        }
+        if ui.small_button("Reset acceleration").clicked() {
+            app.prefs.set_acceleration_preview(false);
+        }
+    });
+    ui.add_space(8.);
+    ui.label(RichText::new("CPU emulation").strong().size(11.));
     row(
         ui,
         p,
-        "Audio",
+        "Fast instruction slices",
+        "Use the checked instruction dispatch paths for supported guest instructions.",
+        |ui| {
+            if toggle(ui, &mut app.prefs.experimental_fast_instruction_slice, p).changed()
+                && !app.prefs.experimental_fast_instruction_slice
+            {
+                app.prefs.experimental_fast_worker_slice = false;
+            }
+        },
+    );
+    row(ui, p, "Fast worker slices", "Use the checked CPU slice path on background guest threads. Requires fast instruction slices.", |ui| {
+        ui.add_enabled_ui(app.prefs.experimental_fast_instruction_slice, |ui| {
+            toggle(ui, &mut app.prefs.experimental_fast_worker_slice, p);
+        });
+    });
+    row(ui, p, "Paired memory access", "Combine supported register-pair memory accesses when the complete span is valid; otherwise use ordinary accesses.", |ui| {
+        toggle(ui, &mut app.prefs.experimental_fast_cpu_pairs, p);
+    });
+    row(ui, p, "Scalar FP memory", "Use faster checked scalar floating-point load/store dispatch. Also enabled by the separate GL effect performance option.", |ui| {
+        if app.prefs.experimental_effect_performance {
+            let mut active = true;
+            ui.add_enabled_ui(false, |ui| { toggle(ui, &mut active, p); });
+        } else {
+            toggle(ui, &mut app.prefs.experimental_fast_scalar_fp_memory, p);
+        }
+    });
+    row(
+        ui,
+        p,
+        "String fast paths",
+        "Accelerate supported guest string operations without changing their results.",
+        |ui| {
+            toggle(ui, &mut app.prefs.experimental_fast_string_paths, p);
+        },
+    );
+    row(
+        ui,
+        p,
+        "GC scan acceleration",
+        "Accelerate verified guest pointer-rejection loops, not garbage collection itself.",
+        |ui| {
+            toggle(ui, &mut app.prefs.experimental_fast_gc_scan, p);
+        },
+    );
+    ui.add_space(8.);
+    ui.label(RichText::new("Texture loading").strong().size(11.));
+    row(ui, p, "ASTC decode", "Only the runtime's verified compatible decoder can use the native path or local cache; other apps use ordinary decoding.", |ui| {
+        let mode = match app.prefs.astc_mode {
+            AstcMode::Off => "Guest",
+            AstcMode::VerifiedCache => "Verified cache",
+            AstcMode::NativeAndCache => "Native + cache",
+        };
+        ui.add_enabled_ui(!app.prefs.profile_guest_callbacks, |ui| {
+            ComboBox::from_id_source("astc-mode").selected_text(mode).show_ui(ui, |ui| {
+                ui.selectable_value(&mut app.prefs.astc_mode, AstcMode::Off, "Guest");
+                ui.selectable_value(&mut app.prefs.astc_mode, AstcMode::VerifiedCache, "Verified cache");
+                ui.selectable_value(&mut app.prefs.astc_mode, AstcMode::NativeAndCache, "Native + cache");
+            });
+        });
+    });
+    if app.prefs.profile_guest_callbacks {
+        ui.label(
+            RichText::new("ASTC acceleration is paused by detailed callback profiling.")
+                .color(p.muted)
+                .size(10.),
+        );
+    }
+    ui.add_space(8.);
+    ui.label(RichText::new("Metal graphics").strong().size(11.));
+    row(ui, p, "GPU draw batches", "Send compatible Metal draw batches to the host GPU; unsupported work uses the software renderer. Experimental.", |ui| {
+        toggle(ui, &mut app.prefs.experimental_metal_gpu_batch, p);
+    });
+    row(ui, p, "Software raster workers", "Use up to four CPU workers for large supported software draws (limited by available cores). Also applies to GPU fallback.", |ui| {
+        ComboBox::from_id_source("metal-raster-workers")
+            .selected_text(format!("{}", app.prefs.metal_raster_threads))
+            .show_ui(ui, |ui| {
+                for n in 1..=4 {
+                    ui.selectable_value(&mut app.prefs.metal_raster_threads, n, format!("{n}"));
+                }
+            });
+    });
+    ui.add_space(8.);
+    ui.label(RichText::new("Audio").strong().size(11.));
+    row(
+        ui,
+        p,
+        "Audio output",
         "Play sound from the next app you open.",
         |ui| {
             toggle(ui, &mut app.prefs.audio, p);
@@ -290,8 +391,43 @@ fn performance(app: &mut Launcher, ui: &mut Ui) {
             });
         });
     }
+    row(
+        ui,
+        p,
+        "Guest audio DSP fast paths",
+        "Accelerate verified guest audio processing loops, even if host sound output is off.",
+        |ui| {
+            toggle(ui, &mut app.prefs.experimental_fast_audio_dsp, p);
+        },
+    );
+    ui.add_space(8.);
+    CollapsingHeader::new(RichText::new("OpenGL ES previews").strong().size(11.)).show(ui, |ui| {
+        ui.label(RichText::new("Separate experimental GL features; not needed by Metal apps. The acceleration buttons above leave these unchanged.").color(p.muted).size(10.));
+        row(ui, p, "Vulkan framebuffer preview", "Enable the GL Vulkan framebuffer path for supported draws.", |ui| {
+            toggle(ui, &mut app.prefs.experimental_vulkan_fbo, p);
+        });
+        row(ui, p, "Wide Vulkan batches", "Expand supported Vulkan batches. Requires the framebuffer preview.", |ui| {
+            ui.add_enabled_ui(app.prefs.experimental_vulkan_fbo, |ui| {
+                toggle(ui, &mut app.prefs.experimental_wide_vulkan_batch, p);
+            });
+        });
+        row(ui, p, "GL effect performance", "Enable the indexed effect cache and checked scalar FP path; Vulkan effect readback reuse also requires framebuffer preview.", |ui| {
+            toggle(ui, &mut app.prefs.experimental_effect_performance, p);
+        });
+        row(ui, p, "Sampled UV effects", "Try the experimental sampled-UV effect paths for supported GL shaders.", |ui| {
+            toggle(ui, &mut app.prefs.experimental_sampled_uv_effects, p);
+        });
+        row(ui, p, "Resident presentation", "Try presenting supported GPU render targets without intermediate host copies.", |ui| {
+            toggle(ui, &mut app.prefs.experimental_resident_present, p);
+        });
+        row(ui, p, "Resident plain targets", "Extend resident presentation to supported plain targets. Requires resident presentation.", |ui| {
+            ui.add_enabled_ui(app.prefs.experimental_resident_present, |ui| {
+                toggle(ui, &mut app.prefs.experimental_resident_plain, p);
+            });
+        });
+    });
     ui.label(
-        RichText::new("Applies to the next app you open.")
+        RichText::new("Applies next launch. These previews do not promise a particular frame rate or render resolution. Use Display for resolution and density.")
             .color(p.muted)
             .size(10.),
     );
@@ -381,6 +517,27 @@ fn developer(app: &mut Launcher, ui: &mut Ui) {
         RichText::new("Applies next launch. Debug logging may affect performance.")
             .color(p.muted)
             .size(10.),
+    );
+    row(
+        ui,
+        p,
+        "Asset loading profile",
+        "Record bounded resource loading phase timings.",
+        |ui| {
+            toggle(ui, &mut app.prefs.profile_asset_loading, p);
+        },
+    );
+    row(ui, p, "Guest callback profile", "Record detailed guest callback measurements. Pauses verified ASTC acceleration and can slow the app.", |ui| {
+        toggle(ui, &mut app.prefs.profile_guest_callbacks, p);
+    });
+    row(
+        ui,
+        p,
+        "Rejected GL shader trace",
+        "Record details of rejected OpenGL ES shader draws in the local log.",
+        |ui| {
+            toggle(ui, &mut app.prefs.trace_rejected_shaders, p);
+        },
     );
     row(ui, p, "Startup budget", "Limit how many instructions the app can run during startup. Raise it if an app hits the limit while loading.", |ui| {
         if app.prefs.startup_steps.is_some() {

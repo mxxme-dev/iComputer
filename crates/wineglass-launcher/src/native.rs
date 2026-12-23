@@ -335,7 +335,14 @@ pub fn capture(app: &mut Launcher, dir: &Path, large: bool) -> Result<()> {
         mapped_at_creation: false,
     });
     let view = texture.create_view(&Default::default());
-    for screen in ["library", "info", "folders", "appearance"] {
+    for screen in [
+        "library",
+        "info",
+        "folders",
+        "appearance",
+        "performance",
+        "developer",
+    ] {
         app.capture_screen(screen);
         for i in 0..3 {
             let raw = egui::RawInput {
