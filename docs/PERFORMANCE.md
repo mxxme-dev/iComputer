@@ -16,6 +16,33 @@ With a launcher built from this source, copy [performance-preview.json](performa
 
 The profile enables faster guest instruction dispatch and memory operations, plus guarded Vulkan framebuffer and effect paths. Unsupported state still uses the existing fallback. The optimizations and extra diagnostics are not on by default. Windows level-load replays showed gains on some paths, not all; this is not a compatibility guarantee or a general FPS improvement. Reopen without the preview profile to return to the ordinary launcher settings.
 
+## Launcher acceleration settings
+
+**Settings > Performance > Enable acceleration** opts into the checked CPU instruction/worker, pair and scalar-FP memory paths, strings, verified GC and audio DSP loops, native ASTC with a verified local cache, supported Metal GPU batches, and up to four software raster workers. Each switch is individually configurable. **Reset acceleration** restores those compatibility defaults. Neither button changes guest resolution, networking, audio output, logging or the separate OpenGL ES previews. These are tested preview paths, not a guaranteed frame-rate or loading-time improvement for every app.
+
+Detailed guest callback profiling disables the ASTC decoder hooks while active. The ASTC acceleration is applicable only to the compatible runtime-verified Crossy Road decoder, rather than a blanket native replacement for all apps.
+
+## Direct CLI: parallel software Metal rendering
+
+For the source-built CLI, set `WINEGLASS_METAL_RASTER_THREADS` to `2`, `3`, or `4` **before** starting the worker. For example, in PowerShell:
+
+```powershell
+$env:WINEGLASS_METAL_RASTER_THREADS = '4'
+wineglass run "App.ipa"
+```
+
+Unset the variable (or use `1`) for the default scalar renderer. In the GUI launcher, **Performance > Software raster workers** sets this value (1–4) on the next launch; it does not inherit the shell override. No host-specific compiler flag is required, and this option does not change rendering resolution, shading, or filtering.
+
+Only sufficiently large single-sample software Metal draws use the private, bounded worker pool. Each worker renders disjoint rows with the original primitive order; if a staged draw fails, its output is discarded and the scalar renderer reproduces the error. Small or sparse draws remain scalar. The thresholds are at least 32,768 bounding-box pixel tests and 32 active rows, with a 32 MiB cap on staged color/depth/stencil bytes per draw. With `WINEGLASS_UI_TRACE=1`, bounded `[metal:raster-bands]` entries identify actual dispatches and scalar replays.
+
+On one Ryzen 7 5700X, a native-release synthetic 195×422 lit-graph draw took 42.7 ms with one worker and 12.7 ms with four; 384 separate 8×8 draws took 9.5 ms either way. These are isolated renderer timings with byte-identical fixture outputs, not game FPS or a guarantee on other hardware. Guest execution, presentation, and unsupported draws are separate.
+
+## Experimental decoded ARM64 blocks
+
+`WINEGLASS_FAST_DECODED_BLOCKS=1` opts into a bounded predecoded-block interpreter. Use it with `WINEGLASS_FAST_INSTRUCTION_SLICE=1` for the main thread and `WINEGLASS_FAST_WORKER_SLICE=1` for worker slices. The default is off. This is not a JIT; it supports selected integer and checked-memory instruction sequences, verifies cached instruction bytes and falls back for unsupported code. Turn it off to compare identical gameplay.
+
+With `WINEGLASS_CALLBACK_PC_BINS=1`, periodic and slow callback reports add `decoded_steps`, the percentage of callback guest instructions retired by completed decoded blocks, validated cache hits and compiled-block counts. These measure coverage, not wall-clock speedup.
+
 ## Opt-in traces
 
 Set only the flags needed for the next run. These are diagnostics, not performance switches.
