@@ -10,6 +10,9 @@ mod guest_callback;
 mod guest_network_trace;
 mod guest_tcp;
 mod guest_wait;
+mod heap_free;
+#[cfg(test)]
+mod heap_free_tests;
 mod strdup;
 pub use guest_callback::{GuestCallback, GuestCallbackResult, GuestCallbackReturn};
 pub use guest_tcp::{install_guest_tcp, GuestTcp};
@@ -1342,7 +1345,7 @@ impl StubRegistry {
                 if align_failures == 1 {
                     let frames = vm_failure_frames(mem, a.sp, a.all_regs[29]);
                     let tail = HEAP_BASE + HEAP_SIZE - 0x3000 - heap.bump;
-                    let free = heap.freed.iter().map(|&(_, n)| n).sum::<u64>() + tail;
+                    let free = heap.freed.total_size() + tail;
                     eprintln!("[wineglass:vm] heap free={free} largest={} live_blocks={}", heap.free_upper_bound.max(tail), heap.live.len());
                     eprintln!("[wineglass:vm] first ENOMEM guest_sp={:#x} (frame,return_pc)={frames:x?}", a.sp);
                 }
@@ -1773,9 +1776,10 @@ pub const HEAP_SIZE: u64 = 0x2000_0000; // 512 MiB of sparse guest address space
 
 pub struct HeapState {
     bump: u64,
-    freed: std::collections::VecDeque<(u64, u64)>,
+    freed: heap_free::FreeList,
     // May be stale above the true maximum; never lower. Tighten after a miss.
     free_upper_bound: u64,
+    reclaim_dirty: bool,
     #[cfg(test)]
     free_probes: u64,
     live: std::collections::HashMap<u64, u64>,
@@ -1785,8 +1789,9 @@ impl HeapState {
         Self {
             // Keep general allocations clear of framework metadata and objects.
             bump: HEAP_BASE + 0x10_0000,
-            freed: std::collections::VecDeque::new(),
+            freed: heap_free::FreeList::new(),
             free_upper_bound: 0,
+            reclaim_dirty: false,
             #[cfg(test)]
             free_probes: 0,
             live: std::collections::HashMap::new(),
@@ -1796,6 +1801,7 @@ impl HeapState {
         ((n.max(1)) + 15) & !15u64
     }
     fn push_free(&mut self, ptr: u64, size: u64) {
+        self.reclaim_dirty = true;
         self.free_upper_bound = self.free_upper_bound.max(size);
         self.freed.push_back((ptr, size));
     }
@@ -1804,23 +1810,30 @@ impl HeapState {
         if self.free_upper_bound < want {
             return None;
         }
-        let mut largest = 0;
-        #[cfg(test)]
-        let probes = &mut self.free_probes;
-        let pos = self.freed.iter().position(|&(_, size)| {
-            #[cfg(test)]
-            {
-                *probes += 1;
+        match &self.freed {
+            heap_free::FreeList::Large(index) => {
+                self.free_upper_bound = index.max();
+                index.first_fit(want)
             }
-            largest = largest.max(size);
-            size >= want
-        });
-        if pos.is_none() {
-            self.free_upper_bound = largest;
+            heap_free::FreeList::Small(queue) => {
+                let mut largest = 0;
+                #[cfg(test)]
+                let probes = &mut self.free_probes;
+                let pos = queue.iter().position(|&(_, size)| {
+                    #[cfg(test)]
+                    {
+                        *probes += 1;
+                    }
+                    largest = largest.max(size);
+                    size >= want
+                });
+                if pos.is_none() {
+                    self.free_upper_bound = largest;
+                }
+                pos
+            }
         }
-        pos
     }
-
     fn alloc_aligned(&mut self, size: u64, align: u64) -> u64 {
         if align <= 16 {
             return self.alloc(size);
@@ -1849,28 +1862,15 @@ impl HeapState {
     // adjacent holes and return the free tail to the bump allocator. Never
     // relocate a live guest allocation: native code can hold interior pointers.
     fn reclaim_free_ranges(&mut self) {
-        let spans = self.freed.make_contiguous();
-        spans.sort_unstable_by_key(|&(base, _)| base);
-        let mut count = 0;
-        for i in 0..spans.len() {
-            let (base, len) = spans[i];
-            if count > 0 && spans[count - 1].0 + spans[count - 1].1 == base {
-                spans[count - 1].1 += len;
-            } else {
-                spans[count] = (base, len);
-                count += 1;
-            }
+        // Immediately after reclaim the list is sorted, merged and contains
+        // no free tail. Without a list mutation, monotonically increasing bump
+        // cannot create a new free tail, so repeat reclamation is a no-op.
+        if !self.reclaim_dirty {
+            return;
         }
-        self.freed.truncate(count);
-        if let Some(&(base, len)) = self.freed.back() {
-            if base + len == self.bump {
-                self.bump = base;
-                self.freed.pop_back();
-            }
-        }
-        self.free_upper_bound = self.freed.iter().map(|&(_, n)| n).max().unwrap_or(0);
+        self.free_upper_bound = self.freed.reclaim(&mut self.bump);
+        self.reclaim_dirty = false;
     }
-
     pub fn alloc(&mut self, size: u64) -> u64 {
         if size > HEAP_SIZE {
             return 0;
@@ -1884,6 +1884,7 @@ impl HeapState {
         }
         let ptr = if let Some(pos) = fit {
             let (ptr, sz) = self.freed.remove(pos).expect("first-fit index");
+            self.reclaim_dirty = true;
             if sz > want {
                 self.push_free(ptr + want, sz - want);
             }
