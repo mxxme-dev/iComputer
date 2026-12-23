@@ -30,6 +30,8 @@ pub use display_profile::DisplayProfile;
 mod assets;
 mod astc_memo;
 pub use astc_memo::install as install_astc_memo;
+mod warmup_scan;
+pub use warmup_scan::install as install_warmup_scan;
 mod firebase_options;
 mod foundation_data;
 mod foundation_format;
@@ -5141,5 +5143,6 @@ mod tests {
 pub fn set_live_resident_gpu(
     presenter: Option<std::sync::Arc<wineglass_graphics::resident_present::SharedPresentGpu>>,
 ) {
+    metal::set_live_resident_gpu(presenter.clone());
     gles::set_live_resident_gpu(presenter);
 }

@@ -29,6 +29,7 @@ pub struct SharedPresentGpu {
     queue: Arc<wgpu::Queue>,
     pipeline: wgpu::RenderPipeline,
     shared_batch: Option<std::sync::Mutex<crate::vulkan_rgba_batch::VulkanRgbaBatch>>,
+    metal_batch_hardware: bool,
 }
 pub struct RawGuestImage {
     owner: Arc<wgpu::Device>,
@@ -126,7 +127,18 @@ impl SharedPresentGpu {
             queue,
             pipeline,
             shared_batch,
+            metal_batch_hardware: false,
         }
+    }
+
+    pub(crate) fn with_metal_batch_hardware(mut self, enabled: bool) -> Self {
+        self.metal_batch_hardware = enabled;
+        self
+    }
+
+    pub(crate) fn metal_device_queue(&self) -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
+        self.metal_batch_hardware
+            .then(|| (self.device.clone(), self.queue.clone()))
     }
 
     pub fn raw_image(&self, size: [u32; 2]) -> Option<RawGuestImage> {

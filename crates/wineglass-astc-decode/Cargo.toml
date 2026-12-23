@@ -1,0 +1,11 @@
+[package]
+name = "wineglass-astc-decode"
+version = "0.3.1"
+edition = "2018"
+license = "Apache-2.0"
+description = "Vendored astc-decode 0.3.1 with the Wineglass linear LDR output conversion"
+repository = "https://github.com/wwylele/astc-decode"
+
+[lib]
+test = false
+doctest = false

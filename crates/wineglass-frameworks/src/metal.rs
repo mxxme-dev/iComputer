@@ -1,4 +1,5 @@
 //! Guest-memory Metal operations and software rendering for supported shader stages.
+mod gpu_batch;
 mod programs;
 pub(super) mod render;
 mod sprite_shader;
@@ -89,6 +90,22 @@ pub(super) struct State {
     buffers: HashMap<u64, (u64, u64)>,
     commands: HashMap<u64, Command>,
     encoders: HashMap<u64, u64>,
+    discard_after_encoder: HashMap<u64, [u64; 2]>,
+    // Set only for a sampled guest display batch. Counts host-side work,
+    // not GPU queue latency or time spent running guest completion callbacks.
+    sampled_commits: Option<(u32, std::time::Duration, std::time::Duration)>,
+}
+
+impl FrameworkState {
+    pub fn begin_metal_commit_sample(&mut self) {
+        self.metal.sampled_commits = Some(Default::default());
+    }
+
+    pub fn finish_metal_commit_sample(
+        &mut self,
+    ) -> Option<(u32, std::time::Duration, std::time::Duration)> {
+        self.metal.sampled_commits.take()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -96,15 +113,35 @@ struct Command {
     present: Option<u64>,
     queue: u64,
     status: u64,
+    first_error: Option<&'static str>,
     work: Vec<Blit>,
     scheduled: Vec<Completion>,
     completions: Vec<Completion>,
+}
+
+impl Command {
+    /// Preserve the first failure if a subsequent request uses the failed command.
+    fn fail(&mut self, reason: &'static str) -> bool {
+        if self.status > 1 || self.first_error.is_some() {
+            false
+        } else {
+            self.first_error = Some(reason);
+            true
+        }
+    }
+    fn can_encode(&self) -> bool {
+        self.status <= 1 && self.first_error.is_none()
+    }
 }
 
 #[derive(Debug, Clone)]
 enum Blit {
     Fullscreen(programs::FullDraw),
     Canvas(programs::ui_bridge::Draw),
+    GpuCanvas(u64, programs::ui_bridge::Draw),
+    BeginRender(u64, Result<gpu_batch::ClearPass, &'static str>),
+    EndRender(u64),
+    DiscardUiDepthStencil([u64; 2]),
     ClearUiDepthStencil(render::UiPass),
     Clear(u64, [u8; 4]),
     Copy(u64, u64, usize),
@@ -113,6 +150,11 @@ enum Blit {
 }
 
 pub(super) use texture::descriptor_2d;
+pub(crate) fn set_live_resident_gpu(
+    presenter: Option<Arc<wineglass_graphics::resident_present::SharedPresentGpu>>,
+) {
+    gpu_batch::set_presenter(presenter);
+}
 pub(super) fn message_with_stack(
     g: &mut FrameworkState,
     sel: &str,
@@ -125,10 +167,10 @@ pub(super) fn message_with_stack(
     {
         let owner = g.metal.encoders.get(&args[0])?;
         let command = g.metal.commands.get_mut(owner)?;
-        if command.status <= 1 {
+        if command.can_encode() {
             match texture::RegionCopy::decode(args, sp, mem) {
                 Some(copy) => command.work.push(Blit::Region(copy)),
-                None => command.status = 5,
+                None => { command.fail("invalid-region-copy-arguments"); }
             }
         }
         return Some(StubOutcome::Return(0));
@@ -244,6 +286,19 @@ pub(super) fn message(
         };
     }
     let screen = g.screen();
+    // Conservatively do not recycle abandoned drawables while ANY other
+    // command buffer or encoder might still hold an encoded texture reference.
+    let idle_after_commit = sel == "commit"
+        && (g.metal.render.has_abandoned_drawables()
+            || g.metal
+                .commands
+                .get(&id)
+                .is_some_and(|cmd| cmd.present.is_some() && cmd.first_error.is_some()))
+        && g.metal.encoders.is_empty()
+        && g.metal
+            .commands
+            .iter()
+            .all(|(other, cmd)| *other == id || cmd.status >= 4);
     if let Some(cmd) = g.metal.commands.get_mut(&id) {
         return match sel {
             "device" => ret(device),
@@ -260,6 +315,9 @@ pub(super) fn message(
                 }
                 ret(0)
             }
+            // Metal block handlers are registered before commit, even if a
+            // previous encode failed. A terminal buffer never accepts a new block.
+            "addCompletedHandler:" | "addScheduledHandler:" => ret(0),
             "status" => ret(cmd.status),
             "enqueue" if cmd.status == 0 => {
                 cmd.status = 1;
@@ -268,15 +326,32 @@ pub(super) fn message(
             "presentDrawable:"
             | "presentDrawable:atTime:"
             | "presentDrawable:afterMinimumDuration:"
-                if cmd.status <= 1 =>
+                if cmd.can_encode() =>
             {
                 cmd.present = Some(a);
                 ret(0)
             }
-            "renderCommandEncoderWithDescriptor:" if cmd.status <= 1 && a != 0 => {
+            "renderCommandEncoderWithDescriptor:" if cmd.can_encode() && a != 0 => {
                 let enc = g.objc.alloc_object("MTLRenderCommandEncoder");
                 g.metal.encoders.insert(enc, id);
-                let pass = g.metal.render.ui_pass(a);
+                let checked_pass = g.metal.render.checked_ui_pass(a);
+                if let Err(why) = checked_pass {
+                    if ui_probe::failure("pass", why, 0) {
+                        eprintln!("[metal:first-pass-reject] cmd={id:#x} enc={enc:#x} descriptor={a:#x} reason={why} attachments(slot,texture,format,resolve,load,store,level,slice,plane)={:?}",
+                            g.metal.render.debug_attachments(a, &g.metal.textures));
+                    }
+                }
+                let pass = checked_pass.ok();
+                if pass.is_some() {
+                    let discard = g.metal.render.discard_after_pass(a, &g.metal.textures);
+                    if discard != [0; 2] {
+                        g.metal.discard_after_encoder.insert(enc, discard);
+                    }
+                }
+                if gpu_batch::enabled() {
+                    cmd.work
+                        .push(Blit::BeginRender(enc, g.metal.render.gpu_clear_pass(a)));
+                }
                 g.metal
                     .programs
                     .begin(enc, g.metal.render.destination(a), pass);
@@ -290,13 +365,22 @@ pub(super) fn message(
                 }
                 ret(enc)
             }
-            "blitCommandEncoder" if cmd.status <= 1 => {
+            "blitCommandEncoder" if cmd.can_encode() => {
                 let enc = g.objc.alloc_object("MTLBlitCommandEncoder");
                 g.metal.encoders.insert(enc, id);
                 ret(enc)
             }
-            "commit" if cmd.status == 5 => {
+            "commit" if cmd.status <= 1 && cmd.first_error.is_some() => {
+                // Invalid work never executes. Submission still completes the
+                // actual guest blocks once, with an observable error status.
+                cmd.status = 5;
                 cmd.work.clear();
+                if let Some(drawable) = cmd.present.take() {
+                    g.metal.render.abandon_drawable(drawable);
+                }
+                if idle_after_commit {
+                    g.metal.render.recycle_abandoned(&g.metal.textures);
+                }
                 Some(finish(id, cmd, mem))
             }
             "commit" if cmd.status <= 1 => {
@@ -332,40 +416,89 @@ pub(super) fn message(
                     }
                 }
                 if g.metal.encoders.values().any(|&v| v == id) {
+                    cmd.fail("commit-with-unended-encoder");
                     cmd.status = 5;
+                    cmd.work.clear();
+                    if let Some(drawable) = cmd.present.take() {
+                        g.metal.render.abandon_drawable(drawable);
+                    }
                     return Some(finish(id, cmd, mem));
                 }
-                let mut ok = cmd.work.drain(..).all(|op| match op {
-                    Blit::ClearUiDepthStencil(pass) => g.metal.textures.clear_ui_ds(pass),
-                    Blit::Canvas(draw) => {
-                        draw.execute(&mut g.metal.textures, &g.metal.buffers, mem)
-                    }
-                    Blit::Fullscreen(draw) => {
-                        draw.execute(&mut g.metal.textures, &g.metal.buffers, mem)
-                    }
-                    Blit::Clear(tex, color) => g.metal.textures.clear(tex, color),
-                    Blit::Region(copy) => copy.execute(&mut g.metal.textures).is_some(),
-                    Blit::Copy(src, dst, n) => mem
-                        .read_bytes(src, n)
-                        .and_then(|bytes| mem.write_bytes(dst, &bytes))
-                        .is_ok(),
-                    Blit::Fill(dst, value, n) => mem.write_bytes(dst, &vec![value; n]).is_ok(),
-                });
+                let work_start = g
+                    .metal
+                    .sampled_commits
+                    .as_ref()
+                    .map(|_| std::time::Instant::now());
+                let mut failed_op = "present-drawable";
+                let execution = gpu_batch::execute_work(
+                    id,
+                    std::mem::take(&mut cmd.work),
+                    &mut g.metal.textures,
+                    &g.metal.buffers,
+                    mem,
+                );
+                let mut ok = execution.is_ok();
+                if let Err(why) = execution {
+                    failed_op = why;
+                }
+                let work_end = work_start.map(|_| std::time::Instant::now());
+                let sampled_present = work_end.is_some() && ok && cmd.present.is_some();
+                let requested_drawable = cmd.present.take();
                 if ok {
-                    if let Some(drawable) = cmd.present.take() {
+                    if let Some(drawable) = requested_drawable {
                         let shown = g.metal.render.present(&g.metal.textures, drawable, screen);
                         ok = shown;
+                        if !shown {
+                            failed_op = "present-drawable";
+                        }
                         if std::env::var_os("WINEGLASS_METAL_TRACE").is_some() {
                             eprintln!("[metal] present {drawable:#x} pixels={shown}");
                         }
                     }
                 }
-                cmd.status = if ok { 4 } else { 5 };
+                if let (Some((count, work, present)), Some(t0), Some(t1)) =
+                    (g.metal.sampled_commits.as_mut(), work_start, work_end)
+                {
+                    *count = count.saturating_add(1);
+                    *work = work.saturating_add(t1.duration_since(t0));
+                    if sampled_present {
+                        *present = present.saturating_add(t1.elapsed());
+                    }
+                }
+                if ok {
+                    cmd.status = 4;
+                } else {
+                    let first = cmd.fail(failed_op);
+                    cmd.status = 5;
+                    if first && ui_probe::failure("execute", failed_op, 0) {
+                        eprintln!("[metal:first-command-error] cmd={id:#x} reason={failed_op}");
+                    }
+                    if let Some(drawable) = requested_drawable {
+                        g.metal.render.abandon_drawable(drawable);
+                    }
+                }
+                if idle_after_commit {
+                    g.metal.render.recycle_abandoned(&g.metal.textures);
+                }
                 Some(finish(id, cmd, mem))
             }
+            // A second commit never executes work or guest callbacks again.
+            "commit" => ret(0),
             "waitUntilCompleted" | "waitUntilScheduled" if cmd.status >= 4 => ret(0),
             "renderCommandEncoderWithDescriptor:" | "computeCommandEncoder" => {
-                cmd.status = 5;
+                let previous = cmd.status;
+                let reason = if sel == "computeCommandEncoder" {
+                    "unsupported-compute-encoder"
+                } else if a == 0 {
+                    "nil-render-pass-descriptor"
+                } else {
+                    "render-encoder-on-closed-command"
+                };
+                cmd.fail(reason);
+                let first = cmd.first_error.unwrap_or("none-already-submitted");
+                if ui_probe::failure("encoder", first, previous) {
+                    eprintln!("[metal:encoder-reject] cmd={id:#x} selector={sel} previous_status={previous} descriptor_nil={} reason={reason} first_command_error={first}", a == 0);
+                }
                 eprintln!("[metal] unsupported encoder {sel}");
                 ret(0)
             }
@@ -374,12 +507,28 @@ pub(super) fn message(
     }
     let &owner = g.metal.encoders.get(&id)?;
     if sel.starts_with("draw") {
-        g.metal.commands.get_mut(&owner)?.status = 5;
+        g.metal
+            .commands
+            .get_mut(&owner)?
+            .fail("unrecognized-shader-draw");
         eprintln!("[metal] unsupported shader draw {sel}");
         return ret(0);
     }
     let op = match sel {
         "endEncoding" => {
+            let discard = g.metal.discard_after_encoder.remove(&id);
+            if g.objc.object_class(id) == Some("MTLRenderCommandEncoder") {
+                if let Some(cmd) = g.metal.commands.get_mut(&owner) {
+                    if cmd.can_encode() {
+                        if gpu_batch::enabled() {
+                            cmd.work.push(Blit::EndRender(id));
+                        }
+                        if let Some(planes) = discard {
+                            cmd.work.push(Blit::DiscardUiDepthStencil(planes));
+                        }
+                    }
+                }
+            }
             g.metal.programs.end(id);
             g.metal.encoders.remove(&id);
             return ret(0);
@@ -396,10 +545,10 @@ pub(super) fn message(
         _ => return None,
     };
     let cmd = g.metal.commands.get_mut(&owner)?;
-    if let Some(op) = op.filter(|_| cmd.status <= 1) {
+    if let Some(op) = op.filter(|_| cmd.can_encode()) {
         cmd.work.push(op);
     } else {
-        cmd.status = 5;
+        cmd.fail("invalid-blit-range-or-closed-command");
     }
     ret(0)
 }
@@ -408,6 +557,15 @@ pub(super) fn message(
 mod tests {
     use super::*;
 
+    #[test]
+    fn first_command_error_survives_secondary_encoder_failure() {
+        let mut cmd = Command::default();
+        assert!(cmd.fail("unmodeled-depth-bias"));
+        assert!(!cmd.fail("render-encoder-on-closed-command"));
+        assert_eq!(cmd.status, 0);
+        assert!(!cmd.can_encode());
+        assert_eq!(cmd.first_error, Some("unmodeled-depth-bias"));
+    }
     #[test]
     fn blits_commit_in_order_and_reject_out_of_bounds_ranges() {
         let state = Arc::new(Mutex::new(FrameworkState::new()));
@@ -459,5 +617,231 @@ mod tests {
         send(bad, "commit", &[], &mut mem);
         assert_eq!(send(bad, "status", &[], &mut mem), 5);
         assert_eq!(mem.read_bytes(ptr, 8).unwrap(), [42; 8]);
+    }
+    // Synthetic guest block: out = out*4 + captured_tag; remember true command ID.
+    // Exercises guest code via Machine, not a host-only "assume completion".
+    fn verify_guest_completion_lifecycle(bad: bool) {
+        use wineglass_runtime::{CpuState, Machine, ResolvedImport};
+        const CODE: u64 = 0x1100;
+        const DESC: u64 = 0x1200;
+        const BLOCK: u64 = 0x1300;
+        const OUT: u64 = 0x1400;
+        const STUB: u64 = 0x3000;
+        const CMD: u64 = 0x24;
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 0x3000);
+        for (i, w) in [
+            0xf940_1008, // ldr x8,[x0,#32]
+            0xf940_0109, // ldr x9,[x8]
+            0xf940_140a, // ldr x10,[x0,#40]
+            0x8b09_0949, // add x9,x10,x9,lsl #2
+            0xf900_0109, // str x9,[x8]
+            0xf900_0501, // str x1,[x8,#8]
+            0xd65f_03c0, // ret
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            mem.write_u32(CODE + 4 * i as u64, w).unwrap();
+        }
+        mem.write_u64(DESC + 8, 48).unwrap();
+        mem.write_u64(BLOCK + 16, CODE).unwrap();
+        mem.write_u64(BLOCK + 24, DESC).unwrap();
+        mem.write_u64(BLOCK + 32, OUT).unwrap();
+        let state = Arc::new(Mutex::new(FrameworkState::new()));
+        let mut g = state.lock().unwrap();
+        g.metal.device = Some(0x20);
+        g.metal.commands.insert(CMD, Command::default());
+        let send = |g: &mut FrameworkState, m: &mut GuestMemory, id: u64, sel: &str, x: u64| {
+            let args = [id, 0, x, 0, 0, 0, 0, 0];
+            match message(g, sel, args, m) {
+                Some(StubOutcome::Return(v)) => v,
+                _ => panic!("{sel}"),
+            }
+        };
+        send(&mut g, &mut mem, CMD, "enqueue", 0);
+        if bad {
+            let enc = send(&mut g, &mut mem, CMD, "blitCommandEncoder", 0);
+            assert!(enc != 0);
+            send(&mut g, &mut mem, enc, "drawUnsupportedFixture:", 0);
+            send(&mut g, &mut mem, enc, "endEncoding", 0);
+            // Failed recording rejects more encoders but is not yet a terminal
+            // command. Handler registration must still succeed.
+            assert_eq!(
+                send(
+                    &mut g,
+                    &mut mem,
+                    CMD,
+                    "renderCommandEncoderWithDescriptor:",
+                    1
+                ),
+                0
+            );
+            assert_eq!(
+                g.metal.commands[&CMD].first_error,
+                Some("unrecognized-shader-draw")
+            );
+        }
+        assert_eq!(send(&mut g, &mut mem, CMD, "status", 0), 1);
+        // Register completion before scheduled on purpose. The order of real
+        // callbacks is scheduled(1), then completions(2,3) on both outcomes.
+        for (sel, tag) in [
+            ("addCompletedHandler:", 2),
+            ("addScheduledHandler:", 1),
+            ("addCompletedHandler:", 3),
+        ] {
+            mem.write_u64(BLOCK + 40, tag).unwrap();
+            send(&mut g, &mut mem, CMD, sel, BLOCK);
+        }
+        mem.write_u64(BLOCK + 40, 99).unwrap();
+        assert_eq!(g.metal.commands[&CMD].completions.len(), 2);
+        assert_eq!(g.metal.commands[&CMD].scheduled.len(), 1);
+        assert_eq!(mem.read_u64(OUT).unwrap(), 0);
+        drop(g);
+        let mut reg = StubRegistry::new();
+        let st = state.clone();
+        reg.register(
+            "metalCommitFixture",
+            stub_handler(move |_, m, _| {
+                message(
+                    &mut st.lock().unwrap(),
+                    "commit",
+                    [CMD, 0, 0, 0, 0, 0, 0, 0],
+                    m,
+                )
+                .unwrap()
+            }),
+        );
+        let imports = vec![ResolvedImport {
+            name: "_metalCommitFixture".into(),
+            known: true,
+            library: None,
+            stub_addr: STUB,
+        }];
+        let mut machine = Machine::new(CpuState::new(STUB, 0x4000), mem, reg, imports);
+        machine.call_guest_callback(STUB, &[], &[], 384).unwrap();
+        assert_eq!(machine.memory.read_u64(OUT).unwrap(), 27); // (1*4+2)*4+3
+        assert_eq!(machine.memory.read_u64(OUT + 8).unwrap(), CMD);
+        {
+            let mut g = state.lock().unwrap();
+            assert_eq!(
+                send(&mut g, &mut machine.memory, CMD, "status", 0),
+                if bad { 5 } else { 4 }
+            );
+            send(
+                &mut g,
+                &mut machine.memory,
+                CMD,
+                "addCompletedHandler:",
+                BLOCK,
+            );
+            assert!(g.metal.commands[&CMD].completions.is_empty());
+            assert!(g.metal.commands[&CMD].scheduled.is_empty());
+        }
+        machine.call_guest_callback(STUB, &[], &[], 384).unwrap();
+        assert_eq!(machine.memory.read_u64(OUT).unwrap(), 27);
+    }
+    #[test]
+    fn failed_recording_retains_late_guest_completion_blocks_and_submits_only_once() {
+        verify_guest_completion_lifecycle(true)
+    }
+    #[test]
+    fn successful_commit_executes_guest_blocks_once_in_phase_order() {
+        verify_guest_completion_lifecycle(false)
+    }
+}
+
+#[cfg(test)]
+mod commit_timing_tests {
+    use super::*;
+
+    #[test]
+    fn failed_clear_preserves_front_and_defers_drawable_reuse_until_idle() {
+        use wineglass_graphics::SceneNode;
+        let mut g = FrameworkState::new();
+        let mut mem = GuestMemory::new();
+        g.metal.device = Some(g.objc.alloc_object("MTLDevice"));
+        let drawable = render::drawable(&mut g, 1, 2, 2, 70);
+        let tex = match render::send(
+            &mut g,
+            "texture",
+            [drawable, 0, 0, 0, 0, 0, 0, 0],
+            [0; 8],
+            &mut mem,
+        )
+        .unwrap()
+        {
+            StubOutcome::Return(v) => v,
+            _ => panic!(),
+        };
+        assert!(g.metal.textures.clear(tex, [255, 0, 0, 255]));
+        assert!(g
+            .metal
+            .render
+            .present(&g.metal.textures, drawable, (2., 2.)));
+        let old = render::drawable(&mut g, 1, 2, 2, 70);
+        assert_eq!(old, drawable);
+        let failed = g.objc.alloc_object("MTLCommandBuffer");
+        let pending = g.objc.alloc_object("MTLCommandBuffer");
+        g.metal.commands.insert(
+            failed,
+            Command {
+                present: Some(old),
+                work: vec![Blit::ClearUiDepthStencil(render::UiPass {
+                    depth: 0xdead,
+                    clear_depth: Some(0.5),
+                    ..Default::default()
+                })],
+                ..Default::default()
+            },
+        );
+        g.metal.commands.insert(pending, Command::default());
+        message(&mut g, "commit", [failed, 0, 0, 0, 0, 0, 0, 0], &mut mem).unwrap();
+        assert_eq!(g.metal.commands[&failed].status, 5);
+        let other = render::drawable(&mut g, 1, 2, 2, 70);
+        assert_ne!(other, old);
+        message(&mut g, "commit", [pending, 0, 0, 0, 0, 0, 0, 0], &mut mem).unwrap();
+        assert_eq!(render::drawable(&mut g, 1, 2, 2, 70), old);
+        let pixel = |g: &FrameworkState| -> [u8; 4] {
+            match g.metal.render.front.as_ref().unwrap() {
+                SceneNode::Surface { draws, .. } => draws[0].texture.as_ref().unwrap().rgba[..4]
+                    .try_into()
+                    .unwrap(),
+                _ => panic!(),
+            }
+        };
+        assert_eq!(pixel(&g), [255, 0, 0, 255]);
+        let next = g.objc.alloc_object("MTLCommandBuffer");
+        g.metal.commands.insert(
+            next,
+            Command {
+                present: Some(old),
+                work: vec![Blit::Clear(tex, [0, 0, 255, 255])],
+                ..Default::default()
+            },
+        );
+        message(&mut g, "commit", [next, 0, 0, 0, 0, 0, 0, 0], &mut mem).unwrap();
+        assert_eq!(g.metal.commands[&next].status, 4);
+        assert_eq!(pixel(&g), [0, 0, 255, 255]);
+    }
+    #[test]
+    fn metal_commit_sample_counts_only_actual_execution_and_resets() {
+        let mut g = FrameworkState::new();
+        let mut mem = GuestMemory::new();
+        g.metal.device = Some(g.objc.alloc_object("MTLDevice"));
+        let cmd = g.objc.alloc_object("MTLCommandBuffer");
+        g.metal.commands.insert(cmd, Command::default());
+        let args = [cmd, 0, 0, 0, 0, 0, 0, 0];
+        assert!(g.finish_metal_commit_sample().is_none());
+        g.begin_metal_commit_sample();
+        message(&mut g, "commit", args, &mut mem).unwrap();
+        message(&mut g, "commit", args, &mut mem).unwrap();
+        assert_eq!(g.metal.commands[&cmd].status, 4);
+        let (commits, _, present) = g.finish_metal_commit_sample().unwrap();
+        assert_eq!(commits, 1);
+        assert!(present.is_zero());
+        assert!(g.finish_metal_commit_sample().is_none());
+        g.begin_metal_commit_sample();
+        assert_eq!(g.finish_metal_commit_sample(), Some(Default::default()));
     }
 }

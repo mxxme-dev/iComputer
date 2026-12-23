@@ -82,7 +82,10 @@ pub(super) struct Vertex {
     pub pos: [f32; 4],
     pub color: [f32; 4],
     pub uv: [f32; 2],
+    pub uv2: [f32; 2],
     pub mask: [f32; 4],
+    pub field: [f32; 4],
+    pub extra: f32, // the independent third SH lane for SimpleLit
 }
 #[derive(Clone, Copy, Debug)]
 pub(super) struct VertexUniforms {
@@ -138,19 +141,28 @@ impl VertexUniforms {
             pos: p,
             color: std::array::from_fn(|i| half(color[i] * self.tint[i])),
             uv: std::array::from_fn(|i| uv[i].mul_add(self.st[i], self.st[i + 2])),
+            uv2: [0.; 2],
             mask,
+            extra: 0.,
+            field: [0.; 4],
         }
     }
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct FragUniforms {
     pub add: [f32; 4],
     pub clip: [f32; 4],
+    pub lighting: Option<super::programs::simple_lit::Lighting>,
+    pub outline: [f32; 4],
+    pub sdf: Option<super::programs::sdf::Material>,
 }
 impl Fragment {
     pub(super) fn uniforms(self, globals: &[u8]) -> Option<FragUniforms> {
         Some(FragUniforms {
             add: floats(globals, 0)?,
+            lighting: None,
+            sdf: None,
+            outline: [0.; 4],
             clip: if self.mask {
                 floats(globals, 16)?
             } else {
@@ -252,6 +264,9 @@ mod tests {
         let u = FragUniforms {
             add: [0.25, 0., 0., -0.5],
             clip: [-1., -1., 1., 1.],
+            lighting: None,
+            sdf: None,
+            outline: [0.; 4],
         };
         for (pre, masked, want) in [
             (false, false, [0.25, 0.25, 0.75, 0.5]),

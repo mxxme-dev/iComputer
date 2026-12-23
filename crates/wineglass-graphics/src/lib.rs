@@ -27,6 +27,8 @@ pub use shell::{
 /// Default logical phone surface size in points.
 pub const PHONE_WIDTH: f32 = 390.0;
 pub const PHONE_HEIGHT: f32 = 844.0;
+pub mod metal_batch;
+pub mod metal_world_gpu;
 pub mod resident_present;
 
 /// Subscribe while the app is still loading, before the window loop exists.

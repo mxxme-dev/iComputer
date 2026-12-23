@@ -910,6 +910,9 @@ fn run_cmd(args: &[String]) -> ExitCode {
             wineglass_frameworks::install_astc_memo(&mut machine, paths.cache_dir());
         }
     }
+    if crossy_bundle {
+        wineglass_frameworks::install_warmup_scan(&mut machine);
+    }
     let glk_rect = if glk_startup {
         let (w, h) = fw_state.lock().unwrap().screen();
         vec![0., 0., w as f64, h as f64]
@@ -1361,7 +1364,8 @@ fn run_cmd(args: &[String]) -> ExitCode {
                     };
                     let resident_window =
                         std::env::var_os("WINEGLASS_EXPERIMENTAL_RESIDENT_PRESENT")
-                            .is_some_and(|value| value == "1");
+                            .is_some_and(|value| value == "1")
+                            || wineglass_graphics::metal_batch::enabled();
                     loop {
                         let closing = worker_shutdown.deadline().is_some();
 
@@ -1415,8 +1419,10 @@ fn run_cmd(args: &[String]) -> ExitCode {
                             if needs_frame && profile_slow_callbacks {
                                 machine.begin_display_callback_profile();
                             }
-                            if needs_frame && pc_bins {
-                                machine.begin_callback_pc_bins();
+                            let sample_metal =
+                                needs_frame && pc_bins && machine.begin_callback_pc_bins();
+                            if sample_metal {
+                                fw_worker.lock().unwrap().begin_metal_commit_sample();
                             }
                             if needs_frame && trace_resource_phases {
                                 fw_worker
@@ -1464,8 +1470,17 @@ fn run_cmd(args: &[String]) -> ExitCode {
                             if needs_frame {
                                 let elapsed = started.elapsed();
                                 if pc_bins {
+                                    let metal = sample_metal
+                                        .then(|| {
+                                            fw_worker.lock().unwrap().finish_metal_commit_sample()
+                                        })
+                                        .flatten();
                                     if let Some(line) = machine.finish_callback_pc_bins(elapsed) {
-                                        eprintln!("[wineglass:callback-pc-bins] after_sequence={frame_sequence} {line}");
+                                        if let Some((commits, work, present)) = metal {
+                                            eprintln!("[wineglass:callback-pc-bins] after_sequence={frame_sequence} {line} host_metal_commits={commits} host_metal_work_ms={:.3} host_metal_present_ms={:.3}", work.as_secs_f64()*1000.0, present.as_secs_f64()*1000.0);
+                                        } else {
+                                            eprintln!("[wineglass:callback-pc-bins] after_sequence={frame_sequence} {line}");
+                                        }
                                     }
                                 }
                                 let slow_profile = if profile_slow_callbacks {

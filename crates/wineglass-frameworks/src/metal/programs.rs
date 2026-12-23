@@ -10,13 +10,14 @@ pub(super) struct Programs {
     arrays: HashMap<u64, [u64; 8]>,
     ui: ui_bridge::Catalog,
     attachments: HashMap<u64, ColorState>,
-    pipelines: HashMap<u64, (usize, bool, ColorState)>,
+    pipelines: HashMap<u64, (usize, bool, BlitSampler, ColorState)>,
     encoders: HashMap<u64, Bindings>,
     rejected_trace: RejectedTrace,
     ui_remaps: HashMap<u64, u32>,
-    ui_attribute_arrays: [u64; 6],
+    base_instance_constants: HashMap<u64, bool>,
+    ui_attribute_arrays: [u64; 28],
     ui_attribute_indices: HashMap<u64, usize>,
-    ui_trace_seen: u16,
+    ui_trace_seen: u128,
 }
 
 /// Optional local diagnostics. Only rejected programs are captured; this never turns
@@ -113,7 +114,7 @@ impl Default for ColorState {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Stage {
     Vertex,
-    Fragment(usize, bool),
+    Fragment(usize, bool, BlitSampler),
     UiVertex,
     UiFragment(super::ui_shader::Fragment),
     SplashVertex,
@@ -122,8 +123,54 @@ enum Stage {
     LerpFragment,
     MeshVertex(mesh::Layout),
     MeshFragment(mesh::Color),
+    Diffuse2dVertex,
+    Diffuse2dFragment,
+    SimpleLitVertex,
+    SimpleLitShadowVertex,
+    SimpleLitShadowFragment,
+    SimpleLitCookieFragment,
+    SimpleLitFragment,
+    ShadowVertex(shadow::Layout),
+    ShadowFragment,
+    ShadowLegacyFragment,
+    ParticleVertex(particles::Variant),
+    ParticleFragment(particles::Variant),
+    WorldGraphVertex,
+    WorldGraphDiffuseVertex,
+    WorldGraphDiffuseFragment(bool),
+    WorldGraphNoShadowVertex,
+    WorldGraphNoShadowInstancedVertex(Option<bool>),
+    WorldGraphSelfIllum {
+        shadow: bool,
+        cookies: bool,
+    },
+    WorldGraphInstancedVertex(Option<bool>),
+    WorldGraphColor(bool),
+    WorldGraphNoShadowColor(bool),
+    WorldGraphLighting {
+        shadow: bool,
+        cookies: bool,
+        tinted_emission: bool,
+    },
+    TextCoreVertex,
+    TextCoreFragment,
+    UnderlayVertex,
+    UnderlayFragment,
+    DistanceVertex,
+    DistanceFragment(bool),
+    SdfVertex,
+    SdfFragment(bool),
+    BitmapVertex(bitmap::Variant),
+    BitmapFragment(bitmap::Variant, bool),
 }
+pub(super) mod bitmap;
+pub(super) mod diffuse_2d;
 pub(super) mod mesh;
+pub(super) mod particles;
+pub(super) mod sdf;
+pub(super) mod shadow;
+pub(super) mod simple_lit;
+pub(super) mod world_graph;
 impl Stage {
     fn is_vertex(self) -> bool {
         matches!(
@@ -133,14 +180,81 @@ impl Stage {
                 | Self::UiVertex
                 | Self::SplashVertex
                 | Self::MeshVertex(_)
+                | Self::Diffuse2dVertex
+                | Self::SimpleLitVertex
+                | Self::SimpleLitShadowVertex
+                | Self::ShadowVertex(_)
+                | Self::ParticleVertex(_)
+                | Self::BitmapVertex(_)
+                | Self::SdfVertex
+                | Self::DistanceVertex
+                | Self::UnderlayVertex
+                | Self::TextCoreVertex
+                | Self::WorldGraphVertex
+                | Self::WorldGraphInstancedVertex(_)
+                | Self::WorldGraphDiffuseVertex
+                | Self::WorldGraphNoShadowVertex
+                | Self::WorldGraphNoShadowInstancedVertex(_)
         )
     }
-    fn ui_trace_bit(self) -> u16 {
+    fn ui_trace_bit(self) -> u128 {
         match self {
             Self::LerpVertex => 1 << 13,
             Self::LerpFragment => 1 << 14,
             Self::MeshVertex(_) => 1 << 11,
             Self::MeshFragment(_) => 1 << 12,
+            Self::Diffuse2dVertex => 1 << 15,
+            Self::Diffuse2dFragment => 1 << 16,
+            Self::SimpleLitShadowVertex => 1 << 55,
+            Self::SimpleLitShadowFragment => 1 << 56,
+            Self::SimpleLitCookieFragment => 1 << 70,
+            Self::SimpleLitVertex => 1 << 17,
+            Self::SimpleLitFragment => 1 << 18,
+            Self::ShadowVertex(shadow::Layout::GraphInstanced(_)) => 1 << 42,
+            Self::ShadowVertex(shadow::Layout::Graph) => 1 << 19,
+            Self::ShadowVertex(shadow::Layout::Urp) => 1 << 20,
+            Self::ShadowVertex(shadow::Layout::Legacy) => 1 << 47,
+            Self::ShadowLegacyFragment => 1 << 48,
+            Self::ShadowFragment => 1 << 21,
+            Self::ParticleVertex(particles::Variant::Mobile) => 1 << 22,
+            Self::ParticleFragment(particles::Variant::Mobile) => 1 << 23,
+            Self::ParticleVertex(particles::Variant::Legacy) => 1 << 24,
+            Self::ParticleFragment(particles::Variant::Legacy) => 1 << 25,
+            Self::WorldGraphDiffuseVertex => 1 << 57,
+            Self::WorldGraphDiffuseFragment(false) => 1 << 58,
+            Self::WorldGraphDiffuseFragment(true) => 1 << 59,
+            Self::WorldGraphNoShadowVertex => 1 << 49,
+            Self::WorldGraphNoShadowInstancedVertex(_) => 1 << 50,
+            Self::WorldGraphSelfIllum { shadow, cookies } => {
+                1 << (51 + 2 * shadow as u64 + cookies as u64)
+            }
+            Self::WorldGraphVertex => 1 << 43,
+            Self::WorldGraphInstancedVertex(_) => 1 << 44,
+            Self::WorldGraphColor(false) => 1 << 45,
+            Self::WorldGraphColor(true) => 1 << 46,
+            Self::WorldGraphNoShadowColor(false) => 1 << 60,
+            Self::WorldGraphNoShadowColor(true) => 1 << 61,
+            Self::WorldGraphLighting {
+                shadow,
+                cookies,
+                tinted_emission,
+            } => 1 << (62 + 4 * tinted_emission as u64 + 2 * shadow as u64 + cookies as u64),
+            Self::TextCoreVertex => 1 << 40,
+            Self::TextCoreFragment => 1 << 41,
+            Self::UnderlayVertex => 1 << 38,
+            Self::UnderlayFragment => 1 << 39,
+            Self::DistanceVertex => 1 << 35,
+            Self::DistanceFragment(false) => 1 << 36,
+            Self::DistanceFragment(true) => 1 << 37,
+            Self::SdfVertex => 1 << 32,
+            Self::SdfFragment(false) => 1 << 33,
+            Self::SdfFragment(true) => 1 << 34,
+            Self::BitmapVertex(bitmap::Variant::Regular) => 1 << 26,
+            Self::BitmapVertex(bitmap::Variant::Custom) => 1 << 27,
+            Self::BitmapFragment(bitmap::Variant::Regular, false) => 1 << 28,
+            Self::BitmapFragment(bitmap::Variant::Regular, true) => 1 << 29,
+            Self::BitmapFragment(bitmap::Variant::Custom, false) => 1 << 30,
+            Self::BitmapFragment(bitmap::Variant::Custom, true) => 1 << 31,
             Self::UiVertex => 1,
             Self::SplashVertex => 1 << 9,
             Self::SplashFragment => 1 << 10,
@@ -184,8 +298,55 @@ impl<const N: usize> Uniform<N> {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct BlitSampler {
+    pub(super) linear: bool,
+    pub(super) mip_nearest: bool,
+}
+
+impl BlitSampler {
+    // MSL constexpr samplers default to nearest spatial filtering, no mip filtering,
+    // normalized coordinates, and clamp-to-edge. Inspect the sampler used by this
+    // sample operation, not other declarations in the same shader.
+    fn from_compact(source: &str) -> Option<Self> {
+        let name = source
+            .split_once("_BlitTexture.sample(")?
+            .1
+            .split_once(',')?
+            .0;
+        if name.is_empty() || !name.bytes().all(|c| c == b'_' || c.is_ascii_alphanumeric()) {
+            return None;
+        }
+        let declaration = format!("constexprsampler{name}(");
+        let args = source
+            .split_once(declaration.as_str())?
+            .1
+            .split_once(");")?
+            .0;
+        let mut filter = None;
+        let mut mip = None;
+        for arg in args.split(',') {
+            match arg {
+                "filter::linear" | "filter::nearest" if filter.is_none() => {
+                    filter = Some(arg == "filter::linear");
+                }
+                "mip_filter::nearest" | "mip_filter::none" if mip.is_none() => {
+                    mip = Some(arg == "mip_filter::nearest");
+                }
+                "coord::normalized" | "address::clamp_to_edge" => {}
+                _ => return None,
+            }
+        }
+        Some(Self {
+            linear: filter.unwrap_or(false),
+            mip_nearest: mip.unwrap_or(false),
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Raster {
+    pub(super) sampler: BlitSampler,
     pub(super) viewport: Option<[f64; 4]>,
     pub(super) scissor: Option<[u64; 4]>,
     pub(super) mask: u8,
@@ -196,6 +357,10 @@ impl Default for Raster {
             viewport: None,
             scissor: None,
             mask: 15,
+            sampler: BlitSampler {
+                linear: true,
+                mip_nearest: true,
+            },
         }
     }
 }
@@ -310,9 +475,39 @@ pub(super) fn send(
         // UI fragments declare a mandatory uint32 remap at function constant 1.
         // Capture at setter time; Unity passes stack pointers. Other constants do
         // not affect these exact stages and are not fabricated on their behalf.
+        // Bool constant 4 specializes Unity shaders that explicitly subtract
+        // the API base instance. MTLDataTypeBool is 53 (one byte).
+        let base_ptr = match sel {
+            "setConstantValue:type:atIndex:" if c == 4 => Some(a),
+            "setConstantValues:type:withRange:" if c <= 4 && d > 4 - c && b == 53 => {
+                a.checked_add(4 - c)
+            }
+            "setConstantValue:type:withName:"
+                if super::super::class_from_ns_string(g, mem, c)
+                    .is_some_and(|p| p.0 == "has_base_vertex_instance") =>
+            {
+                Some(a)
+            }
+            _ => None,
+        };
+        if let Some(ptr) = base_ptr {
+            g.metal.programs.base_instance_constants.remove(&id);
+            if b == 53 {
+                if let Ok(v) = mem.read_bytes(ptr, 1) {
+                    if v[0] <= 1 {
+                        g.metal
+                            .programs
+                            .base_instance_constants
+                            .insert(id, v[0] != 0);
+                    }
+                }
+            }
+            return ret(0);
+        }
         let slot = match sel {
             "reset" => {
                 g.metal.programs.ui_remaps.remove(&id);
+                g.metal.programs.base_instance_constants.remove(&id);
                 return ret(0);
             }
             "setConstantValue:type:atIndex:" if c == 1 => Some(a),
@@ -346,13 +541,47 @@ pub(super) fn send(
         && g.metal.programs.functions.get(&id).is_some_and(|(_, s)| {
             matches!(
                 s,
-                Stage::UiVertex | Stage::SplashVertex | Stage::MeshVertex(_)
+                Stage::UiVertex
+                    | Stage::SplashVertex
+                    | Stage::MeshVertex(_)
+                    | Stage::Diffuse2dVertex
+                    | Stage::SimpleLitVertex
+                    | Stage::SimpleLitShadowVertex
+                    | Stage::ShadowVertex(_)
+                    | Stage::ParticleVertex(_)
+                    | Stage::BitmapVertex(_)
+                    | Stage::SdfVertex
+                    | Stage::DistanceVertex
+                    | Stage::UnderlayVertex
+                    | Stage::TextCoreVertex
+                    | Stage::WorldGraphVertex
+                    | Stage::WorldGraphInstancedVertex(_)
+                    | Stage::WorldGraphDiffuseVertex
+                    | Stage::WorldGraphNoShadowVertex
+                    | Stage::WorldGraphNoShadowInstancedVertex(_)
             )
         })
     {
         let family = match g.metal.programs.functions[&id].1 {
             Stage::SplashVertex => 1,
             Stage::MeshVertex(_) => 2,
+            Stage::Diffuse2dVertex => 3,
+            Stage::SimpleLitVertex | Stage::SimpleLitShadowVertex => 4,
+            Stage::ShadowVertex(shadow::Layout::Graph | shadow::Layout::GraphInstanced(_)) => 5,
+            Stage::ShadowVertex(shadow::Layout::Urp) => 6,
+            Stage::ParticleVertex(particles::Variant::Mobile) => 7,
+            Stage::ParticleVertex(particles::Variant::Legacy) => 8,
+            Stage::BitmapVertex(_)
+            | Stage::SdfVertex
+            | Stage::UnderlayVertex
+            | Stage::TextCoreVertex => 9,
+            Stage::DistanceVertex => 10,
+            Stage::WorldGraphVertex
+            | Stage::WorldGraphInstancedVertex(_)
+            | Stage::WorldGraphNoShadowVertex
+            | Stage::WorldGraphNoShadowInstancedVertex(_) => 11,
+            Stage::ShadowVertex(shadow::Layout::Legacy) => 12,
+            Stage::WorldGraphDiffuseVertex => 13,
             _ => 0,
         };
         let k = 2 * family + usize::from(sel == "stageInputAttributes");
@@ -360,16 +589,34 @@ pub(super) fn send(
         if array == 0 {
             array = g.objc.alloc_object("NSArray");
             let mut ids = Vec::with_capacity(3);
-            for i in 0..if family == 2 { 2 } else { 3 } {
+            for i in 0..if family == 10 {
+                5
+            } else if family == 9 || family == 11 || family == 13 {
+                4
+            } else if matches!(family, 2 | 3 | 5 | 6 | 12) {
+                2
+            } else {
+                3
+            } {
                 let attr = g.objc.alloc_object(if k % 2 == 0 {
                     "MTLVertexAttribute"
                 } else {
                     "MTLAttribute"
                 });
-                g.metal
-                    .programs
-                    .ui_attribute_indices
-                    .insert(attr, family * 3 + i);
+                g.metal.programs.ui_attribute_indices.insert(
+                    attr,
+                    if family == 13 {
+                        42 + i
+                    } else if family == 12 {
+                        40 + i
+                    } else if family == 11 {
+                        36 + i
+                    } else if family == 10 {
+                        31 + i
+                    } else {
+                        family * 3 + i
+                    },
+                );
                 ids.push(attr);
             }
             g.arrays.insert(array, ids);
@@ -389,11 +636,64 @@ pub(super) fn send(
                     "COLOR0",
                     "POSITION0",
                     "COLOR0",
+                    "", // unused mesh family index 8
+                    "POSITION0",
+                    "TEXCOORD0",
+                    "", // unused diffuse family index 11
+                    "POSITION0",
+                    "NORMAL0",
+                    "TEXCOORD0",
+                    "POSITION0",
+                    "NORMAL0",
+                    "", // unused graph shadow index 17
+                    "POSITION0",
+                    "NORMAL0",
+                    "", // unused URP shadow index 20
+                    "POSITION0",
+                    "COLOR0",
+                    "TEXCOORD0",
+                    "POSITION0",
+                    "COLOR0",
+                    "TEXCOORD0",
+                    "POSITION0",
+                    "COLOR0",
+                    "TEXCOORD0",
+                    "TEXCOORD1",
+                    "POSITION0",
+                    "NORMAL0",
+                    "COLOR0",
+                    "TEXCOORD0",
+                    "TEXCOORD1",
+                    "POSITION0",
+                    "NORMAL0",
+                    "TANGENT0",
+                    "COLOR0",
+                    "POSITION0",
+                    "NORMAL0",
+                    "POSITION0",
+                    "NORMAL0",
+                    "TANGENT0",
+                    "TEXCOORD0",
                 ][i]
                     .into(),
             )),
-            "attributeIndex" => ret((i % 3) as u64),
-            "attributeType" => ret([6, 6, 4, 5, 4, 6, 5, 6][i]), // canvas position/color/UV; splash position/UV/color
+            "attributeIndex" => ret(if i >= 42 {
+                (i - 42) as u64
+            } else if i >= 40 {
+                (i - 40) as u64
+            } else if i >= 36 {
+                (i - 36) as u64
+            } else if i >= 31 {
+                (i - 31) as u64
+            } else if i >= 27 {
+                (i - 27) as u64
+            } else {
+                (i % 3) as u64
+            }),
+            "attributeType" => ret([
+                6, 6, 4, 5, 4, 6, 5, 6, 0, 5, 6, 0, 6, 5, 4, 5, 5, 0, 6, 5, 0, 5, 6, 5, 6, 6, 4, 6,
+                6, 6, 4, 6, 5, 6, 6, 4, 5, 5, 6, 6, 6, 5, 5, 5, 6, 6,
+            ][i]), // canvas position/color/UV; splash position/UV/color
             "isActive" => ret(1),
             "isPatchData" | "isPatchControlPointData" => ret(0),
             _ => None,
@@ -416,6 +716,23 @@ pub(super) fn send(
                         | Stage::SplashFragment
                         | Stage::MeshFragment(_)
                         | Stage::LerpFragment
+                        | Stage::Diffuse2dFragment
+                        | Stage::SimpleLitFragment
+                        | Stage::SimpleLitShadowFragment
+                        | Stage::SimpleLitCookieFragment
+                        | Stage::ShadowFragment
+                        | Stage::ShadowLegacyFragment
+                        | Stage::ParticleFragment(_)
+                        | Stage::BitmapFragment(..)
+                        | Stage::SdfFragment(_)
+                        | Stage::DistanceFragment(_)
+                        | Stage::UnderlayFragment
+                        | Stage::TextCoreFragment
+                        | Stage::WorldGraphColor(_)
+                        | Stage::WorldGraphNoShadowColor(_)
+                        | Stage::WorldGraphLighting { .. }
+                        | Stage::WorldGraphDiffuseFragment(_)
+                        | Stage::WorldGraphSelfIllum { .. }
                 ) && (sel != "newFunctionWithName:constantValues:error:"
                     || !p.ui_remaps.get(&b).is_some_and(|r| r & 15 == 0))
                 {
@@ -424,7 +741,29 @@ pub(super) fn send(
                     return ret(0);
                 }
                 let obj = g.objc.alloc_object("MTLFunction");
-                p.functions.insert(obj, (entry.clone(), *stage));
+                let specialized = if matches!(
+                    stage,
+                    Stage::ShadowVertex(shadow::Layout::GraphInstanced(_))
+                        | Stage::WorldGraphInstancedVertex(_)
+                        | Stage::WorldGraphNoShadowInstancedVertex(_)
+                ) {
+                    if sel != "newFunctionWithName:constantValues:error:" {
+                        return ret(0);
+                    }
+                    let Some(&value) = p.base_instance_constants.get(&b) else {
+                        return ret(0);
+                    };
+                    if matches!(stage, Stage::WorldGraphInstancedVertex(_)) {
+                        Stage::WorldGraphInstancedVertex(Some(value))
+                    } else if matches!(stage, Stage::WorldGraphNoShadowInstancedVertex(_)) {
+                        Stage::WorldGraphNoShadowInstancedVertex(Some(value))
+                    } else {
+                        Stage::ShadowVertex(shadow::Layout::GraphInstanced(Some(value)))
+                    }
+                } else {
+                    *stage
+                };
+                p.functions.insert(obj, (entry.clone(), specialized));
                 if trace {
                     eprintln!("[ui-trace] specialized function={obj:#x}");
                 }
@@ -538,11 +877,11 @@ pub(super) fn send(
         if p.functions.get(&v)?.1 != Stage::Vertex {
             return ret(0);
         }
-        let Stage::Fragment(slot, gamma) = p.functions.get(&f)?.1 else {
+        let Stage::Fragment(slot, gamma, sampler) = p.functions.get(&f)?.1 else {
             return ret(0);
         };
         let obj = g.objc.alloc_object("MTLRenderPipelineState");
-        p.pipelines.insert(obj, (slot, gamma, color));
+        p.pipelines.insert(obj, (slot, gamma, sampler, color));
         return ret(obj);
     }
     let binding = p.encoders.get_mut(&id)?;
@@ -608,7 +947,7 @@ pub(super) fn send(
         | "drawPrimitives:vertexStart:vertexCount:instanceCount:"
             if a == 3 && b == 0 && c == 3 && (!sel.ends_with("instanceCount:") || d == 1) =>
         {
-            let (slot, gamma, color) = p.pipelines.get(&binding.pipeline)?;
+            let (slot, gamma, sampler, color) = p.pipelines.get(&binding.pipeline)?;
             let src = *binding.textures.get(slot)?;
             let dst = binding.destination;
             if src == 0
@@ -626,6 +965,7 @@ pub(super) fn send(
                 mip: binding.mip.unwrap_or(Uniform::Bytes([0.])),
                 raster: Raster {
                     mask: color.mask,
+                    sampler: *sampler,
                     ..binding.raster
                 },
                 gamma: *gamma,
@@ -641,8 +981,34 @@ mod tests {
     #[test]
     fn accepts_only_known_fullscreen_shader_forms() {
         assert_eq!(compile("vertex Out triangle(uint id [[vertex_id]]) { Out v; v.mtl_Position = _BlitScaleBias; return v; }"),Some(("triangle".into(),Stage::Vertex)));
-        assert_eq!(compile("fragment half4 copy(texture2d<half> _BlitTexture [[texture(3)]]) { constexpr sampler s(address::clamp_to_edge); return _BlitTexture.sample(s, uv, level(_BlitMipLevel)); }"),Some(("copy".into(),Stage::Fragment(3,false))));
+        assert_eq!(compile("fragment half4 copy(texture2d<half> _BlitTexture [[texture(3)]]) { constexpr sampler s(address::clamp_to_edge); return _BlitTexture.sample(s, uv, level(_BlitMipLevel)); }"),Some(("copy".into(),Stage::Fragment(3,false,BlitSampler::default()))));
         assert_eq!(compile("fragment half4 other() {return half4(1);}"), None);
+    }
+    #[test]
+    fn blit_uses_the_referenced_constant_sampler() {
+        let template = "fragment half4 copy(texture2d<half> _BlitTexture [[texture(3)]]) { constexpr sampler linear(filter::linear,mip_filter::nearest,address::clamp_to_edge); constexpr sampler point(filter::nearest,address::clamp_to_edge); return _BlitTexture.sample(USED, uv, level(_BlitMipLevel)); }";
+        for (used, state) in [
+            (
+                "linear",
+                BlitSampler {
+                    linear: true,
+                    mip_nearest: true,
+                },
+            ),
+            ("point", BlitSampler::default()),
+        ] {
+            assert_eq!(
+                compile(&template.replace("USED", used)),
+                Some(("copy".into(), Stage::Fragment(3, false, state)))
+            );
+        }
+        assert!(compile(&template.replace("USED", "missing")).is_none());
+        assert!(compile(
+            &template
+                .replace("USED", "linear")
+                .replace("mip_filter::nearest", "mip_filter::linear")
+        )
+        .is_none());
     }
     #[test]
     fn blit_resamples_and_swizzles() {
@@ -661,6 +1027,17 @@ mod tests {
     }
 }
 fn compile(source: &str) -> Option<(String, Stage)> {
+    // Exact world fragment sources are larger than the canvas family; keep
+    // a separate bounded fingerprint path, never a partial-source match.
+    if source.len() <= 32768 && source.contains("xlatMtlMain(") {
+        if let Some(stage) = simple_lit::classify(source) {
+            return Some(("xlatMtlMain".into(), stage));
+        }
+        if let Some(stage) = world_graph::classify(source) {
+            return Some(("xlatMtlMain".into(), stage));
+        }
+    }
+
     if source.len() <= 8192 && source.contains("xlatMtlMain(") {
         match super::ui_shader::signature(source) {
             (2572, 0x1356bd6308a057038f934e06cb930f8a) => {
@@ -670,6 +1047,24 @@ fn compile(source: &str) -> Option<(String, Stage)> {
                 return Some(("xlatMtlMain".into(), Stage::LerpFragment))
             }
             _ => {}
+        }
+        if let Some(stage) = sdf::classify(source) {
+            return Some(("xlatMtlMain".into(), stage));
+        }
+        if let Some(stage) = bitmap::classify(source) {
+            return Some(("xlatMtlMain".into(), stage));
+        }
+        if let Some(stage) = particles::classify(source) {
+            return Some(("xlatMtlMain".into(), stage));
+        }
+        if let Some(stage) = shadow::classify(source) {
+            return Some(("xlatMtlMain".into(), stage));
+        }
+        if let Some(stage) = simple_lit::classify(source) {
+            return Some(("xlatMtlMain".into(), stage));
+        }
+        if let Some(stage) = diffuse_2d::classify(source) {
+            return Some(("xlatMtlMain".into(), stage));
         }
         if let Some(stage) = mesh::classify(source) {
             return Some(("xlatMtlMain".into(), stage));
@@ -725,6 +1120,7 @@ fn compile(source: &str) -> Option<(String, Stage)> {
         Stage::Fragment(
             slot,
             source.contains("0.0031308") && source.contains("exp2("),
+            BlitSampler::from_compact(&compact)?,
         )
     } else {
         return None;
@@ -848,7 +1244,7 @@ mod presentation_test {
             &[tmp, 1, bytes, 8],
         );
         let vert=g.ns_string("vertex Out triangle(uint i [[vertex_id]]) { Out v; v.mtl_Position = _BlitScaleBias; return v; }".into());
-        let frag=g.ns_string("fragment half4 copy(texture2d<half> _BlitTexture [[texture(0)]]) { constexpr sampler s(address::clamp_to_edge); return _BlitTexture.sample(s, uv, level(_BlitMipLevel)); }".into());
+        let frag=g.ns_string("fragment half4 copy(texture2d<half> _BlitTexture [[texture(0)]]) { constexpr sampler s(mip_filter::nearest,address::clamp_to_edge); return _BlitTexture.sample(s, uv, level(_BlitMipLevel)); }".into());
         let vertlib = call(
             &mut g,
             &mut mem,
@@ -940,7 +1336,19 @@ mod presentation_test {
             "drawPrimitives:vertexStart:vertexCount:",
             &[3, 0, 3],
         );
-        assert_eq!(g.metal.commands[&cmd].work.len(), 1);
+        let work = &g.metal.commands[&cmd].work;
+        assert_eq!(
+            work.iter()
+                .filter(|op| matches!(op, crate::metal::Blit::Fullscreen(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            work.iter()
+                .filter(|op| matches!(op, crate::metal::Blit::BeginRender(_, _)))
+                .count(),
+            usize::from(crate::metal::gpu_batch::enabled())
+        );
         // Buffer contents aren't copied at encode time; the draw sees this late CPU write.
         mem.write_u32(contents + 8, 1.0f32.to_bits()).unwrap();
         call(&mut g, &mut mem, enc, "endEncoding", &[]);

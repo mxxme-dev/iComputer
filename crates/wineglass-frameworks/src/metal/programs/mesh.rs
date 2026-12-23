@@ -119,6 +119,9 @@ impl Transform {
             color,
             uv: [0.; 2],
             mask: [0.; 4],
+            uv2: [0.; 2],
+            extra: 0.,
+            field: [0.; 4],
         }
     }
 }

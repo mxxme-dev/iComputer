@@ -14,6 +14,8 @@ pub(crate) struct Render {
     attachments: HashMap<u64, Attachment>,
     drawables: HashMap<u64, (u64, u64)>,
     reusable: HashMap<(u64, u64, u64, u64), Vec<u64>>,
+    abandoned: std::collections::HashSet<u64>,
+    presents: u64,
     pub(crate) front: Option<SceneNode>,
 }
 #[derive(Clone, Copy, Debug, Default)]
@@ -85,23 +87,26 @@ impl Render {
         drawable: u64,
         screen: (f32, f32),
     ) -> bool {
-        let Some(&(id, layer)) = self.drawables.get(&drawable) else {
+        let Some(&(id, _layer)) = self.drawables.get(&drawable) else {
             return false;
         };
         let Some((size, rgba)) = store.rgba(id) else {
             return false;
         };
         super::ui_probe::presented(drawable, id, size, &rgba);
-        let key = (
-            layer,
-            size[0] as u64,
-            size[1] as u64,
-            store.format(id).unwrap_or_default(),
-        );
-        let pool = self.reusable.entry(key).or_default();
-        if !pool.contains(&drawable) {
-            pool.push(drawable)
+        self.presents = self.presents.saturating_add(1);
+        if super::ui_probe::enabled() && (self.presents == 1 || self.presents % 64 == 0) {
+            let stride = (rgba.len() / 64).max(1);
+            let token = rgba
+                .iter()
+                .step_by(stride)
+                .take(64)
+                .fold(0xcbf29ce484222325u64, |h, b| {
+                    (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+                });
+            eprintln!("[metal:present-progress] count={} drawable={drawable:#x} texture={id:#x} generation={:?} sample_hash={token:016x} size={size:?} allocated_planes_images={:?}",self.presents,store.generation(id),store.allocation_summary());
         }
+        self.recycle_drawable(store, drawable);
         let (width, height) = screen;
         let vertices = [[0., 0.], [1., 0.], [1., 1.], [0., 0.], [1., 1.], [0., 1.]]
             .map(|uv| Vertex {
@@ -128,6 +133,35 @@ impl Render {
             draws: Arc::new(vec![draw]),
         });
         true
+    }
+    fn recycle_drawable(&mut self, store: &super::texture::Store, drawable: u64) {
+        let Some(&(texture, layer)) = self.drawables.get(&drawable) else {
+            return;
+        };
+        let Some((w, h, format, _)) = store.summary(texture) else {
+            return;
+        };
+        self.abandoned.remove(&drawable);
+        let pool = self.reusable.entry((layer, w, h, format)).or_default();
+        if !pool.contains(&drawable) {
+            pool.push(drawable);
+        }
+    }
+    /// A failed synchronous command explicitly scheduled this drawable for
+    /// presentation, but never produced a new front. Delay its recycling until
+    /// there are no other live host work/encoder references.
+    pub(super) fn abandon_drawable(&mut self, drawable: u64) {
+        if self.drawables.contains_key(&drawable) {
+            self.abandoned.insert(drawable);
+        }
+    }
+    pub(super) fn has_abandoned_drawables(&self) -> bool {
+        !self.abandoned.is_empty()
+    }
+    pub(super) fn recycle_abandoned(&mut self, store: &super::texture::Store) {
+        for drawable in std::mem::take(&mut self.abandoned) {
+            self.recycle_drawable(store, drawable);
+        }
     }
 }
 pub(crate) fn drawable(g: &mut FrameworkState, layer: u64, w: u64, h: u64, format: u64) -> u64 {

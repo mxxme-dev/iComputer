@@ -8,6 +8,7 @@ description.workspace = true
 [dependencies]
 wineglass-host = { path = "../wineglass-host" }
 wineglass-runtime = { path = "../wineglass-runtime" }
+wineglass-astc-decode = { path = "../wineglass-astc-decode" }
 wineglass-objc = { path = "../wineglass-objc" }
 wineglass-graphics = { path = "../wineglass-graphics" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

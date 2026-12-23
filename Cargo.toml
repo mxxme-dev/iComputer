@@ -7,6 +7,7 @@ members = [
     "crates/wineglass-loader",
     "crates/wineglass-objc",
     "crates/wineglass-frameworks",
+    "crates/wineglass-astc-decode",
     "crates/wineglass-graphics",
     "crates/wineglass-tests",
     "crates/wineglass-cli",
@@ -28,3 +29,7 @@ opt-level = 2
 # The software Metal rasterizer runs per pixel on every Unity display frame.
 [profile.dev.package.wineglass-frameworks]
 opt-level = 2
+
+# Run the opt-in host texture decoder at native optimized speed.
+[profile.dev.package.wineglass-astc-decode]
+opt-level = 3

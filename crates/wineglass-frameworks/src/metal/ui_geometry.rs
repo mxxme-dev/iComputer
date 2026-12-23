@@ -1,6 +1,10 @@
 //! Bounded single-sample Metal UI triangle rasterization. Coordinates are
 //! Metal clip coordinates (z in [0,w]); row zero of every plane is the top.
 use super::ui_shader::{FragUniforms, Fragment, Vertex};
+mod depth_bias;
+mod row_bands;
+pub(super) use depth_bias::validate as validate_depth_bias;
+pub(super) mod world_samples;
 
 #[derive(Clone, Copy)]
 pub(super) struct Mip<'a> {
@@ -100,6 +104,7 @@ pub(super) struct Raster {
     pub blend: Blend,
     pub blend_color: [f32; 4],
     pub depth_compare: u64,
+    pub depth_bias: [f32; 3],
     pub depth_write: bool,
     pub front_stencil: Stencil,
     pub back_stencil: Stencil,
@@ -115,6 +120,7 @@ impl Default for Raster {
             blend: Blend::default(),
             blend_color: [0.; 4],
             depth_compare: 7,
+            depth_bias: [0.; 3],
             depth_write: false,
             front_stencil: Stencil::default(),
             back_stencil: Stencil::default(),
@@ -545,13 +551,14 @@ fn sample(tex: Texture<'_>, s: Sampler, uv: [f64; 2], ddx: [f64; 2], ddy: [f64; 
 #[derive(Clone, Copy)]
 struct Clip {
     p: [f64; 4],
-    a: [f64; 10],
+    a: [f64; 17],
 }
 impl Clip {
     fn vertex(v: &Vertex) -> ResultT<Self> {
         let a = [
             v.color[0], v.color[1], v.color[2], v.color[3], v.uv[0], v.uv[1], v.mask[0], v.mask[1],
-            v.mask[2], v.mask[3],
+            v.mask[2], v.mask[3], v.extra, v.uv2[0], v.uv2[1], v.field[0], v.field[1], v.field[2],
+            v.field[3],
         ]
         .map(f64::from);
         let p = v.pos.map(f64::from);
@@ -621,7 +628,7 @@ struct Screen {
     xy: Point,
     iw: f64,
     z: f64,
-    a: [f64; 10],
+    a: [f64; 17],
 }
 fn screen(v: Clip, vp: [f64; 6]) -> Screen {
     let iw = 1. / v.p[3];
@@ -652,7 +659,10 @@ fn prepare(
     r: Raster,
     w: usize,
     h: usize,
+    depth_format: u64,
 ) -> ResultT<Vec<Tri>> {
+    validate_depth_bias(r.depth_bias, depth_format)?;
+    let bias_enabled = r.depth_bias[0] != 0. || r.depth_bias[1] != 0.;
     if vertices.len() > 262_144 || !indices.len().is_multiple_of(3) || indices.len() / 3 > MAX_TRI {
         return Err("UI triangle/index limit or topology");
     }
@@ -690,6 +700,14 @@ fn prepare(
         if poly.len() < 3 {
             continue;
         }
+        let bias = if bias_enabled {
+            let Some(bias) = depth_bias::polygon(&poly, vp, depth_format, r.depth_bias)? else {
+                continue;
+            };
+            bias
+        } else {
+            0.
+        };
         let a = screen(poly[0], vp);
         for k in 1..poly.len() - 1 {
             let mut v = [a, screen(poly[k], vp), screen(poly[k + 1], vp)];
@@ -703,6 +721,13 @@ fn prepare(
             }
             if signed < 0 {
                 v.swap(1, 2)
+            }
+            // Offset window z, never clip z/w or varyings. This preserves the
+            // original interpolation exactly when the bias is disabled.
+            if bias != 0. {
+                for q in &mut v {
+                    q.z += bias;
+                }
             }
             let area = signed.unsigned_abs() as f64;
             let low = |c: usize| {
@@ -766,12 +791,47 @@ fn update_stencil(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GraphColorMode {
+    Color,
+    SelfIllum,
+    Lighting,
+    SelfIllumTint,
+}
+impl GraphColorMode {
+    pub(super) fn material_len(self) -> usize {
+        match self {
+            Self::Color | Self::Lighting => 16,
+            Self::SelfIllum => 20,
+            Self::SelfIllumTint => 32,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug)]
 pub(super) enum FragmentOp {
     ColorLerp,
     Mesh(super::programs::mesh::Layout, super::programs::mesh::Color),
     Canvas(Fragment),
     Splash,
+    Diffuse2d,
+    SimpleLit,
+    Shadow,
+    ShadowLegacy,
+    ShadowInstanced(bool),
+    Particle(super::programs::particles::Variant),
+    Bitmap(super::programs::bitmap::Variant, bool),
+    Sdf(bool),
+    Distance(bool),
+    Underlay,
+    TextCore,
+    WorldSimpleLit(bool),
+    WorldDiffuse(bool),
+    WorldColor {
+        cookies: bool,
+        instance: Option<bool>,
+        shadow: bool,
+        color_mode: GraphColorMode,
+    },
 }
 impl From<Fragment> for FragmentOp {
     fn from(f: Fragment) -> Self {
@@ -780,16 +840,41 @@ impl From<Fragment> for FragmentOp {
 }
 impl FragmentOp {
     pub(super) fn textured(self) -> bool {
-        !matches!(self, Self::Mesh(..))
+        !matches!(
+            self,
+            Self::Mesh(..) | Self::Shadow | Self::ShadowLegacy | Self::ShadowInstanced(_)
+        )
+    }
+    pub(super) fn world(self) -> bool {
+        matches!(
+            self,
+            Self::WorldColor { .. } | Self::WorldSimpleLit(_) | Self::WorldDiffuse(_)
+        )
+    }
+    pub(super) fn two_textures(self) -> bool {
+        matches!(
+            self,
+            Self::Bitmap(..) | Self::Sdf(_) | Self::Distance(_) | Self::Underlay | Self::TextCore
+        )
+    }
+    pub(super) fn three_textures(self) -> bool {
+        matches!(self, Self::Sdf(_) | Self::Distance(_) | Self::Underlay)
     }
     fn shade(
         self,
         color: [f32; 4],
         mask: [f32; 4],
+        extra: f32,
         sample: [f32; 4],
+        sample2: Option<[f32; 4]>,
+        sample3: Option<[f32; 4]>,
+        delta: f32,
+        field: [f32; 4],
+        underlay: f32,
         uniforms: &FragUniforms,
     ) -> Option<[f32; 4]> {
         match self {
+            Self::WorldColor { .. } | Self::WorldSimpleLit(_) | Self::WorldDiffuse(_) => None, // executes only through bound world resources below
             Self::ColorLerp => Some(std::array::from_fn(|i| {
                 if i == 3 {
                     return 1.;
@@ -800,6 +885,42 @@ impl FragmentOp {
             Self::Mesh(_, op) => Some(op.shade(color, uniforms.add)),
             Self::Canvas(f) => f.shade(color, mask, sample, uniforms),
             Self::Splash => Some(super::sprite_shader::shade(color, sample)),
+            Self::Diffuse2d => Some(super::programs::diffuse_2d::shade(sample, uniforms.add)),
+            Self::SimpleLit => uniforms
+                .lighting
+                .as_ref()?
+                .shade(color, mask, extra, sample),
+            Self::Shadow | Self::ShadowLegacy | Self::ShadowInstanced(_) => Some([0.; 4]),
+            Self::TextCore => super::programs::sdf::shade_textcore(
+                color,
+                extra,
+                field[0],
+                delta,
+                uniforms.add[0],
+                sample,
+                sample2?,
+            ),
+            Self::Underlay => uniforms
+                .sdf
+                .as_ref()?
+                .shade_underlay(color, extra, delta, sample, sample2?, sample3?, underlay),
+            Self::Distance(c) => uniforms
+                .sdf
+                .as_ref()?
+                .shade_distance(c, color, mask, extra, field, sample, sample2?, sample3?),
+            Self::Sdf(c) => uniforms
+                .sdf
+                .as_ref()?
+                .shade(c, color, mask, extra, delta, sample, sample2?, sample3?),
+            Self::Bitmap(v, c) => Some(super::programs::bitmap::shade(
+                v, c, color, mask, sample, sample2?, uniforms,
+            )),
+            Self::Particle(v) => Some(super::programs::particles::shade(
+                v,
+                color,
+                sample,
+                uniforms.add,
+            )),
         }
     }
 }
@@ -813,8 +934,103 @@ pub(super) fn draw(
     fragment: impl Into<FragmentOp>,
     uniforms: &FragUniforms,
     color: Plane<'_>,
-    mut depth: Option<Plane<'_>>,
-    mut stencil: Option<Plane<'_>>,
+    depth: Option<Plane<'_>>,
+    stencil: Option<Plane<'_>>,
+) -> ResultT<()> {
+    draw_two(
+        vertices, indices, texture, sampler, None, state, fragment, uniforms, color, depth, stencil,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_two(
+    vertices: &[Vertex],
+    indices: &[u32],
+    texture: Texture<'_>,
+    sampler: Sampler,
+    second: Option<(Texture<'_>, Sampler)>,
+    state: Raster,
+    fragment: impl Into<FragmentOp>,
+    uniforms: &FragUniforms,
+    color: Plane<'_>,
+    depth: Option<Plane<'_>>,
+    stencil: Option<Plane<'_>>,
+) -> ResultT<()> {
+    draw_three(
+        vertices, indices, texture, sampler, second, None, state, fragment, uniforms, color, depth,
+        stencil,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_three(
+    vertices: &[Vertex],
+    indices: &[u32],
+    texture: Texture<'_>,
+    sampler: Sampler,
+    second: Option<(Texture<'_>, Sampler)>,
+    third: Option<(Texture<'_>, Sampler)>,
+    state: Raster,
+    fragment: impl Into<FragmentOp>,
+    uniforms: &FragUniforms,
+    color: Plane<'_>,
+    depth: Option<Plane<'_>>,
+    stencil: Option<Plane<'_>>,
+) -> ResultT<()> {
+    draw_all(
+        vertices, indices, texture, sampler, second, third, None, state, fragment, uniforms, color,
+        depth, stencil,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_world(
+    vertices: &[Vertex],
+    indices: &[u32],
+    material: &super::programs::world_graph::Material,
+    resources: &super::programs::world_graph::Resources<'_>,
+    state: Raster,
+    fragment: FragmentOp,
+    uniforms: &FragUniforms,
+    color: Plane<'_>,
+    depth: Option<Plane<'_>>,
+    stencil: Option<Plane<'_>>,
+) -> ResultT<()> {
+    draw_all(
+        vertices,
+        indices,
+        Texture {
+            format: 0,
+            mips: &[],
+        },
+        Sampler::default(),
+        None,
+        None,
+        Some((material, resources)),
+        state,
+        fragment,
+        uniforms,
+        color,
+        depth,
+        stencil,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_all(
+    vertices: &[Vertex],
+    indices: &[u32],
+    texture: Texture<'_>,
+    sampler: Sampler,
+    second: Option<(Texture<'_>, Sampler)>,
+    third: Option<(Texture<'_>, Sampler)>,
+    world: Option<(
+        &super::programs::world_graph::Material,
+        &super::programs::world_graph::Resources<'_>,
+    )>,
+    state: Raster,
+    fragment: impl Into<FragmentOp>,
+    uniforms: &FragUniforms,
+    color: Plane<'_>,
+    depth: Option<Plane<'_>>,
+    stencil: Option<Plane<'_>>,
 ) -> ResultT<()> {
     let fragment = fragment.into();
     let wh = [color.width, color.height];
@@ -829,8 +1045,36 @@ pub(super) fn draw(
     {
         return Err("unsupported Metal UI color target");
     }
-    if fragment.textured() && !valid_tex(texture, sampler) {
+    if fragment.textured() && !fragment.world() && !valid_tex(texture, sampler) {
         return Err("unsupported Metal UI sampled format, mips or sampler");
+    }
+    if fragment.two_textures() != second.is_some() || second.is_some_and(|(t, s)| !valid_tex(t, s))
+    {
+        return Err("missing or unsupported second Metal texture/sampler");
+    }
+    if fragment.three_textures() != third.is_some()
+        || third.is_some_and(|(t, s)| !valid_tex(t, s))
+        || fragment.three_textures() && uniforms.sdf.is_none()
+    {
+        return Err("missing or unsupported third Metal texture/sampler or SDF material");
+    }
+    if fragment.world() != world.is_some() {
+        return Err("missing world material or resources");
+    }
+    if let Some((m, r)) = world {
+        if m.needs_base() != r.base.is_some()
+            || m.simple() == r.cube.is_some()
+            || r.cube.is_some_and(|c| !c.valid(r.cube_sampler))
+            || r.base
+                .is_some_and(|(t, s)| !world_samples::valid_cookie(t, s))
+            || m.requires_shadow_map(vertices) && r.shadow.is_none()
+            || !m.needs_shadow() && r.shadow.is_some()
+            || r.shadow.is_some_and(|s| !s.valid())
+            || m.needs_cookie() != r.cookie.is_some()
+            || m.needs_atlas() != r.atlas.is_some()
+        {
+            return Err("unsupported world resources");
+        }
     }
     let b = state.blend;
     if state.cull > 2
@@ -865,13 +1109,69 @@ pub(super) fn draw(
     {
         return Err("Metal UI stencil state requires an attachment");
     }
-    let tris = prepare(vertices, indices, state, wh[0], wh[1])?;
-    let tiny_color = if fragment.textured() {
+    let tris = prepare(
+        vertices,
+        indices,
+        state,
+        wh[0],
+        wh[1],
+        depth.as_ref().map_or(0, |p| p.format),
+    )?;
+    let draw = |lo: usize, hi: usize, c: Plane<'_>, d: Option<Plane<'_>>, s: Option<Plane<'_>>| {
+        raster_rows(
+            &tris,
+            wh,
+            texture,
+            sampler,
+            second,
+            third,
+            world,
+            state,
+            fragment,
+            uniforms,
+            [lo, hi],
+            c,
+            d,
+            s,
+        )
+    };
+    row_bands::raster(&tris, color, depth, stencil, &draw)
+}
+
+// All coordinates, derivatives, clipping, bias and primitive order use the
+// original framebuffer. Only attachment byte indices are relative to the band.
+#[allow(clippy::too_many_arguments)]
+fn raster_rows(
+    tris: &[Tri],
+    wh: [usize; 2],
+    texture: Texture<'_>,
+    sampler: Sampler,
+    second: Option<(Texture<'_>, Sampler)>,
+    third: Option<(Texture<'_>, Sampler)>,
+    world: Option<(
+        &super::programs::world_graph::Material,
+        &super::programs::world_graph::Resources<'_>,
+    )>,
+    state: Raster,
+    fragment: FragmentOp,
+    uniforms: &FragUniforms,
+    rows: [usize; 2],
+    color: Plane<'_>,
+    mut depth: Option<Plane<'_>>,
+    mut stencil: Option<Plane<'_>>,
+) -> ResultT<()> {
+    let tiny_color = if fragment.textured() && !fragment.world() {
         tiny_uniform_rgba8(texture, sampler)
     } else {
         None
     };
-    let need_deriv = sampler.min != sampler.mag || sampler.mip != 0 && texture.mips.len() > 1;
+    let deriv_needed =
+        |t: Texture<'_>, s: Sampler| s.min != s.mag || s.mip != 0 && t.mips.len() > 1;
+    let need_deriv = deriv_needed(texture, sampler);
+    let tiny_second = second.and_then(|(t, s)| tiny_uniform_rgba8(t, s));
+    let need_deriv_second = second.is_some_and(|(t, s)| deriv_needed(t, s));
+    let tiny_third = third.and_then(|(t, s)| tiny_uniform_rgba8(t, s));
+    let need_deriv_third = third.is_some_and(|(t, s)| deriv_needed(t, s));
     for tr in tris {
         let p = tr.v.map(|v| v.xy);
         let faces = if tr.front {
@@ -883,13 +1183,41 @@ pub(super) fn draw(
         let ddw = |l: [f64; 3]| l[0] * tr.v[0].iw + l[1] * tr.v[1].iw + l[2] * tr.v[2].iw;
         let dax = ddw(tr.dx);
         let day = ddw(tr.dy);
-        let duv = |l: [f64; 3], i: usize| {
-            l[0] * tr.v[0].a[4 + i] + l[1] * tr.v[1].a[4 + i] + l[2] * tr.v[2].a[4 + i]
+        let duv =
+            |l: [f64; 3], i: usize| l[0] * tr.v[0].a[i] + l[1] * tr.v[1].a[i] + l[2] * tr.v[2].a[i];
+        let nx = [duv(tr.dx, 4), duv(tr.dx, 5)];
+        let ny = [duv(tr.dy, 4), duv(tr.dy, 5)];
+        let (nx2, ny2) = if need_deriv_second {
+            (
+                [duv(tr.dx, 11), duv(tr.dx, 12)],
+                [duv(tr.dy, 11), duv(tr.dy, 12)],
+            )
+        } else {
+            ([0.; 2], [0.; 2])
         };
-        let nx = [duv(tr.dx, 0), duv(tr.dx, 1)];
-        let ny = [duv(tr.dy, 0), duv(tr.dy, 1)];
+        let uv3_lane = if matches!(fragment, FragmentOp::Distance(_)) {
+            13
+        } else {
+            8
+        };
+        let (nx3, ny3) = if need_deriv_third {
+            (
+                [duv(tr.dx, uv3_lane), duv(tr.dx, uv3_lane + 1)],
+                [duv(tr.dy, uv3_lane), duv(tr.dy, uv3_lane + 1)],
+            )
+        } else {
+            ([0.; 2], [0.; 2])
+        };
+        let (nx4, ny4) = if matches!(fragment, FragmentOp::Underlay) && need_deriv {
+            (
+                [duv(tr.dx, 13), duv(tr.dx, 14)],
+                [duv(tr.dy, 13), duv(tr.dy, 14)],
+            )
+        } else {
+            ([0.; 2], [0.; 2])
+        };
         let ex: [i64; 3] = std::array::from_fn(|i| (p[(i + 1) % 3][1] - p[(i + 2) % 3][1]) * 256);
-        for y in tr.bounds[1]..tr.bounds[3] {
+        for y in tr.bounds[1].max(rows[0])..tr.bounds[3].min(rows[1]) {
             let at = [tr.bounds[0] as i64 * 256 + 128, y as i64 * 256 + 128];
             let mut row: [i64; 3] =
                 std::array::from_fn(|i| edge(p[(i + 1) % 3], p[(i + 2) % 3], at));
@@ -907,8 +1235,8 @@ pub(super) fn draw(
                     (l[0] * tr.v[0].a[i] + l[1] * tr.v[1].a[i] + l[2] * tr.v[2].a[i]) / denom
                 };
                 let uv = [a(4), a(5)];
-                let deriv = |n: [f64; 2], d: f64| {
-                    if need_deriv {
+                let deriv = |n: [f64; 2], d: f64, uv: [f64; 2], enabled: bool| {
+                    if enabled {
                         std::array::from_fn(|i| (n[i] - uv[i] * d) / denom)
                     } else {
                         [0.; 2]
@@ -926,23 +1254,176 @@ pub(super) fn draw(
                             &m.bytes[(j * m.width + i) * bytes_per(texture.format)..],
                         )
                     }
-                } else if fragment.textured() {
+                } else if fragment.textured() && !fragment.world() {
                     tiny_sample_at(tiny_color, uv).unwrap_or_else(|| {
-                        sample(texture, sampler, uv, deriv(nx, dax), deriv(ny, day))
+                        sample(
+                            texture,
+                            sampler,
+                            uv,
+                            deriv(nx, dax, uv, need_deriv),
+                            deriv(ny, day, uv, need_deriv),
+                        )
                     })
                 } else {
                     [0.; 4]
                 };
+                let sampled2 = second.map(|(t, s)| {
+                    let uv2 = [a(11), a(12)];
+                    let coord = if let Some(m) = uniforms.sdf.as_ref() {
+                        std::array::from_fn(|i| {
+                            m.face_speed[i].mul_add(m.time, uv2[i] as f32) as f64
+                        })
+                    } else {
+                        uv2
+                    };
+                    tiny_sample_at(tiny_second, coord).unwrap_or_else(|| {
+                        sample(
+                            t,
+                            s,
+                            coord,
+                            deriv(nx2, dax, uv2, need_deriv_second),
+                            deriv(ny2, day, uv2, need_deriv_second),
+                        )
+                    })
+                });
+                let sampled3 = third.map(|(t, s)| {
+                    let uv3 = [a(uv3_lane), a(uv3_lane + 1)];
+                    let m = uniforms.sdf.as_ref().unwrap();
+                    let coord = std::array::from_fn(|i| {
+                        m.outline_speed[i].mul_add(m.time, uv3[i] as f32) as f64
+                    });
+                    tiny_sample_at(tiny_third, coord).unwrap_or_else(|| {
+                        sample(
+                            t,
+                            s,
+                            coord,
+                            deriv(nx3, dax, uv3, need_deriv_third),
+                            deriv(ny3, day, uv3, need_deriv_third),
+                        )
+                    })
+                });
+                // Screen-space SDF needs the finite difference over the fragment
+                // quad, not a local analytic derivative of the perspective quotient.
+                let delta = if matches!(
+                    fragment,
+                    FragmentOp::Sdf(_) | FragmentOp::Underlay | FragmentOp::TextCore
+                ) {
+                    let lane = |dx: i32, dy: i32| {
+                        let ll = std::array::from_fn(|i| {
+                            l[i] + tr.dx[i] * dx as f64 + tr.dy[i] * dy as f64
+                        });
+                        (duv(ll, 5) / ddw(ll)) as f32
+                    };
+                    let x0 = -(x as i32 & 1);
+                    let y0 = -(y as i32 & 1);
+                    (lane(x0 + 1, 0) - lane(x0, 0)).abs() + (lane(0, y0 + 1) - lane(0, y0)).abs()
+                } else {
+                    0.
+                };
                 let vcolor = std::array::from_fn(|i| a(i) as f32);
-                let vmask = if matches!(fragment, FragmentOp::Canvas(f) if f.mask) {
+                let vmask = if matches!(
+                    fragment,
+                    FragmentOp::SimpleLit
+                        | FragmentOp::Bitmap(_, true)
+                        | FragmentOp::Sdf(_)
+                        | FragmentOp::Distance(_)
+                ) || matches!(fragment, FragmentOp::Canvas(f) if f.mask)
+                {
                     std::array::from_fn(|i| a(6 + i) as f32)
                 } else {
                     [0.; 4]
                 };
-                let Some(mut out) = fragment.shade(vcolor, vmask, sampled, uniforms) else {
+                let extra = if matches!(
+                    fragment,
+                    FragmentOp::SimpleLit
+                        | FragmentOp::Sdf(_)
+                        | FragmentOp::Distance(_)
+                        | FragmentOp::Underlay
+                        | FragmentOp::TextCore
+                ) {
+                    a(10) as f32
+                } else {
+                    0.
+                };
+                let field = if matches!(fragment, FragmentOp::Distance(_) | FragmentOp::TextCore) {
+                    std::array::from_fn(|i| a(13 + i) as f32)
+                } else {
+                    [0.; 4]
+                };
+                let underlay = if matches!(fragment, FragmentOp::Underlay) {
+                    let uv4 = [a(13), a(14)];
+                    tiny_sample_at(tiny_color, uv4).unwrap_or_else(|| {
+                        sample(
+                            texture,
+                            sampler,
+                            uv4,
+                            deriv(nx4, dax, uv4, need_deriv),
+                            deriv(ny4, day, uv4, need_deriv),
+                        )
+                    })[3]
+                } else {
+                    0.
+                };
+                let result = if let Some((m, r)) = world {
+                    let simple = m.simple();
+                    let wi = if simple { 0 } else { 6 };
+                    let w = std::array::from_fn(|i| a(wi + i) as f32);
+                    let n = if simple {
+                        [a(3) as f32, a(6) as f32, a(7) as f32]
+                    } else {
+                        [a(9) as f32, a(4) as f32, a(5) as f32]
+                    };
+                    let sh = if simple {
+                        [a(8) as f32, a(9) as f32, a(10) as f32]
+                    } else {
+                        [a(11) as f32, a(12) as f32, a(10) as f32]
+                    };
+                    let shadow = [a(13) as f32, a(14) as f32, a(15) as f32];
+                    let at = |dx: i32, dy: i32, i: usize| {
+                        let ll = std::array::from_fn(|j| {
+                            l[j] + tr.dx[j] * dx as f64 + tr.dy[j] * dy as f64
+                        });
+                        (duv(ll, i) / ddw(ll)) as f32
+                    };
+                    let x0 = -(x as i32 & 1);
+                    let y0 = -(y as i32 & 1);
+                    let dx = std::array::from_fn(|i| at(x0 + 1, 0, wi + i) - at(x0, 0, wi + i));
+                    let dy = std::array::from_fn(|i| at(0, y0 + 1, wi + i) - at(0, y0, wi + i));
+                    if simple {
+                        let uv_dx =
+                            std::array::from_fn(|i| at(x0 + 1, 0, 4 + i) - at(x0, 0, 4 + i));
+                        let uv_dy =
+                            std::array::from_fn(|i| at(0, y0 + 1, 4 + i) - at(0, y0, 4 + i));
+                        m.shade_simple(
+                            r,
+                            w,
+                            n,
+                            sh,
+                            shadow,
+                            [a(4) as f32, a(5) as f32],
+                            uv_dx,
+                            uv_dy,
+                            dx,
+                            dy,
+                        )
+                    } else {
+                        let uv_dx = std::array::from_fn(|i| at(x0 + 1, 0, i) - at(x0, 0, i));
+                        let uv_dy = std::array::from_fn(|i| at(0, y0 + 1, i) - at(0, y0, i));
+                        m.shade_graph(r, vcolor, w, n, sh, shadow, dx, dy, uv_dx, uv_dy)
+                    }
+                } else {
+                    fragment.shade(
+                        vcolor, vmask, extra, sampled, sampled2, sampled3, delta, field, underlay,
+                        uniforms,
+                    )
+                };
+                let Some(mut out) = result else {
+                    if fragment.world() {
+                        return Err("invalid world material or sampled resource at fragment");
+                    }
                     continue;
                 };
-                let idx = y * wh[0] + x;
+                let idx = (y - rows[0]) * wh[0] + x;
                 if seen_stencil {
                     let sp = stencil
                         .as_ref()
@@ -1001,6 +1482,9 @@ mod tests {
             color: c,
             uv: [0.5; 2],
             mask: [0.; 4],
+            uv2: [0.; 2],
+            extra: 0.,
+            field: [0.; 4],
         }
     }
     fn quad(c: [f32; 4], z: f32) -> [Vertex; 4] {
@@ -1024,6 +1508,9 @@ mod tests {
         FragUniforms {
             add: [0.; 4],
             clip: [-100., -100., 100., 100.],
+            outline: [0.; 4],
+            lighting: None,
+            sdf: None,
         }
     }
     fn plane<'a>(w: usize, h: usize, f: u64, b: &'a mut [u8]) -> Plane<'a> {
@@ -1064,6 +1551,73 @@ mod tests {
             d,
             s,
         )
+    }
+    #[test]
+    fn bitmap_dual_uv_and_independent_sampler_render_real_pixels() {
+        let mut v = quad([1.; 4], 0.5);
+        for vert in &mut v {
+            let u = (vert.pos[0] + 1.) * 0.5;
+            vert.uv = [u, 0.5];
+            vert.uv2 = [1. - u, 0.5];
+        }
+        let m0 = [Mip {
+            width: 2,
+            height: 1,
+            bytes: &[1, 2, 3, 64, 1, 2, 3, 192],
+        }];
+        let m1 = [Mip {
+            width: 2,
+            height: 1,
+            bytes: &[255, 0, 0, 255, 0, 255, 0, 255],
+        }];
+        let t0 = Texture {
+            format: 70,
+            mips: &m0,
+        };
+        let t1 = Texture {
+            format: 70,
+            mips: &m1,
+        };
+        let s0 = Sampler::default();
+        let s1 = Sampler {
+            min: 1,
+            mag: 1,
+            ..Default::default()
+        };
+        let mut out = [0; 16];
+        let op = FragmentOp::Bitmap(super::super::programs::bitmap::Variant::Regular, false);
+        assert!(draw(
+            &v,
+            &QUAD,
+            t0,
+            s0,
+            Raster::default(),
+            op,
+            &uniforms(),
+            plane(4, 1, 70, &mut out),
+            None,
+            None
+        )
+        .is_err());
+        assert_eq!(out, [0; 16]);
+        draw_two(
+            &v,
+            &QUAD,
+            t0,
+            s0,
+            Some((t1, s1)),
+            Raster::default(),
+            op,
+            &uniforms(),
+            plane(4, 1, 70, &mut out),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            [0, 255, 0, 64, 64, 191, 0, 64, 191, 64, 0, 192, 255, 0, 0, 192]
+        );
     }
     #[test]
     fn tiny_sampling_matches_bilinear_and_nearest_mip_bit_for_bit() {
@@ -1426,6 +1980,9 @@ mod tests {
             &FragUniforms {
                 add: [0., 0., 1., 0.],
                 clip: [0.25, 2., 1., 0.],
+                outline: [0.; 4],
+                lighting: None,
+                sdf: None,
             },
             plane(2, 1, 70, &mut color),
             None,
@@ -1468,6 +2025,141 @@ mod tests {
         }
     }
 
+    #[test]
+    fn depth_bias_shadow_uses_pixel_slope_and_maximum_primitive_float_ulp() {
+        let v = [
+            vertex([-1., 1., 0.25, 1.], [1.; 4]),
+            vertex([2., 2., 1.5, 2.], [1.; 4]),
+            vertex([-1., -1., 0.5, 1.], [1.; 4]),
+        ];
+        let run = |bias, reverse: bool, clear: f32, test| {
+            let mut ds = clear.to_le_bytes().repeat(16);
+            let viewport = reverse.then_some([0., 0., 4., 4., 1., 0.]);
+            draw(
+                &v,
+                &[0, 1, 2],
+                Texture {
+                    format: 0,
+                    mips: &[],
+                },
+                Sampler::default(),
+                Raster {
+                    depth_bias: bias,
+                    depth_write: true,
+                    depth_compare: test,
+                    write_mask: 0,
+                    viewport,
+                    ..Default::default()
+                },
+                FragmentOp::Shadow,
+                &uniforms(),
+                plane(4, 4, 0, &mut []),
+                Some(plane(4, 4, 252, &mut ds)),
+                None,
+            )
+            .unwrap();
+            ds.chunks_exact(4)
+                .map(|p| f32::from_le_bytes(p.try_into().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        // At (0.5,0.5) the unbiased depth is .34375. dZ/dX=.125 and dZ/dY=.0625.
+        // Highest window z is .75: one ULP there is 2^-24, not the sampled z's ULP.
+        let unit = 1. / 16_777_216.;
+        let actual = [-1., -2.5, 0.];
+        let z = run(actual, false, 0.25, 1);
+        assert_eq!(z[0], 0.03125 - unit);
+        assert_eq!(z[1], 0.15625 - unit);
+        assert_eq!(z[2], 0.25); // biased depth test failed; don't store
+        assert_eq!(run([0.; 3], false, 0.25, 1), vec![0.25; 16]);
+        assert_eq!(run([0., 0., 0.1], false, 1., 7)[0], 0.34375);
+        assert_eq!(run(actual, true, 0., 7)[0], 0.34375 - unit);
+        assert_eq!(run([-1., -2.5, -0.0625], false, 1., 7)[0], 0.28125);
+        assert_eq!(run([-1., -2.5, 0.0625], false, 1., 7)[0], z[0]);
+        assert_eq!(run([1., 2.5, 0.0625], false, 1., 7)[0], 0.40625);
+        assert_eq!(run([1., 2.5, -0.0625], false, 1., 7)[0], 0.65625 + unit);
+    }
+    #[test]
+    fn depth_bias_uses_one_offset_for_clipped_polygon_before_scissor() {
+        let v = [
+            vertex([-1., 1., 0.75, 1.], [1.; 4]),
+            vertex([1., 1., 0.125, 1.], [1.; 4]),
+            vertex([0., -3., 0.125, 1.], [1.; 4]),
+        ];
+        let zero = prepare(&v, &[0, 1, 2], Raster::default(), 8, 8, 252).unwrap();
+        let biased = prepare(
+            &v,
+            &[0, 1, 2],
+            Raster {
+                depth_bias: [1_048_576., 0., 0.],
+                ..Default::default()
+            },
+            8,
+            8,
+            252,
+        )
+        .unwrap();
+        assert_eq!(zero.len(), 2);
+        // The second clipped fan has maximum < .5; both still need .75's ULP.
+        assert!(zero[1].v.iter().all(|q| q.z < 0.5));
+        for (z, b) in zero.iter().zip(biased) {
+            for i in 0..3 {
+                assert_eq!(b.v[i].z - z.v[i].z, 0.0625);
+                assert_eq!(b.v[i].xy, z.v[i].xy);
+            }
+        }
+        let outside = quad([1.; 4], -0.5);
+        assert!(prepare(
+            &outside,
+            &QUAD,
+            Raster {
+                depth_bias: [16_777_216., 0., 0.],
+                ..Default::default()
+            },
+            4,
+            4,
+            252
+        )
+        .unwrap()
+        .is_empty());
+    }
+    #[test]
+    fn depth_bias_respects_unorm_units_and_packed_stencil() {
+        let v = quad([1.; 4], 0.25);
+        for (fmt, stride) in [(250, 2), (255, 4), (260, 8)] {
+            let mut ds = vec![0xa7; stride * 4];
+            let mut color = [0; 16];
+            solid(
+                &v,
+                &QUAD,
+                Raster {
+                    depth_write: true,
+                    depth_bias: [2., 0., 0.],
+                    ..Default::default()
+                },
+                frag(),
+                plane(2, 2, 70, &mut color),
+                Some(plane(2, 2, fmt, &mut ds)),
+                None,
+            )
+            .unwrap();
+            for p in ds.chunks_exact(stride) {
+                match fmt {
+                    250 => assert_eq!(u16::from_le_bytes(p[..2].try_into().unwrap()), 16_386),
+                    255 => {
+                        assert_eq!(u32::from_le_bytes([p[0], p[1], p[2], 0]), 4_194_306);
+                        assert_eq!(p[3], 0xa7);
+                    }
+                    _ => {
+                        assert_eq!(
+                            f32::from_le_bytes(p[..4].try_into().unwrap()).to_bits(),
+                            0.25f32.to_bits() + 2
+                        );
+                        assert_eq!(&p[4..], &[0xa7; 4]);
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn depth_stencil_compare_and_discard_preserve_packed_padding() {
         let v = quad([1.; 4], 0.25);

@@ -579,6 +579,193 @@ mod tests {
     }
 
     #[test]
+    fn writable_home_directories_support_real_mkdir_and_manifest_io() {
+        let (mut r, mut m, _) = fixture();
+        temporary::install(&mut r);
+        for (addr, path) in [
+            (0x1000, "/home/Documents/pregamepopups"),
+            (0x1100, "/home/Documents/pregamepopups/nested"),
+            (0x1200, "/home/Documents/pregamepopups/manifest.json"),
+            (0x1300, "/home/Documents/../outside"),
+            (0x1400, "/app/nope"),
+            (0x1500, "/home/Library/Caches"),
+        ] {
+            m.write_bytes(addr, format!("{path}\0").as_bytes()).unwrap();
+        }
+        assert_eq!(
+            call(&mut r, &mut m, "_mkdir", 0x1100, 0o700, 0),
+            fail(ENOENT)
+        );
+        assert_eq!(
+            call(&mut r, &mut m, "_open", 0x1200, u64::from(O_CREAT | 2), 0),
+            fail(ENOENT)
+        );
+        assert_eq!(
+            call(&mut r, &mut m, "_mkdir", 0x1000, 0o700, 0),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(call(&mut r, &mut m, "_mkdir", 0x1000, 0o700, 0), fail(17));
+        assert_eq!(
+            call(&mut r, &mut m, "_stat", 0x1000, 0x1700, 0),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(m.read_u32(0x1704).unwrap() & 0xf000, 0x4000);
+        assert_eq!(
+            call(&mut r, &mut m, "_mkdir", 0x1100, 0o700, 0),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(call(&mut r, &mut m, "_rmdir", 0x1000, 0, 0), fail(66));
+        assert_eq!(
+            call(&mut r, &mut m, "_rmdir", 0x1100, 0, 0),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(
+            call(&mut r, &mut m, "_mkdir", 0x1300, 0o700, 0),
+            fail(EACCES)
+        );
+        assert_eq!(
+            call(&mut r, &mut m, "_mkdir", 0x1400, 0o700, 0),
+            fail(EROFS)
+        );
+        assert_eq!(
+            call(&mut r, &mut m, "_mkdir", 0x1500, 0o700, 0),
+            StubOutcome::Return(0)
+        );
+        let StubOutcome::Return(fd) = call(
+            &mut r,
+            &mut m,
+            "_open",
+            0x1200,
+            u64::from(O_CREAT | O_TRUNC | 2),
+            0,
+        ) else {
+            panic!("manifest open");
+        };
+        let json = b"{\"Entries\":{}}";
+        m.write_bytes(0x1800, json).unwrap();
+        assert_eq!(
+            call(&mut r, &mut m, "_write", fd, 0x1800, json.len() as u64),
+            StubOutcome::Return(json.len() as u64)
+        );
+        assert_eq!(
+            call(&mut r, &mut m, "_lseek", fd, 0, 0),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(
+            call(&mut r, &mut m, "_read", fd, 0x1900, json.len() as u64),
+            StubOutcome::Return(json.len() as u64)
+        );
+        assert_eq!(m.read_bytes(0x1900, json.len()).unwrap(), json);
+        assert_eq!(
+            call(&mut r, &mut m, "_close", fd, 0, 0),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(call(&mut r, &mut m, "_rmdir", 0x1000, 0, 0), fail(66));
+        assert_eq!(
+            call(&mut r, &mut m, "_unlink", 0x1200, 0, 0),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(
+            call(&mut r, &mut m, "_rmdir", 0x1000, 0, 0),
+            StubOutcome::Return(0)
+        );
+    }
+    #[test]
+    fn home_dir_stream_lists_immediate_entries_with_darwin_dirent_layout() {
+        let (mut r, mut m, _) = fixture();
+        temporary::install(&mut r);
+        for (addr, path) in [
+            (0x1000, "/home/Documents"),
+            (0x1100, "/home/Documents/pregamepopups"),
+            (0x1200, "/home/Documents/pregamepopups/manifest.json"),
+            (0x1300, "/home/Documents/missing"),
+            (0x1400, "/home/Documents/pregamepopups/nested"),
+        ] {
+            m.write_bytes(addr, format!("{path}\0").as_bytes()).unwrap();
+        }
+        assert_eq!(
+            call(&mut r, &mut m, "_mkdir", 0x1100, 0o700, 0),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(
+            call(&mut r, &mut m, "_mkdir", 0x1400, 0o700, 0),
+            StubOutcome::Return(0)
+        );
+        let StubOutcome::Return(fd) =
+            call(&mut r, &mut m, "_open", 0x1200, u64::from(O_CREAT | 2), 0)
+        else {
+            panic!("manifest open");
+        };
+        assert_eq!(
+            call(&mut r, &mut m, "_close", fd, 0, 0),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(
+            call(&mut r, &mut m, "_opendir", 0x1300, 0, 0),
+            StubOutcome::ReturnWithErrno {
+                value: 0,
+                errno: ENOENT
+            }
+        );
+        assert_eq!(
+            call(&mut r, &mut m, "_opendir", 0x1200, 0, 0),
+            StubOutcome::ReturnWithErrno {
+                value: 0,
+                errno: ENOTDIR
+            }
+        );
+        for (path, expected) in [
+            (0x1000, vec![(".", 4), ("..", 4), ("pregamepopups", 4)]),
+            (
+                0x1100,
+                vec![(".", 4), ("..", 4), ("manifest.json", 8), ("nested", 4)],
+            ),
+        ] {
+            let StubOutcome::Return(dir) = call(&mut r, &mut m, "_opendir", path, 0, 0) else {
+                panic!("opendir");
+            };
+            assert_ne!(dir, 0);
+            for (name, dtype) in expected {
+                assert_eq!(
+                    call(&mut r, &mut m, "_readdir", dir, 0, 0),
+                    StubOutcome::Return(dir)
+                );
+                let bytes = m.read_bytes(dir, 1048).unwrap();
+                assert_eq!(
+                    u16::from_le_bytes(bytes[18..20].try_into().unwrap()) as usize,
+                    name.len()
+                );
+                assert_eq!(bytes[20], dtype);
+                assert_eq!(&bytes[21..21 + name.len()], name.as_bytes());
+                assert_eq!(bytes[21 + name.len()], 0);
+            }
+            assert_eq!(
+                call(&mut r, &mut m, "_readdir", dir, 0, 0),
+                StubOutcome::Return(0)
+            );
+            assert_eq!(
+                call(&mut r, &mut m, "_rewinddir", dir, 0, 0),
+                StubOutcome::Return(0)
+            );
+            assert_eq!(
+                call(&mut r, &mut m, "_readdir", dir, 0, 0),
+                StubOutcome::Return(dir)
+            );
+            assert_eq!(
+                call(&mut r, &mut m, "_closedir", dir, 0, 0),
+                StubOutcome::Return(0)
+            );
+            assert!(!m.is_mapped(dir, 1048));
+            assert_eq!(
+                call(&mut r, &mut m, "_readdir", dir, 0, 0),
+                StubOutcome::ReturnWithErrno {
+                    value: 0,
+                    errno: EBADF
+                }
+            );
+        }
+    }
+    #[test]
     fn stat_reports_bundle_files_directories_and_missing_entries() {
         let (mut r, mut m, _) = fixture();
         assert_eq!(

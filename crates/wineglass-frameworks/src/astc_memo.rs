@@ -226,6 +226,54 @@ impl ConstantKey {
         })
     }
 }
+
+/// Host LDR decoder for the exact ASTC worker ABI and default FP state
+/// certified by install(). Unsupported block encodings fall back to the
+/// original guest for the entire image. No native result enters disk cache.
+fn native_rgba(s: Shape, input: &[u8]) -> Option<Vec<u8>> {
+    if s.fp != 0 || input.len() != s.inputs() {
+        return None;
+    }
+    use wineglass_astc_decode::{astc_decode_block, Footprint};
+    let footprint = match s.b {
+        4 => Footprint::ASTC_4X4,
+        6 => Footprint::ASTC_6X6,
+        _ => return None,
+    };
+    std::panic::catch_unwind(|| {
+        let mut rgba = vec![0u8; s.outputs()];
+        for (i, block) in input.chunks_exact(16).enumerate() {
+            let block: &[u8; 16] = block.try_into().ok()?;
+            // Only the canonical LDR void-extent encoding with replicated
+            // 8-bit endpoints was verified. Reject HDR or unusual void
+            // extent blocks even if the decoder otherwise accepts them.
+            if u16::from_le_bytes([block[0], block[1]]) & 0x1ff == 0x1fc
+                && (block[..8] != [0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+                    || [8, 10, 12, 14].iter().any(|&p| block[p] != block[p + 1]))
+            {
+                return None;
+            }
+            let bx = (i % s.nx()) * s.b;
+            let by = (i / s.nx()) * s.b;
+            let mut written = 0usize;
+            if !astc_decode_block(block, footprint, |x, y, color| {
+                let xx = bx + x as usize;
+                let yy = by + y as usize;
+                if xx < s.w && yy < s.h {
+                    let at = (yy * s.w + xx) * 4;
+                    rgba[at..at + 4].copy_from_slice(&color);
+                    written += 1;
+                }
+            }) || written != (s.w - bx).min(s.b) * (s.h - by).min(s.b)
+            {
+                return None;
+            }
+        }
+        Some(rgba)
+    })
+    .ok()
+    .flatten()
+}
 struct Sample {
     ctx: u64,
     idx: usize,
@@ -239,6 +287,7 @@ struct Job {
     input: Vec<u8>,
     crc: u32,
     cached: Option<Vec<u8>>,
+    native: bool,
     owner_sp: u64,
     hit_blocks: usize,
     seen: Vec<u64>,
@@ -323,6 +372,7 @@ impl Job {
                 input,
                 crc,
                 cached: None,
+                native: false,
                 owner_sp: cpu.sp,
                 hit_blocks: 0,
                 seen: vec![0; s.blocks().div_ceil(64)],
@@ -403,6 +453,7 @@ struct Entry {
 struct Memo {
     dir: PathBuf,
     record_only: bool,
+    native_mode: bool,
     jobs: HashMap<u64, Job>,
     stages: HashMap<u64, Entry>,
     samples: HashMap<u64, Sample>,
@@ -485,7 +536,14 @@ impl Memo {
                 }
                 if j.cached.is_some() {
                     if j.hit_blocks == n as usize {
-                        self.note("replayed", j.shape)
+                        self.note(
+                            if j.native {
+                                "native decoded, guest scheduling preserved"
+                            } else {
+                                "replayed"
+                            },
+                            j.shape,
+                        )
                     }
                 } else if j.stores == n as usize {
                     if let Ok(p) = mem.read_bytes(j.dst, j.shape.outputs()) {
@@ -516,6 +574,10 @@ impl Memo {
                     j.shape.fp = fp;
                     if !self.record_only {
                         j.cached = cached(&self.dir, j.shape, &j.input, j.crc);
+                        if j.cached.is_none() && self.native_mode {
+                            j.cached = native_rgba(j.shape, &j.input);
+                            j.native = j.cached.is_some();
+                        }
                     }
                 }
                 if self.record_only || fp != j.shape.fp {
@@ -690,6 +752,9 @@ pub fn install(machine: &mut Machine, cache_root: &Path) {
     let mut memo = Memo {
         dir,
         record_only: mode == "record",
+        native_mode: mode == "1"
+            && std::env::var_os("WINEGLASS_ASTC_NATIVE").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
         jobs: HashMap::new(),
         stages: HashMap::new(),
         samples: HashMap::new(),
@@ -765,6 +830,7 @@ mod tests {
         Memo {
             dir: dir.to_owned(),
             record_only: false,
+            native_mode: false,
             jobs: HashMap::new(),
             stages: HashMap::new(),
             samples: HashMap::new(),
@@ -777,6 +843,73 @@ mod tests {
             fs::remove_file(e.unwrap().path()).unwrap()
         }
         fs::remove_dir(dir).unwrap()
+    }
+
+    #[test]
+    fn native_decoder_matches_canonical_ldr_blocks_and_rejects_unverified_modes() {
+        for b in [4, 6] {
+            let s = Shape::new(7, 9, b).unwrap();
+            let block = [
+                0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 17, 17, 202, 202, 99, 99, 51, 51,
+            ];
+            let mut input = block.repeat(s.blocks());
+            assert_eq!(
+                native_rgba(s, &input),
+                Some([17, 202, 99, 51].repeat(s.w * s.h))
+            );
+            let mut mode = s;
+            mode.fp = 1 << 24;
+            assert!(native_rgba(mode, &input).is_none());
+            assert!(native_rgba(s, &input[..input.len() - 1]).is_none());
+            input[9] = 18;
+            assert!(native_rgba(s, &input).is_none());
+            input[9] = 17;
+            input[1] |= 2;
+            assert!(native_rgba(s, &input).is_none());
+        }
+    }
+
+    #[test]
+    fn native_replay_uses_existing_abi_guards_without_publishing_native_cache() {
+        let dir = directory("native");
+        let (mut m, mut cpu, s, _, _) = fixture(4);
+        let mut memo = memo(&dir);
+        memo.native_mode = true;
+        let block = [
+            0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 17, 17, 202, 202, 99, 99, 51, 51,
+        ];
+        let src = block.repeat(s.blocks());
+        m.write_bytes(SRC, &src).unwrap();
+        m.write_bytes(DST - 1, &vec![0xff; s.outputs() + 2])
+            .unwrap();
+        assert!(!memo.on_call(BASE + START, &mut cpu, &mut m));
+        for i in 0..s.blocks() {
+            cpu.x[23] = CTX;
+            cpu.x[24] = SRC;
+            cpu.x[1] = SRC + (i * 16) as u64;
+            cpu.x[21] = i as u64;
+            cpu.x[25] = (i % s.nx()) as u64;
+            cpu.x[26] = (i / s.nx()) as u64;
+            cpu.x[27] = 0;
+            for site in [PHYSICAL, SYMBOLIC, STORE] {
+                assert!(memo.on_call(BASE + site, &mut cpu, &mut m));
+            }
+        }
+        assert!(memo.jobs[&CTX].native);
+        assert_eq!(
+            m.read_bytes(DST, s.outputs()).unwrap(),
+            [17, 202, 99, 51].repeat(s.w * s.h)
+        );
+        assert_eq!(m.read_u8(DST - 1).unwrap(), 255);
+        assert_eq!(m.read_u8(DST + s.outputs() as u64).unwrap(), 255);
+        assert_eq!(m.read_u32(CTX + 0x104).unwrap(), 0);
+        assert_eq!(m.read_u32(CTX + 0x108).unwrap(), 0);
+        m.write_u32(CTX + 0x104, s.blocks() as u32).unwrap();
+        m.write_u32(CTX + 0x108, s.blocks() as u32).unwrap();
+        cpu.x[2] = CTX;
+        assert!(!memo.on_call(BASE + FINISH, &mut cpu, &mut m));
+        assert!(cached(&dir, s, &src, crc32fast::hash(&src)).is_none());
+        cleanup(&dir);
     }
     #[test]
     fn exact_record_replay_clips_edges_and_preserves_scheduler_state() {

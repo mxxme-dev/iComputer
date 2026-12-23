@@ -1,4 +1,5 @@
 //! Software texture storage for ordinary uncompressed Metal surfaces.
+mod gpu_store;
 mod ui_planes;
 use super::{FrameworkState, GuestMemory, HashMap};
 
@@ -8,6 +9,7 @@ pub(super) struct Store {
     images: HashMap<u64, Descriptor>,
     planes: HashMap<(u64, u64, u64), Vec<u8>>,
     allocated: usize,
+    generations: HashMap<u64, u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -106,6 +108,7 @@ pub(super) fn send(
         }
         let tex = g.objc.alloc_object("MTLTexture");
         store.images.insert(tex, desc);
+        store.changed(tex);
         return Some(tex);
     }
     let is_descriptor = g.objc.object_class(id) == Some("MTLTextureDescriptor");
@@ -192,6 +195,9 @@ pub(super) fn send(
                 return None;
             }
             let len = (width * height * bpp) as usize;
+            if sel.starts_with("replaceRegion:") {
+                store.changed(id);
+            }
             for plane_idx in 0..depth {
                 let key = (
                     id,
@@ -204,6 +210,7 @@ pub(super) fn send(
                     }
                     store.planes.insert(key, vec![0; len]);
                     store.allocated += len;
+                    store.changed(id);
                 }
                 let plane = store.planes.get_mut(&key)?;
                 for row in 0..h {
@@ -367,6 +374,7 @@ impl Store {
         Some(self.images.get(&id)?.format)
     }
     pub(super) fn drawable(&mut self, tex: u64, width: u64, height: u64, format: u64) {
+        self.changed(tex);
         self.images.insert(
             tex,
             Descriptor {
@@ -379,7 +387,7 @@ impl Store {
         );
     }
     pub(super) fn clear(&mut self, id: u64, mut color: [u8; 4]) -> bool {
-        let Some(desc) = self.images.get(&id) else {
+        let Some(desc) = self.images.get(&id).copied() else {
             return false;
         };
         if !matches!(desc.format, 70 | 71 | 80 | 81 | 92) {
@@ -399,6 +407,7 @@ impl Store {
         } else if desc.format >= 80 {
             color.swap(0, 2);
         }
+        self.changed(id);
         let data = self.planes.get_mut(&key).unwrap();
         data[..4].copy_from_slice(&color);
         let mut filled = 4;
@@ -464,7 +473,11 @@ impl Store {
         {
             return false;
         }
-        let level = (mip.round().max(0.) as u64).min(s.levels - 1);
+        let level = if raster.sampler.mip_nearest {
+            (mip.round().max(0.) as u64).min(s.levels - 1)
+        } else {
+            0
+        };
         let (w, h) = (d.width as usize, d.height as usize);
         let [vx, vy, vw, vh] = raster.viewport.unwrap_or([0., 0., w as f64, h as f64]);
         if ![vx, vy, vw, vh].iter().all(|v| v.is_finite()) || vw < 0. || vh < 0. {
@@ -515,10 +528,16 @@ impl Store {
         if !self.planes.contains_key(&(dst, 0, 0)) && !self.clear(dst, [0; 4]) {
             return false;
         }
+        self.changed(dst);
         let plane = self.planes.get_mut(&(dst, 0, 0)).unwrap();
         let axis = |i: usize, origin: f64, extent: f64, dim: usize, factor: f32, bias: f32| {
             let uv = ((i as f64 + 0.5 - origin) / extent) as f32;
-            let coord = ((uv * factor + bias) * dim as f32 - 0.5).clamp(0., (dim - 1) as f32);
+            let scaled = (uv * factor + bias) * dim as f32;
+            if !raster.sampler.linear {
+                let nearest = scaled.floor().clamp(0., (dim - 1) as f32) as usize;
+                return (nearest, nearest, 0.);
+            }
+            let coord = (scaled - 0.5).clamp(0., (dim - 1) as f32);
             let lo = coord as usize;
             (lo, (lo + 1).min(dim - 1), coord - lo as f32)
         };
@@ -526,6 +545,55 @@ impl Store {
             .map(|x| axis(x, vx, vw, tw, scale[0], scale[2]))
             .collect();
         let lut: [u8; 256] = std::array::from_fn(|i| if gamma { encode(i as u8) } else { i as u8 });
+        // A 1:1 full-plane blit (including Unity's vertical flip) can copy
+        // byte texels instead of doing four bilinear blends per pixel. Verify
+        // the actual floating-point coordinate calculation first: at most
+        // 1/2048 of a neighboring texel on either axis contributes less than
+        // 0.25 of an 8-bit channel, so the existing round() yields exactly
+        // the selected byte. All other footprints use the original sampler.
+        let aligns = |(lo, hi, f): (usize, usize, f32), expected: usize| {
+            (lo == expected && f <= 1. / 2048.) || (hi == expected && f >= 1. - 1. / 2048.)
+        };
+        let flip = scale[1] == -1. && scale[3] == 1.;
+        if whole
+            && d.format != 92
+            && w == tw
+            && h == th
+            && scale[0] == 1.
+            && scale[2] == 0.
+            && (flip || (scale[1] == 1. && scale[3] == 0.))
+            && xs.iter().copied().enumerate().all(|(i, v)| aligns(v, i))
+            && (0..h).all(|y| {
+                aligns(
+                    axis(y, vy, vh, th, scale[1], scale[3]),
+                    if flip { h - 1 - y } else { y },
+                )
+            })
+        {
+            let stride = w * 4;
+            for (y, out) in plane.chunks_exact_mut(stride).enumerate() {
+                let sy = if flip { h - 1 - y } else { y };
+                let input = &pixels[sy * stride..(sy + 1) * stride];
+                if !gamma && d.format < 80 {
+                    out.copy_from_slice(input);
+                } else {
+                    for (dst, src) in out.chunks_exact_mut(4).zip(input.chunks_exact(4)) {
+                        let (r, g, b) = (
+                            lut[src[0] as usize],
+                            lut[src[1] as usize],
+                            lut[src[2] as usize],
+                        );
+                        let px = if d.format >= 80 {
+                            [b, g, r, src[3]]
+                        } else {
+                            [r, g, b, src[3]]
+                        };
+                        dst.copy_from_slice(&px);
+                    }
+                }
+            }
+            return true;
+        }
         let rgb_bits = (if raster.mask & 8 != 0 { 0x7ffu32 } else { 0 })
             | (if raster.mask & 4 != 0 { 0x7ff << 11 } else { 0 })
             | (if raster.mask & 2 != 0 { 0x3ff << 22 } else { 0 });
@@ -540,8 +608,12 @@ impl Store {
                         let b = pixels[(y * tw + r) * 4 + c] as f32;
                         a + (b - a) * fx
                     };
-                    let a = row(top);
-                    let value = (a + (row(bottom) - a) * fy).round() as u8;
+                    let value = if raster.sampler.linear {
+                        let a = row(top);
+                        (a + (row(bottom) - a) * fy).round() as u8
+                    } else {
+                        pixels[(top * tw + l) * 4 + c]
+                    };
                     rgba[c] = if c < 3 { lut[value as usize] } else { value };
                 }
                 if d.format == 92 {
@@ -609,6 +681,162 @@ fn packed_float_rgb_present() {
     assert_eq!(store.rgba(2).unwrap().1, [255, 0, 0, 255].repeat(390 * 844));
 }
 
+#[cfg(test)]
+#[test]
+fn fullscreen_point_and_linear_have_distinct_footprints() {
+    use super::programs::{BlitSampler, Raster};
+    let mut store = Store::default();
+    store.drawable(1, 2, 1, 70);
+    store.drawable(2, 4, 1, 70);
+    assert!(store.clear(1, [0; 4]));
+    store.planes.get_mut(&(1, 0, 0)).unwrap()[4..8].fill(255);
+    for (linear, expected) in [(false, [0, 0, 255, 255]), (true, [0, 64, 191, 255])] {
+        let raster = Raster {
+            sampler: BlitSampler {
+                linear,
+                mip_nearest: false,
+            },
+            ..Default::default()
+        };
+        assert!(store.draw_fullscreen(1, 2, [1., 1., 0., 0.], false, 0., raster));
+        let out: Vec<_> = store.planes[&(2, 0, 0)]
+            .chunks_exact(4)
+            .map(|p| p[0])
+            .collect();
+        assert_eq!(out.as_slice(), expected);
+    }
+}
+#[cfg(test)]
+#[test]
+fn full_plane_centered_blit_matches_bilinear_reference() {
+    use super::programs::Raster;
+    const W: usize = 390;
+    const H: usize = 844;
+    // High-contrast nonuniform source exercises every color and alpha value.
+    let input: Vec<u8> = (0..W * H)
+        .flat_map(|i| {
+            let v = if (i + i / W) % 2 == 0 { 0 } else { 255 };
+            [v, (i * 13) as u8, (!v), (i * 17) as u8]
+        })
+        .collect();
+    let mut store = Store::default();
+    for (id, format) in [(1, 70), (2, 80), (3, 80), (4, 70), (5, 70), (6, 92)] {
+        store.drawable(id, W as u64, H as u64, format);
+        assert!(store.clear(id, [0; 4]));
+    }
+    store
+        .planes
+        .get_mut(&(1, 0, 0))
+        .unwrap()
+        .copy_from_slice(&input);
+    for (px, rgba) in store
+        .planes
+        .get_mut(&(6, 0, 0))
+        .unwrap()
+        .chunks_exact_mut(4)
+        .zip(input.chunks_exact(4))
+    {
+        px.copy_from_slice(&pack_float_rgb(rgba.try_into().unwrap()));
+    }
+    for source in [1, 6] {
+        for (fast, reference) in [(2, 3), (4, 5)] {
+            for scale in [[1., 1., 0., 0.], [1., -1., 0., 1.]] {
+                for gamma in [false, true] {
+                    assert!(store.draw_fullscreen(
+                        source,
+                        fast,
+                        scale,
+                        gamma,
+                        0.,
+                        Raster::default()
+                    ));
+                    // Split RGB and alpha so the old per-pixel sampler runs
+                    // twice without the whole-plane fast-path guard.
+                    for mask in [14, 1] {
+                        assert!(store.draw_fullscreen(
+                            source,
+                            reference,
+                            scale,
+                            gamma,
+                            0.,
+                            Raster {
+                                mask,
+                                ..Default::default()
+                            }
+                        ));
+                    }
+                    assert_eq!(
+                        store.planes[&(fast, 0, 0)],
+                        store.planes[&(reference, 0, 0)],
+                        "source {source}, dst {fast}, scale {scale:?}, gamma {gamma}"
+                    );
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]
+#[test]
+#[ignore = "isolated fullscreen blit timing; run explicitly"]
+fn full_plane_blit_benchmark() {
+    use super::programs::Raster;
+    use std::{hint::black_box, time::Instant};
+    let (w, h) = (390, 844);
+    let mut store = Store::default();
+    store.drawable(1, w, h, 92);
+    store.drawable(2, w, h, 80);
+    assert!(store.clear(1, [0; 4]));
+    assert!(store.clear(2, [0; 4]));
+    for (i, px) in store
+        .planes
+        .get_mut(&(1, 0, 0))
+        .unwrap()
+        .chunks_exact_mut(4)
+        .enumerate()
+    {
+        px.copy_from_slice(&pack_float_rgb([
+            (i * 3) as u8,
+            (i * 17) as u8,
+            (i * 13) as u8,
+            255,
+        ]));
+    }
+    let mut samples = [Vec::new(), Vec::new()];
+    for n in 0..=12 {
+        for k in 0..2 {
+            let which = (n + k) % 2;
+            // Old path still calculates all four interpolated bytes; RGB-only
+            // mask makes it ineligible for the direct path, without extra work.
+            let mask = if which == 0 { 14 } else { 15 };
+            let t = Instant::now();
+            assert!(store.draw_fullscreen(
+                1,
+                2,
+                [1., -1., 0., 1.],
+                true,
+                0.,
+                Raster {
+                    mask,
+                    ..Default::default()
+                }
+            ));
+            black_box(&store.planes[&(2, 0, 0)]);
+            if n > 0 {
+                samples[which].push(t.elapsed().as_secs_f64() * 1000.);
+            }
+        }
+    }
+    for (name, sample) in ["bilinear_rgb_only", "direct_rgba"]
+        .into_iter()
+        .zip(&mut samples)
+    {
+        sample.sort_by(f64::total_cmp);
+        println!(
+            "fullscreen-blit {name} median_ms={:.3} samples={sample:?}",
+            sample[sample.len() / 2]
+        );
+    }
+}
 /// Snapshot indirect MTLOrigin and MTLSize arguments at encoding, then read
 /// the actual pixels at execution so earlier writes in this command are visible.
 #[derive(Clone, Debug)]
@@ -686,6 +914,7 @@ impl RegionCopy {
             if x.abs_diff(u) < w && y.abs_diff(v) < h {
                 return None;
             }
+            store.changed(self.src.0);
             let plane = store.planes.get_mut(&self.src)?;
             for i in 0..h as usize {
                 let start = a + i * ss;
@@ -693,6 +922,7 @@ impl RegionCopy {
             }
             return Some(());
         }
+        store.changed(self.dst.0);
         if !store.planes.contains_key(&self.dst) {
             let total = store.allocated.checked_add(dl)?;
             if total > 256 * 1024 * 1024 {

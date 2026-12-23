@@ -1,11 +1,23 @@
-//! Session-local /home/tmp files. Guest paths never reach the host filesystem.
+//! Bounded session-local writable guest directories and files. Guest paths never reach the host filesystem.
 use super::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use wineglass_runtime::stubs::StubArgs;
 
 const START: u64 = 0x4100_0000;
 const LIMIT: usize = 64;
 const MAX_SIZE: usize = 1024 * 1024;
+const DIR_LIMIT: usize = 128;
+const DIR_STREAM_LIMIT: usize = 64;
+const DIRENT64_SIZE: usize = 1048;
+const EEXIST: u32 = 17;
+const ENOSPC: u32 = 28;
+const ENOTEMPTY: u32 = 66;
+const ROOTS: [&str; 4] = [
+    "/home/tmp",
+    "/home/Documents",
+    "/home/Library",
+    "/home/Library/Preferences",
+];
 type File = Arc<Mutex<Vec<u8>>>;
 
 struct Handle {
@@ -14,15 +26,39 @@ struct Handle {
     pos: usize,
 }
 
-#[derive(Default)]
-struct Temp {
-    files: HashMap<String, File>,
-    handles: HashMap<u64, Handle>,
+// Darwin's arm64 dirent uses 64-bit inode/seek fields and a 1024-byte name.
+// A directory stream owns a snapshot of immediate children and one guest buffer.
+struct DirStream {
+    entries: Vec<(String, bool)>,
+    next: usize,
 }
 
-fn stat(mem: &mut GuestMemory, addr: u64, size: usize) -> StubOutcome {
+struct Temp {
+    files: HashMap<String, File>,
+    dirs: HashSet<String>,
+    handles: HashMap<u64, Handle>,
+    streams: HashMap<u64, DirStream>,
+}
+
+impl Default for Temp {
+    fn default() -> Self {
+        Self {
+            files: HashMap::new(),
+            dirs: ROOTS
+                .into_iter()
+                .chain(["/home"])
+                .map(str::to_owned)
+                .collect(),
+            handles: HashMap::new(),
+            streams: HashMap::new(),
+        }
+    }
+}
+
+fn stat(mem: &mut GuestMemory, addr: u64, size: usize, directory: bool) -> StubOutcome {
     let mut record = [0; 144];
-    record[4..6].copy_from_slice(&0o100600u16.to_le_bytes());
+    let mode = if directory { 0o040700u16 } else { 0o100600u16 };
+    record[4..6].copy_from_slice(&mode.to_le_bytes());
     record[6..8].copy_from_slice(&1u16.to_le_bytes());
     record[96..104].copy_from_slice(&(size as u64).to_le_bytes());
     if mem.write_bytes(addr, &record).is_err() {
@@ -31,9 +67,149 @@ fn stat(mem: &mut GuestMemory, addr: u64, size: usize) -> StubOutcome {
     StubOutcome::Return(0)
 }
 
+// Only the guest's own writable mounts. No path is joined to or opened on the
+// host; reject traversal and platform separators even inside this namespace.
+fn normalize_home(raw: &str) -> Option<Result<String, u32>> {
+    let path = raw.trim_end_matches('/');
+    if path != "/home"
+        && !ROOTS.iter().any(|root| {
+            path == *root
+                || path
+                    .strip_prefix(*root)
+                    .is_some_and(|tail| tail.starts_with('/'))
+        })
+    {
+        return None;
+    }
+    if path.contains(['\\', ':', '\0'])
+        || path[1..].split('/').any(|p| matches!(p, "" | "." | ".."))
+    {
+        return Some(Err(EACCES));
+    }
+    Some(Ok(path.to_owned()))
+}
+
 impl Temp {
+    fn parent_exists(&self, path: &str) -> Result<(), u32> {
+        let parent = path.rsplit_once('/').map(|(p, _)| p).ok_or(ENOENT)?;
+        if self.dirs.contains(parent) {
+            Ok(())
+        } else if self.files.contains_key(parent) {
+            Err(ENOTDIR)
+        } else {
+            Err(ENOENT)
+        }
+    }
+
+    fn open_dir(&mut self, path: &str, mem: &mut GuestMemory) -> StubOutcome {
+        let error = |errno| StubOutcome::ReturnWithErrno { value: 0, errno };
+        if !self.dirs.contains(path) {
+            return error(if self.files.contains_key(path) {
+                ENOTDIR
+            } else {
+                ENOENT
+            });
+        }
+        if self.streams.len() >= DIR_STREAM_LIMIT {
+            return error(EMFILE);
+        }
+        let mut entries = vec![(".".to_owned(), true), ("..".to_owned(), true)];
+        let prefix = format!("{path}/");
+        let mut children = self
+            .dirs
+            .iter()
+            .map(|p| (p, true))
+            .chain(self.files.keys().map(|p| (p, false)))
+            .filter_map(|(p, directory)| {
+                let name = p.strip_prefix(&prefix)?;
+                if name.is_empty() || name.contains('/') || name.len() >= 1024 {
+                    return None;
+                }
+                Some((name.to_owned(), directory))
+            })
+            .collect::<Vec<_>>();
+        children.sort();
+        entries.extend(children);
+        let Some(stream) = mem.allocate_scratch(DIRENT64_SIZE as u64) else {
+            return error(EMFILE);
+        };
+        self.streams.insert(stream, DirStream { entries, next: 0 });
+        StubOutcome::Return(stream)
+    }
+
+    fn dir_op(&mut self, op: &str, id: u64, mem: &mut GuestMemory) -> StubOutcome {
+        if op == "closedir" {
+            if self.streams.remove(&id).is_none() {
+                return fail(EBADF);
+            }
+            mem.release_scratch(id);
+            return StubOutcome::Return(0);
+        }
+        let error = |errno| StubOutcome::ReturnWithErrno { value: 0, errno };
+        let Some(stream) = self.streams.get_mut(&id) else {
+            return error(EBADF);
+        };
+        if op == "rewinddir" {
+            stream.next = 0;
+            return StubOutcome::Return(0);
+        }
+        let Some((name, dir)) = stream.entries.get(stream.next) else {
+            return StubOutcome::Return(0);
+        };
+        let mut data = [0u8; DIRENT64_SIZE];
+        data[..8].copy_from_slice(&((stream.next + 1) as u64).to_le_bytes());
+        data[8..16].copy_from_slice(&((stream.next + 1) as u64).to_le_bytes());
+        let len = (21 + name.len() + 1).next_multiple_of(4) as u16;
+        data[16..18].copy_from_slice(&len.to_le_bytes());
+        data[18..20].copy_from_slice(&(name.len() as u16).to_le_bytes());
+        data[20] = if *dir { 4 } else { 8 };
+        data[21..21 + name.len()].copy_from_slice(name.as_bytes());
+        if mem.write_bytes(id, &data).is_err() {
+            return error(EFAULT);
+        }
+        stream.next += 1;
+        StubOutcome::Return(id)
+    }
     fn path_op(&mut self, op: &str, path: String, arg: u64, mem: &mut GuestMemory) -> StubOutcome {
         let exists = self.files.contains_key(&path);
+        let directory = self.dirs.contains(&path);
+        if op == "mkdir" {
+            if exists || directory {
+                return fail(EEXIST);
+            }
+            if let Err(e) = self.parent_exists(&path) {
+                return fail(e);
+            }
+            if self.dirs.len() >= DIR_LIMIT {
+                return fail(ENOSPC);
+            }
+            self.dirs.insert(path);
+            return StubOutcome::Return(0);
+        }
+        if directory {
+            return match op {
+                "stat" | "lstat" => stat(mem, arg, 0, true),
+                "access" if arg & !u64::from(X_OK | W_OK | R_OK) == 0 => StubOutcome::Return(0),
+                "rmdir" | "remove" => {
+                    if path == "/home" || ROOTS.contains(&path.as_str()) {
+                        return fail(EACCES);
+                    }
+                    let prefix = format!("{path}/");
+                    if self
+                        .files
+                        .keys()
+                        .chain(self.dirs.iter())
+                        .any(|p| p.starts_with(&prefix))
+                    {
+                        return fail(ENOTEMPTY);
+                    }
+                    self.dirs.remove(&path);
+                    StubOutcome::Return(0)
+                }
+                "open" | "unlink" => fail(EISDIR),
+                _ => fail(EINVAL),
+            };
+        }
         if op == "open" {
             let flags = arg as u32;
             if flags & O_ACCMODE == 3 {
@@ -43,13 +219,16 @@ impl Temp {
                 return fail(ENOTDIR);
             }
             if exists && flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) {
-                return fail(17);
+                return fail(EEXIST);
             }
             if !exists && flags & O_CREAT == 0 {
                 return fail(ENOENT);
             }
+            if let Err(e) = self.parent_exists(&path) {
+                return fail(e);
+            }
             if !exists && self.files.len() >= LIMIT {
-                return fail(28);
+                return fail(ENOSPC);
             }
             let Some(fd) = (START..START + LIMIT as u64).find(|n| !self.handles.contains_key(n))
             else {
@@ -73,17 +252,18 @@ impl Temp {
             return fail(ENOENT);
         };
         match op {
-            "stat" | "lstat" => stat(mem, arg, file.lock().unwrap().len()),
+            "stat" | "lstat" => stat(mem, arg, file.lock().unwrap().len(), false),
+            "access" if arg & !u64::from(X_OK | W_OK | R_OK) != 0 => fail(EINVAL),
             "access" if arg & u64::from(X_OK) != 0 => fail(EACCES),
             "access" => StubOutcome::Return(0),
             "unlink" | "remove" => {
                 self.files.remove(&path);
                 StubOutcome::Return(0)
             }
+            "rmdir" => fail(ENOTDIR),
             _ => fail(EINVAL),
         }
     }
-
     fn fd_op(&mut self, op: &str, a: &StubArgs, mem: &mut GuestMemory) -> StubOutcome {
         let [fd, arg, len, ..] = a.args;
         if op == "close" {
@@ -98,7 +278,7 @@ impl Temp {
         };
         let mut bytes = h.file.lock().unwrap();
         match op {
-            "fstat" => stat(mem, arg, bytes.len()),
+            "fstat" => stat(mem, arg, bytes.len(), false),
             "fsync" => StubOutcome::Return(0),
             "lseek" => {
                 let base = match len {
@@ -161,6 +341,12 @@ pub(crate) fn install(reg: &mut StubRegistry) {
         "access",
         "unlink",
         "remove",
+        "mkdir",
+        "opendir",
+        "readdir",
+        "closedir",
+        "rewinddir",
+        "rmdir",
         "fstat",
         "close",
         "close$NOCANCEL",
@@ -177,20 +363,53 @@ pub(crate) fn install(reg: &mut StubRegistry) {
         reg.register(
             symbol,
             stub_handler(move |a, mem, out| {
+                if op == "opendir" {
+                    let raw = match guest_path(mem, a.args[0]) {
+                        Ok(raw) => raw,
+                        Err(errno) => return StubOutcome::ReturnWithErrno { value: 0, errno },
+                    };
+                    if let Some(path) = normalize_home(&raw) {
+                        return match path {
+                            Ok(path) => temp.lock().unwrap().open_dir(&path, mem),
+                            Err(errno) => StubOutcome::ReturnWithErrno { value: 0, errno },
+                        };
+                    }
+                    if let Some(handler) = &prior {
+                        return handler.lock().unwrap()(a, mem, out);
+                    }
+                    return StubOutcome::ReturnWithErrno {
+                        value: 0,
+                        errno: ENOENT,
+                    };
+                }
+                if matches!(op, "readdir" | "closedir" | "rewinddir") {
+                    let mut state = temp.lock().unwrap();
+                    if state.streams.contains_key(&a.args[0]) || prior.is_none() {
+                        return state.dir_op(op, a.args[0], mem);
+                    }
+                    drop(state);
+                    return prior.as_ref().unwrap().lock().unwrap()(a, mem, out);
+                }
                 if matches!(
                     op,
-                    "open" | "stat" | "lstat" | "access" | "unlink" | "remove"
+                    "open" | "stat" | "lstat" | "access" | "unlink" | "remove" | "mkdir" | "rmdir"
                 ) {
-                    if let Ok(raw) = guest_path(mem, a.args[0]) {
-                        if let Some(leaf) = raw
-                            .strip_prefix("/home/tmp/")
-                            .filter(|leaf| !leaf.is_empty())
-                        {
-                            if leaf.contains(['/', '\\', ':']) || matches!(leaf, "." | "..") {
-                                return fail(EACCES);
-                            }
-                            return temp.lock().unwrap().path_op(op, raw, a.args[1], mem);
-                        }
+                    let raw = match guest_path(mem, a.args[0]) {
+                        Ok(raw) => raw,
+                        Err(e) => return fail(e),
+                    };
+                    if let Some(path) = normalize_home(&raw) {
+                        return match path {
+                            Ok(path) => temp.lock().unwrap().path_op(op, path, a.args[1], mem),
+                            Err(e) => fail(e),
+                        };
+                    }
+                    if matches!(op, "mkdir" | "rmdir") {
+                        return fail(if raw == "/app" || raw.starts_with("/app/") {
+                            EROFS
+                        } else {
+                            EACCES
+                        });
                     }
                 } else if (START..START + LIMIT as u64).contains(&a.args[0]) {
                     return temp.lock().unwrap().fd_op(op, a, mem);

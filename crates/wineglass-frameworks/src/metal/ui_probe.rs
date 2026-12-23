@@ -4,6 +4,10 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
     OnceLock,
 };
+pub(in crate::metal) mod execute;
+pub(super) fn enabled() -> bool {
+    ARMED.load(Relaxed)
+}
 static ENABLE: OnceLock<bool> = OnceLock::new();
 static ARMED: AtomicBool = AtomicBool::new(false);
 static COUNTS: [AtomicU32; 10] = [const { AtomicU32::new(0) }; 10];
@@ -20,6 +24,36 @@ pub(super) fn take(lane: usize, max: u32) -> bool {
         && COUNTS[lane]
             .fetch_update(Relaxed, Relaxed, |v| (v < max).then(|| v + 1))
             .is_ok()
+}
+/// Success probes cannot exhaust this budget. Only bounded metadata is logged.
+pub(super) fn failure(origin: &'static str, why: &'static str, shape: u64) -> bool {
+    if !ARMED.load(Relaxed) {
+        return false;
+    }
+    type Key = (&'static str, &'static str, u64);
+    static SEEN: OnceLock<std::sync::Mutex<Vec<(Key, u8)>>> = OnceLock::new();
+    static EXEC_SEEN: OnceLock<std::sync::Mutex<Vec<(Key, u8)>>> = OnceLock::new();
+    let list = if origin == "execute" {
+        &EXEC_SEEN
+    } else {
+        &SEEN
+    };
+    let Ok(mut seen) = list.get_or_init(Default::default).lock() else {
+        return false;
+    };
+    let key = (origin, why, shape);
+    if let Some((_, n)) = seen.iter_mut().find(|t| t.0 == key) {
+        if *n >= 2 {
+            return false;
+        }
+        *n += 1;
+    } else {
+        if seen.len() >= 48 {
+            return false;
+        }
+        seen.push((key, 1));
+    }
+    true
 }
 pub(super) fn uniform_summary(bytes: &[u8]) -> Option<([u8; 3], usize, usize)> {
     if bytes.is_empty() || bytes.len() % 4 != 0 || bytes.len() > 32 * 1024 * 1024 {

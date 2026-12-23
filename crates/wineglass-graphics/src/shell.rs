@@ -2308,15 +2308,34 @@ pub fn run_shell_with_guest_lifecycle(
                             return;
                         }
                     };
-                    eprintln!("[wineglass] Vulkan adapter: {:?}", adapter.get_info());
-                    let (device, queue) = match pollster::block_on(adapter.request_device(
+                    let adapter_info = adapter.get_info();
+                    eprintln!("[wineglass] Vulkan adapter: {:?}", adapter_info);
+                    let metal_hardware = crate::metal_batch::enabled()
+                        && adapter_info.backend == wgpu::Backend::Vulkan
+                        && matches!(adapter_info.device_type,
+                            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu);
+                    let features = if metal_hardware {
+                        crate::metal_batch::requested_features(&adapter)
+                    } else {
+                        wgpu::Features::empty()
+                    };
+                    let request_device = |required_features| pollster::block_on(adapter.request_device(
                         &wgpu::DeviceDescriptor {
-                            required_features: wgpu::Features::empty(),
+                            required_features,
                             required_limits: wgpu::Limits::default(),
                             label: Some("icomputer-shell"),
                         },
                         None,
-                    )) {
+                    ));
+                    let requested = request_device(features);
+                    let requested = match requested {
+                        Err(_) if !features.is_empty() => {
+                            eprintln!("[metal:gpu-batch] optional GPU feature negotiation failed; using ordinary device");
+                            request_device(wgpu::Features::empty())
+                        }
+                        result => result,
+                    };
+                    let (device, queue) = match requested {
                         Ok(pair) => pair,
                         Err(e) => {
                             eprintln!("[wineglass] request_device failed: {e:?}");
@@ -2350,12 +2369,12 @@ pub fn run_shell_with_guest_lifecycle(
                     let device=Arc::new(device);
                     let queue=Arc::new(queue);
                     if let Some(frames) = &frames {
-                        if std::env::var_os("WINEGLASS_EXPERIMENTAL_RESIDENT_PRESENT")
+                        if metal_hardware || std::env::var_os("WINEGLASS_EXPERIMENTAL_RESIDENT_PRESENT")
                             .is_some_and(|value|value=="1")
                         {
                             frames.set_present_gpu(Some(Arc::new(crate::resident_present::SharedPresentGpu::new(
                                 device.clone(),queue.clone()
-                            ))));
+                            ).with_metal_batch_hardware(metal_hardware))));
                         }
                     }
                     app.native_guest_textures = Default::default();
