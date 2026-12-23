@@ -24,6 +24,7 @@ fn check(words: &[u32], budget: u64, setup: impl Fn(&mut Machine)) {
     let rb = b.run_to_exit(budget);
     assert_eq!(ra, rb);
     assert_eq!(a.steps, b.steps);
+    assert_eq!(a.memory.reservation, b.memory.reservation);
     assert_eq!(a.next_thread_slice, b.next_thread_slice);
     assert_eq!(format!("{:?}", a.cpu), format!("{:?}", b.cpu));
     for page in [0x1000, 0x3000] {
@@ -77,4 +78,118 @@ fn slice_stays_out_of_observed_and_stub_execution() {
     assert_eq!(m.try_unobserved_slice(63).unwrap(), 0);
     m.cpu.pc = EXIT_SENTINEL;
     assert_eq!(m.try_unobserved_slice(63).unwrap(), 0);
+}
+
+#[test]
+fn exact_native_branch_observer_tracks_real_call_return_and_slice_budgets() {
+    use std::sync::{Arc, Mutex};
+    let words = [0x94000002, 0xd503201f, 0xd65f03c0];
+    for fast in [false, true] {
+        for replaced in [false, true] {
+            let mut m = make(&words, fast);
+            let observed = Arc::new(Mutex::new(Vec::new()));
+            let output = observed.clone();
+            m.native_branch_observer = Some((
+                vec![
+                    (0x1000, 0x94000002, 0x1008),
+                    (0x1008, 0xd65f03c0, 0x1004),
+                    (0x1000, 0x94000003, 0x100c),
+                ],
+                Box::new(move |source, cpu, _| {
+                    output.lock().unwrap().push((source, cpu.pc, cpu.x[30]))
+                }),
+            ));
+            if replaced {
+                m.native_calls = Some((vec![0x1000], Box::new(|_, _, _| true)));
+            }
+            let before = m.memory.read_bytes(0x1000, 4096).unwrap();
+            let _ = m.run_to_exit(1);
+            if replaced {
+                assert!(observed.lock().unwrap().is_empty());
+                assert_eq!(m.cpu.pc, 0x1004);
+            } else {
+                assert_eq!(*observed.lock().unwrap(), vec![(0x1000, 0x1008, 0x1004)]);
+                assert_eq!(m.cpu.pc, 0x1008);
+                let _ = m.run_to_exit(2);
+                assert_eq!(
+                    *observed.lock().unwrap(),
+                    vec![(0x1000, 0x1008, 0x1004), (0x1008, 0x1004, 0x1004)]
+                );
+                assert_eq!(m.cpu.pc, 0x1004);
+            }
+            assert_eq!(m.memory.read_bytes(0x1000, 4096).unwrap(), before);
+        }
+    }
+}
+
+#[test]
+fn short_back_edges_stay_in_slice_unless_bulk_loop_is_possible() {
+    for (branch, first, len) in [(0x54ff_ff81, 0xf940_27ea, 5), (0x54ff_ff61, 0x3940_014c, 6)] {
+        let mut words = vec![0x9100_0400; len];
+        words[len - 2] = 0xf100_0421;
+        words[len - 1] = branch;
+        for budget in [len - 1, len, len + 1, 2 * len, 257] {
+            check(&words, budget as u64, |m| m.cpu.x[1] = 2);
+        }
+        let mut m = make(&words, true);
+        m.cpu.x[1] = 2;
+        assert_eq!(
+            m.try_unobserved_slice(2 * len as u32).unwrap(),
+            2 * len as u32
+        );
+        assert_eq!(m.cpu.pc, 0x1000 + 4 * len as u64);
+        m.memory.write_u32(0x1000, first).unwrap();
+        m.cpu.pc -= 4;
+        m.cpu.z = false;
+        assert_eq!(m.try_unobserved_slice(1).unwrap(), 0);
+        m.cpu.z = true;
+        assert_eq!(m.try_unobserved_slice(1).unwrap(), 1);
+    }
+}
+
+#[test]
+fn resident_register_access_matches_scalar_on_edges_and_code_writes() {
+    for size in 0..4 {
+        for base in [0x3013, 0x3fff, 0x4000, 0x1008, u64::MAX - 3] {
+            for reservation in [None, Some((0x3010, 8))] {
+                let op = 0x3900_0001 | size << 30;
+                let code = [op, op | (1 << 22) | 2, 0xd65f_03c0];
+                check(&code, 3, |m| {
+                    m.memory.write_u64(0x3010, 0x0123_4567_89ab_cdef).unwrap();
+                    m.cpu.x[0] = base;
+                    m.cpu.x[1] = 0xdead_beef_9100_0421;
+                    m.memory.reservation = reservation;
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn fp_pair_fast_path_matches_ordered_scalar_faults_and_writeback() {
+    for op in [0x2d00_0400, 0x6d00_0400, 0x2c81_0400, 0x6d81_0400] {
+        for load in [0, 1 << 22] {
+            for base in [0x3013, 0x3ff8, 0x3ffc, 0x4000] {
+                let code = [op | load, 0xd65f_03c0];
+                let run = |fast| {
+                    let mut m = make(&code, true);
+                    m.fast_pair_probe = fast;
+                    m.cpu.x[0] = base;
+                    m.cpu.fp[0] = 0x1234_5678_89ab_cdef;
+                    m.cpu.fp[1] = 0x9876_5432_1234_5678;
+                    m.memory.write_u64(0x3ff8, u64::MAX).unwrap();
+                    m.memory.reservation = Some((0x3ffc, 4));
+                    let result = m.run_to_exit(4);
+                    (
+                        result,
+                        m.steps,
+                        format!("{:?}", m.cpu),
+                        m.memory.reservation,
+                        m.memory.read_bytes(0x3000, 4096).unwrap(),
+                    )
+                };
+                assert_eq!(run(false), run(true));
+            }
+        }
+    }
 }

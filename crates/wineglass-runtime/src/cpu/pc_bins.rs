@@ -8,6 +8,8 @@ use std::time::Duration;
 const STRIDE: u64 = 262139;
 const CAP: usize = 4096;
 const MAX_REPORTS: usize = 24;
+const PERIOD: u64 = 32;
+const MAX_PERIODIC: usize = 128;
 const MAIN: usize = 0;
 const WORKER: usize = 1;
 
@@ -15,6 +17,11 @@ const WORKER: usize = 1;
 pub(super) struct Sample {
     active: bool,
     reports: usize,
+    batches: u64,
+    periodic: bool,
+    periodic_reports: usize,
+    decoded_begin: Option<[u64; 3]>,
+    leaf_begin: Option<[u64; 2]>,
     last: u64,
     totals: [u64; 2],
     next: [u64; 2],
@@ -25,7 +32,9 @@ pub(super) struct Sample {
 
 impl Sample {
     fn begin(&mut self, steps: u64) {
-        self.active = self.reports < MAX_REPORTS;
+        self.batches = self.batches.wrapping_add(1);
+        self.periodic = self.periodic_reports < MAX_PERIODIC && self.batches % PERIOD == 0;
+        self.active = self.reports < MAX_REPORTS || self.periodic;
         self.last = steps;
         self.totals = [0; 2];
         self.next = [STRIDE; 2];
@@ -72,10 +81,12 @@ impl Sample {
         // The last partial main slice ended at callback return. Do not invent
         // a PC for it: the machine has restored its caller's registers.
         self.totals[MAIN] = self.totals[MAIN].saturating_add(steps.saturating_sub(self.last));
-        if elapsed < Duration::from_secs(2) {
+        let slow = elapsed >= Duration::from_secs(2) && self.reports < MAX_REPORTS;
+        if !slow && !self.periodic {
             return None;
         }
-        self.reports += 1;
+        self.reports += usize::from(slow);
+        self.periodic_reports += usize::from(self.periodic);
         let mut bins = BTreeMap::<(usize, u64), usize>::new();
         for &key in &self.sites {
             *bins.entry(key).or_default() += 1;
@@ -97,20 +108,57 @@ impl Sample {
                 if role == MAIN { "m@" } else { "w@" }
             );
         }
+        out.push_str(if self.periodic {
+            "sample=periodic"
+        } else {
+            "sample=slow"
+        });
         Some(out)
     }
 }
 
 impl Machine {
     /// Called only on request, immediately before actual synchronous live callbacks.
-    pub fn begin_callback_pc_bins(&mut self) {
-        self.pc_bins
-            .get_or_insert_with(Default::default)
-            .begin(self.steps);
+    /// Returns true only for the bounded periodic samples. The launcher can
+    /// bracket host rendering there without timing every instruction or frame.
+    pub fn begin_callback_pc_bins(&mut self) -> bool {
+        let bins = self.pc_bins.get_or_insert_with(Default::default);
+        bins.begin(self.steps);
+        bins.decoded_begin = self.decoded_blocks.as_ref().map(|cache| cache.snapshot());
+        bins.leaf_begin = self.leaf_mask.as_ref().map(|cache| cache.snapshot());
+        bins.periodic
     }
 
     pub fn finish_callback_pc_bins(&mut self, elapsed: Duration) -> Option<String> {
-        self.pc_bins.as_deref_mut()?.finish(self.steps, elapsed)
+        let bins = self.pc_bins.as_deref_mut()?;
+        let mut line = bins.finish(self.steps, elapsed)?;
+        if let (Some(start), Some(cache)) = (bins.decoded_begin, self.decoded_blocks.as_ref()) {
+            let end = cache.snapshot();
+            let retired = end[0].saturating_sub(start[0]);
+            let total = bins.totals[MAIN].saturating_add(bins.totals[WORKER]);
+            let portion = if total == 0 {
+                0.
+            } else {
+                100. * retired as f64 / total as f64
+            };
+            let _ = write!(line, " decoded_steps={retired} decoded_pct={portion:.1} decoded_validated_hits={} decoded_compiles={}",end[1].saturating_sub(start[1]),end[2].saturating_sub(start[2]));
+        }
+        if let (Some(start), Some(cache)) = (bins.leaf_begin, self.leaf_mask.as_ref()) {
+            let end = cache.snapshot();
+            let retired = end[1].saturating_sub(start[1]);
+            let total = bins.totals[MAIN].saturating_add(bins.totals[WORKER]);
+            let portion = if total == 0 {
+                0.
+            } else {
+                100. * retired as f64 / total as f64
+            };
+            let _ = write!(
+                line,
+                " leaf_mask_calls={} leaf_mask_steps={retired} leaf_mask_pct={portion:.1}",
+                end[0].saturating_sub(start[0])
+            );
+        }
+        Some(line)
     }
 }
 
@@ -140,6 +188,41 @@ mod tests {
         assert!(s
             .finish(STRIDE * (CAP as u64 + 9), Duration::from_millis(10))
             .is_none());
+    }
+
+    #[test]
+    fn ordinary_samples_have_a_separate_budget_and_keep_role_counts() {
+        let mut s = Sample::default();
+        for n in 1..=PERIOD {
+            s.begin(100);
+            s.main_boundary(300, 0x1000);
+            s.worker_boundary(550, 0x2000);
+            let result = s.finish(600, Duration::from_millis(330));
+            if n < PERIOD {
+                assert!(result.is_none());
+            } else {
+                let report = result.unwrap();
+                assert!(report.contains("main_steps=250 worker_steps=250"));
+                assert!(report.contains("sample=periodic"));
+            }
+        }
+        assert_eq!((s.reports, s.periodic_reports), (0, 1));
+        s.reports = MAX_REPORTS;
+        for _ in 1..PERIOD {
+            s.begin(0);
+            assert!(!s.active);
+        }
+        s.begin(0);
+        assert!(s.active && s.periodic);
+        assert!(s
+            .finish(17, Duration::from_millis(5))
+            .unwrap()
+            .contains("main_steps=17"));
+        s.periodic_reports = MAX_PERIODIC;
+        for _ in 0..=PERIOD {
+            s.begin(0);
+            assert!(!s.active && !s.periodic);
+        }
     }
 
     #[test]

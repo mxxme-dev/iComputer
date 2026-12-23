@@ -2,11 +2,17 @@ mod code_cache;
 #[cfg(test)]
 mod mapping_perf;
 mod page_index;
+mod whole_page_coverage;
+
+#[cfg(test)]
+pub(crate) const CODE_ALIAS_STRIDE: u64 = code_cache::SETS as u64 * PAGE_SIZE;
 
 use std::collections::HashMap;
 use std::fmt;
 
 pub const PAGE_SIZE: u64 = 4096;
+// Below the measured lookup crossover a short linear scan needs no index.
+const REGION_INDEX_FROM: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryError {
@@ -37,8 +43,11 @@ pub struct GuestMemory {
     #[cfg(test)]
     code_cache_fills: u64,
     pages: page_index::PageIndex,
+    whole_pages: whole_page_coverage::WholePageCoverage,
     largest: [(u64, u64); 2],
     mapped: Vec<(u64, u64)>, // [start, end)
+    // Sorted (start, max end through this start); does not merge or own mappings.
+    coverage_prefix: Vec<(u64, u64)>,
     scratch: HashMap<u64, u64>,
 }
 
@@ -61,11 +70,27 @@ impl GuestMemory {
         }
         let end = start.saturating_add(size);
         self.mapped.push((start, end));
+        self.whole_pages.admit_region(start, end);
         self.mapped.sort();
         self.refresh_large_ranges();
     }
 
     fn refresh_large_ranges(&mut self) {
+        // map_region and every scratch release/split pass through here. A split
+        // may insert a survivor beside overlapping ordinary mappings; never
+        // assume the ownership list's current order when constructing this view.
+        self.coverage_prefix.clear();
+        if self.mapped.len() >= REGION_INDEX_FROM {
+            self.coverage_prefix.extend_from_slice(&self.mapped);
+            if !self.coverage_prefix.is_sorted_by_key(|r| r.0) {
+                self.coverage_prefix.sort_unstable_by_key(|r| r.0);
+            }
+            let mut max_end = 0;
+            for (_, high) in &mut self.coverage_prefix {
+                max_end = max_end.max(*high);
+                *high = max_end;
+            }
+        }
         self.largest = [(0, 0); 2];
         for &(lo, hi) in &self.mapped {
             if hi - lo > self.largest[1].1 - self.largest[1].0 {
@@ -146,6 +171,7 @@ impl GuestMemory {
             self.mapped.insert(idx, (owner, start));
             self.scratch.insert(owner, start);
         }
+        self.whole_pages.revoke_pages(start, end);
         self.refresh_large_ranges();
         for page in (start..end).step_by(PAGE_SIZE as usize) {
             self.pages.remove(&page);
@@ -167,6 +193,15 @@ impl GuestMemory {
         };
         if len != 0 && self.largest.iter().any(|&(s, e)| addr >= s && end <= e) {
             return true;
+        }
+        if self.whole_pages.proves(addr, len) {
+            return true;
+        }
+        if !self.coverage_prefix.is_empty() {
+            // Exactly one original interval must contain both ends. Earlier
+            // intervals may nest the interval with the last eligible start.
+            let n = self.coverage_prefix.partition_point(|r| r.0 <= addr);
+            return n != 0 && end <= self.coverage_prefix[n - 1].1;
         }
         self.mapped.iter().any(|(s, e)| addr >= *s && end <= *e)
     }
@@ -404,7 +439,7 @@ impl GuestMemory {
         }
         Ok(None)
     }
-    #[inline]
+    #[inline(always)]
     pub fn instruction(&mut self, pc: u64) -> MemResult<u32> {
         if pc & 3 != 0 {
             return self.read_u32(pc);
@@ -414,6 +449,12 @@ impl GuestMemory {
         if let Some(word) = self.code.get(tag, index) {
             return Ok(word);
         }
+        self.instruction_miss(pc, tag, index)
+    }
+
+    // Only the aligned cache-hit path belongs in the dispatch loop.
+    #[inline(never)]
+    fn instruction_miss(&mut self, pc: u64, tag: u64, index: usize) -> MemResult<u32> {
         let base = tag * PAGE_SIZE;
         if !self.is_mapped(base, PAGE_SIZE) {
             return self.read_u32(pc);
@@ -454,6 +495,45 @@ impl GuestMemory {
             dst = rest;
         }
         Ok(())
+    }
+
+    /// A register access inside a single resident page needs no byte loop.
+    /// Fall back before any mutation for reservations, faults, lazy pages
+    /// and split operands, retaining the regular store's exact semantics.
+    #[inline]
+    pub(crate) fn try_register_access(
+        &mut self,
+        addr: u64,
+        size: u32,
+        store: bool,
+        value: u64,
+    ) -> Option<u64> {
+        let n = 1usize << size;
+        let off = addr as usize & 4095;
+        if off + n > 4096
+            || !self.is_mapped(addr, n as u64)
+            || (store && self.reservation.is_some())
+        {
+            return None;
+        }
+        let page = self.pages.resident_mut(addr & !4095)?;
+        if store {
+            self.code.invalidate(addr / PAGE_SIZE);
+            match size {
+                0 => page[off] = value as u8,
+                1 => page[off..off + 2].copy_from_slice(&(value as u16).to_le_bytes()),
+                2 => page[off..off + 4].copy_from_slice(&(value as u32).to_le_bytes()),
+                _ => page[off..off + 8].copy_from_slice(&value.to_le_bytes()),
+            }
+            Some(0)
+        } else {
+            Some(match size {
+                0 => page[off] as u64,
+                1 => u16::from_le_bytes(page[off..off + 2].try_into().unwrap()) as u64,
+                2 => u32::from_le_bytes(page[off..off + 4].try_into().unwrap()) as u64,
+                _ => u64::from_le_bytes(page[off..off + 8].try_into().unwrap()),
+            })
+        }
     }
 
     pub(crate) fn read_array<const N: usize>(&self, addr: u64) -> MemResult<[u8; N]> {
@@ -730,7 +810,7 @@ fn cstring_handles_partial_overlaps_and_stops_before_a_hole() {
 #[test]
 fn same_set_guest_code_pages_fill_once_each_in_an_alternating_loop() {
     let a = 0x1000;
-    let b = a + (32 * PAGE_SIZE);
+    let b = a + CODE_ALIAS_STRIDE;
     let mut m = GuestMemory::new();
     m.map_region(a, PAGE_SIZE);
     m.map_region(b, PAGE_SIZE);
@@ -750,7 +830,7 @@ fn same_set_guest_code_pages_fill_once_each_in_an_alternating_loop() {
 #[test]
 fn code_cache_cross_page_writes_do_not_evict_distinct_alias_tags() {
     let a = 0x1000;
-    let b = a + (32 * PAGE_SIZE);
+    let b = a + CODE_ALIAS_STRIDE;
     let mut m = GuestMemory::new();
     m.map_region(a, PAGE_SIZE * 2);
     m.map_region(b, PAGE_SIZE * 2);
@@ -784,7 +864,7 @@ fn code_cache_cross_page_writes_do_not_evict_distinct_alias_tags() {
 fn code_cache_release_and_reuse_does_not_restore_stale_code_or_alias() {
     let mut m = GuestMemory::new();
     let a = m.allocate_scratch(PAGE_SIZE).unwrap();
-    let b = a + (32 * PAGE_SIZE);
+    let b = a + CODE_ALIAS_STRIDE;
     m.map_region(b, PAGE_SIZE);
     m.write_u32(a, 0x9100_0400).unwrap();
     m.write_u32(b, 0xd65f_03c0).unwrap();
@@ -873,5 +953,133 @@ mod string_perf_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod whole_page_coverage_oracle {
+    use super::*;
+
+    fn reference(m: &GuestMemory, addr: u64, len: u64) -> bool {
+        addr.checked_add(len)
+            .is_some_and(|end| m.mapped.iter().any(|&(lo, hi)| addr >= lo && end <= hi))
+    }
+    fn check(m: &GuestMemory, addr: u64, len: u64) {
+        assert_eq!(
+            m.is_mapped(addr, len),
+            reference(m, addr, len),
+            "addr={addr:x} len={len}"
+        );
+    }
+    fn rng(s: &mut u64) -> u64 {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        *s
+    }
+
+    #[test]
+    fn exact_guest_mapping_queries_with_bitmap() {
+        let mut m = GuestMemory::new();
+        let mut seed = 0x18b70adcd642f08bu64;
+        // Two larger owners fill the existing largest slots; many other
+        // full, partial and overlapping owners exercise indexed lookups.
+        m.map_region(0x1000_0000, 0x1000_0000);
+        m.map_region(0x3000_0000, 0x2000_0000);
+        for i in 0..768 {
+            let base = 0x7000_0000 + (rng(&mut seed) % 1024) * PAGE_SIZE;
+            let start = base
+                + if i % 3 == 0 {
+                    0
+                } else {
+                    rng(&mut seed) % PAGE_SIZE
+                };
+            let len = 1 + rng(&mut seed) % (5 * PAGE_SIZE);
+            m.map_region(start, len);
+        }
+        for i in 0..100_000 {
+            let addr = match i % 5 {
+                0 => 0x7000_0000 + rng(&mut seed) % (1032 * PAGE_SIZE),
+                1 => rng(&mut seed),
+                2 => 0x1000_0000 + rng(&mut seed) % 0x1000_1000,
+                3 => 0x3000_0000 + rng(&mut seed) % 0x2000_1000,
+                _ => (8u64 << 30)
+                    .wrapping_sub(0x2000)
+                    .wrapping_add(rng(&mut seed) % 0x4000),
+            };
+            let len = match i % 10 {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                3 => 4,
+                4 => 8,
+                5 => 16,
+                6 => 32,
+                7 => 4095,
+                8 => 4096,
+                _ => 4097,
+            };
+            check(&m, addr, len);
+        }
+        m.map_region((8u64 << 30) - PAGE_SIZE, PAGE_SIZE);
+        m.map_region(8u64 << 30, PAGE_SIZE);
+        for (addr, len) in [
+            ((8u64 << 30) - 8, 8),
+            ((8u64 << 30) - 8, 9),
+            (8u64 << 30, 8),
+            (u64::MAX - 3, 8),
+            (u64::MAX, 0),
+            (0, 0),
+        ] {
+            check(&m, addr, len);
+        }
+    }
+
+    #[test]
+    fn scratch_revoke_overlap_sparse_and_cross_page_owner_are_exact() {
+        let mut m = GuestMemory::new();
+        m.map_region(0x1000_0000, 0x1000_0000);
+        m.map_region(0x3000_0000, 0x2000_0000);
+        let a = m.allocate_scratch(4 * PAGE_SIZE).unwrap();
+        assert!(m.whole_pages.proves(a + PAGE_SIZE, 8));
+        assert_eq!(m.read_u64(a + PAGE_SIZE).unwrap(), 0);
+        m.write_u64(a + PAGE_SIZE, 0x1234).unwrap();
+        // Another ordinary owner survives revocation. A cleared proof must
+        // fall back to canonical bounds and the removed backing page's zero.
+        m.map_region(a + PAGE_SIZE, PAGE_SIZE);
+        m.release_scratch_pages(a, a + PAGE_SIZE, a + 2 * PAGE_SIZE);
+        assert!(!m.whole_pages.proves(a + PAGE_SIZE, 8));
+        assert!(m.is_mapped(a + PAGE_SIZE, 8));
+        assert_eq!(m.read_u64(a + PAGE_SIZE).unwrap(), 0);
+        assert!(m.whole_pages.proves(a + 2 * PAGE_SIZE, 8));
+        assert!(m.whole_pages.proves(a, 8));
+        for off in [
+            0,
+            PAGE_SIZE - 4,
+            PAGE_SIZE,
+            2 * PAGE_SIZE - 4,
+            2 * PAGE_SIZE,
+            4 * PAGE_SIZE,
+        ] {
+            for len in [0, 1, 4, 8, 16, PAGE_SIZE] {
+                check(&m, a + off, len);
+            }
+        }
+        // Never merge adjacent owners or partial pages.
+        let b = 0x7200_0000;
+        m.map_region(b, PAGE_SIZE);
+        m.map_region(b + PAGE_SIZE, PAGE_SIZE);
+        assert!(!m.is_mapped(b + PAGE_SIZE - 4, 8));
+        assert!(m.read_u64(b + PAGE_SIZE - 4).is_err());
+        let c = b + 4 * PAGE_SIZE;
+        m.map_region(c, 2 * PAGE_SIZE);
+        assert!(m.is_mapped(c + PAGE_SIZE - 4, 8));
+        assert_eq!(m.read_u64(c + PAGE_SIZE - 4).unwrap(), 0);
+        let d = b + 8 * PAGE_SIZE;
+        m.map_region(d, 0x800);
+        m.map_region(d + 0x800, 0x800);
+        assert!(!m.whole_pages.proves(d, 1));
+        assert!(!m.is_mapped(d + 0x7fc, 8));
+        check(&m, d + 0x7fc, 8);
     }
 }

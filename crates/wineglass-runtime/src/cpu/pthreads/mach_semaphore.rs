@@ -36,6 +36,7 @@ struct Semaphore {
 pub(super) struct Semaphores {
     next_name: u32,
     pressure_reported: bool,
+    trace_events: u32,
     by_name: BTreeMap<u32, Semaphore>,
 }
 
@@ -44,6 +45,7 @@ impl Default for Semaphores {
         Self {
             next_name: FIRST_SEMAPHORE_NAME,
             pressure_reported: false,
+            trace_events: 0,
             by_name: BTreeMap::new(),
         }
     }
@@ -106,7 +108,10 @@ impl Machine {
             {
                 eprintln!(
                     "[wineglass:semaphore] dispatch creation failed: initial={} live={} next_name={:#x} limit={}",
-                    handle, sem.by_name.len(), sem.next_name, MAX_SEMAPHORES
+                    handle,
+                    sem.by_name.len(),
+                    sem.next_name,
+                    MAX_SEMAPHORES
                 );
                 return 0;
             }
@@ -171,7 +176,12 @@ impl Machine {
                     if semaphore.value != 0 {
                         semaphore.value -= 1;
                     } else {
+                        let dispatch_main_wait =
+                            semaphore.owners.is_some() && self.threads.on_main_thread();
                         self.threads.park(Wait::Semaphore(name));
+                        if dispatch_main_wait {
+                            self.trace_main_dispatch_semaphore("park", name, super::MAIN);
+                        }
                     }
                 } else {
                     let is_waiting = |&(_, wait): &(u64, Wait)| matches!(wait, Wait::Semaphore(port) if port == name);
@@ -185,7 +195,11 @@ impl Machine {
                         // Hand this signal directly to one waiter. It must not
                         // also become an available permit for another thread.
                         let (id, _) = queue.remove(index).unwrap();
+                        let dispatch_main_resume = semaphore.owners.is_some() && id == super::MAIN;
                         self.threads.resume(id, Some(KERN_SUCCESS));
+                        if dispatch_main_resume {
+                            self.trace_main_dispatch_semaphore("signal/resume", name, id);
+                        }
                     } else if let Some(value) = semaphore.value.checked_add(1) {
                         semaphore.value = value;
                     } else {
@@ -200,6 +214,30 @@ impl Machine {
         }
     }
 
+    // Trace only real dispatch main-thread parks and the signal that wakes them.
+    // No worker-only semaphore traffic and no logging when the flag is off.
+    #[cold]
+    fn trace_main_dispatch_semaphore(&mut self, event: &str, name: u32, waiter: u64) {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| {
+            std::env::var_os("WINEGLASS_TRACE_SYNC_WAIT").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+        }) {
+            return;
+        }
+        let count = &mut self.threads.semaphores.trace_events;
+        if *count >= 4096 {
+            return;
+        }
+        *count += 1;
+        eprintln!(
+            "[wineglass:sync] {} handle={:#x} thread={:#x} waiter={:#x} pc={:#x} lr={:#x} fp={:#x}",
+            event, name, self.threads.active, waiter, self.cpu.pc, self.cpu.x[30], self.cpu.x[29]
+        );
+        if *count == 4096 {
+            eprintln!("[wineglass:sync] main dispatch semaphore trace limit reached");
+        }
+    }
     fn mach_semaphore_create(&mut self, task: u32, out: u64, policy: u32, value: i32) -> u64 {
         if task != MACH_TASK_SELF_PORT
             || value < 0

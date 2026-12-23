@@ -72,6 +72,93 @@ fn region_queries_match_original_containment_under_overlaps_and_remaps() {
     );
 }
 
+// A deterministic reference over the authoritative list, including overlapping
+// and adjacent mappings, address overflow and partially released scratch holes.
+#[test]
+fn indexed_region_matches_original_scan_under_large_mixed_mapping_churn() {
+    fn same(m: &GuestMemory, addr: u64, n: u64) {
+        let expected = addr
+            .checked_add(n)
+            .is_some_and(|end| m.mapped.iter().any(|&(lo, hi)| lo <= addr && end <= hi));
+        assert_eq!(m.is_mapped(addr, n), expected, "addr={addr:#x} n={n:#x}");
+    }
+    fn next(s: &mut u64) -> u64 {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        *s
+    }
+    let mut m = GuestMemory::new();
+    let mut rng = 417u64;
+    for i in 0..192 {
+        let lo = 0x10000 + next(&mut rng) % 0x10000;
+        let size = 1 + next(&mut rng) % 0x1000;
+        m.map_region(lo, size);
+        if i % 7 == 0 {
+            m.map_region(lo, 1);
+        }
+        for _ in 0..300 {
+            let at = 0x0e000 + next(&mut rng) % 0x15000;
+            let len = next(&mut rng) % 0x1800;
+            same(&m, at, len);
+        }
+    }
+    assert!(!m.coverage_prefix.is_empty());
+    let owner = m.allocate_scratch(4 * PAGE_SIZE).unwrap();
+    // Starts inside the owner after its original low start, *before* the split
+    // suffix. This must not upset lookup order or alter ownership/revocation.
+    let other = owner + PAGE_SIZE + 100;
+    m.map_region(other, 25);
+    m.release_scratch_pages(owner, owner + PAGE_SIZE, owner + 2 * PAGE_SIZE);
+    for a in [
+        owner,
+        owner + PAGE_SIZE - 1,
+        owner + PAGE_SIZE,
+        other - 1,
+        other,
+        other + 24,
+        other + 25,
+        owner + 2 * PAGE_SIZE - 1,
+        owner + 2 * PAGE_SIZE,
+        owner + 4 * PAGE_SIZE,
+    ] {
+        for n in [0, 1, 2, 24, 25, 26, PAGE_SIZE, 2 * PAGE_SIZE, u64::MAX] {
+            same(&m, a, n);
+        }
+    }
+    assert!(!m.is_mapped(owner + PAGE_SIZE, 1));
+    assert!(m.is_mapped(other, 25));
+    assert!(!m.is_mapped(other, 26));
+    m.map_region(u64::MAX - 5, 20);
+    for a in [u64::MAX - 6, u64::MAX - 5, u64::MAX - 1, u64::MAX] {
+        for n in [0, 1, 5, 6, u64::MAX] {
+            same(&m, a, n);
+        }
+    }
+}
+
+#[test]
+fn region_index_is_rebuilt_and_dropped_across_the_small_map_threshold() {
+    let mut m = GuestMemory::new();
+    for i in 0..REGION_INDEX_FROM - 2 {
+        m.map_region(0x10000 + (i as u64) * 0x3000, 0x1000);
+    }
+    let a = m.allocate_scratch(PAGE_SIZE).unwrap();
+    assert!(m.coverage_prefix.is_empty());
+    let b = m.allocate_scratch(PAGE_SIZE).unwrap();
+    assert_eq!(b, a + PAGE_SIZE);
+    assert!(!m.coverage_prefix.is_empty());
+    assert!(!m.is_mapped(b - 1, 2)); // Not a single owner.
+    m.release_scratch(a);
+    assert!(m.coverage_prefix.is_empty());
+    assert!(!m.is_mapped(a, 1));
+    assert!(m.is_mapped(b, PAGE_SIZE));
+    m.map_region(a, PAGE_SIZE);
+    assert!(!m.coverage_prefix.is_empty());
+    assert!(m.is_mapped(a, PAGE_SIZE));
+    assert!(!m.is_mapped(b - 1, 2));
+}
+
 #[test]
 #[ignore = "isolated interpreter throughput benchmark; run explicitly"]
 fn mapped_memory_microbenchmark() {

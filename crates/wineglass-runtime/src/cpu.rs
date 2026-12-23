@@ -2,12 +2,19 @@
 //! and small hand-written test programs. This is a spike, not Dynarmic:
 //! see docs/ARCHITECTURE.md for the documented migration path.
 
+mod audio_dsp;
+#[cfg(test)]
+mod backend_contract;
 mod cxx_unwind;
+mod decoded_blocks;
 mod diagnostic_markers;
 mod fp_environment;
+mod gc_scan;
 mod int_bitops;
+mod leaf_mask;
 #[cfg(test)]
 mod memory_perf_tests;
+mod native_block_coverage;
 mod pc_bins;
 mod performance;
 #[cfg(test)]
@@ -114,7 +121,8 @@ impl fmt::Display for ExecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::GuestProcessExit { status, call_site } => write!(
-                f, "guest process exited with status {status} at call site {call_site:#x}"
+                f,
+                "guest process exited with status {status} at call site {call_site:#x}"
             ),
             Self::GuestAssertion {
                 function,
@@ -126,16 +134,29 @@ impl fmt::Display for ExecError {
                 "guest assertion failed in {function} ({file}:{line}): {expression}"
             ),
             Self::Memory(e) => write!(f, "{e}"),
-            Self::GuestMemoryFault { pc, lr, error } => write!(f, "{error} at guest pc {pc:#x} return={lr:#x}"),
-            Self::GuestNullControlTransfer { source_pc, word, error } => {
+            Self::GuestMemoryFault { pc, lr, error } => {
+                write!(f, "{error} at guest pc {pc:#x} return={lr:#x}")
+            }
+            Self::GuestNullControlTransfer {
+                source_pc,
+                word,
+                error,
+            } => {
                 write!(f, "{error}; null control transfer source={source_pc:#x}")?;
                 if let Some(word) = word {
                     write!(f, " word=0x{word:08x}")?;
                 }
                 Ok(())
             }
-            Self::GuestWorkerFault { thread, entry, error } => {
-                write!(f, "guest pthread {thread} (entry={entry:#x}) failed: {error}")
+            Self::GuestWorkerFault {
+                thread,
+                entry,
+                error,
+            } => {
+                write!(
+                    f,
+                    "guest pthread {thread} (entry={entry:#x}) failed: {error}"
+                )
             }
             Self::UnsupportedExceptionUnwind { symbol, call_site } => write!(
                 f,
@@ -160,12 +181,13 @@ impl fmt::Display for ExecError {
                 )
             }
             Self::StartupCancelled => f.write_str("startup cancelled"),
-            Self::StepLimit { max_steps, pc } => write!(
-                f,
-                "step limit {max_steps} exceeded at {pc:#x}"
-            ),
+            Self::StepLimit { max_steps, pc } => {
+                write!(f, "step limit {max_steps} exceeded at {pc:#x}")
+            }
             Self::CallbackDeadline { timeout, pc } => write!(
-                f, "callback exceeded its {} ms time budget at {pc:#x}", timeout.as_millis()
+                f,
+                "callback exceeded its {} ms time budget at {pc:#x}",
+                timeout.as_millis()
             ),
             Self::BadPc { pc } => write!(f, "guest pc reached unmapped/sentinel address 0x{pc:x}"),
             Self::Pthread(reason) => write!(f, "guest pthread: {reason}"),
@@ -324,14 +346,21 @@ enum InstructionObservation {
 }
 
 pub type NativeCall = Box<dyn FnMut(u64, &mut CpuState, &mut GuestMemory) -> bool + Send>;
+/// Exact post-branch hooks for opt-in main guest diagnostics/bookkeeping.
+/// Match source, instruction and actual destination after executing BL/RET;
+/// a replaced native call never fires. CPU state is read-only.
+type NativeBranchObserver = Box<dyn FnMut(u64, &CpuState, &mut GuestMemory) + Send>;
 
 /// Side-effect-free memory reads only. A successful translation reports the
 /// exact number of guest instructions executed. None leaves the CPU untouched.
 pub type NativeBlock = fn(&mut CpuState, &GuestMemory) -> Option<u32>;
 pub struct Machine {
     pub native_block: Option<(u64, u32, NativeBlock)>,
+    decoded_blocks: Option<Box<decoded_blocks::Cache>>,
+    leaf_mask: Option<Box<leaf_mask::Cache>>,
     /// Optional fast path for verified BL call sites. False executes the guest routine.
     pub native_calls: Option<(Vec<u64>, NativeCall)>,
+    pub native_branch_observer: Option<(Vec<(u64, u32, u64)>, NativeBranchObserver)>,
     pub cpu: CpuState,
     pub memory: GuestMemory,
     pub stubs: StubRegistry,
@@ -346,6 +375,7 @@ pub struct Machine {
     instruction_observer: Option<InstructionObservation>,
     display_profile: Option<Box<performance::Profile>>,
     pc_bins: Option<Box<pc_bins::Sample>>,
+    native_block_coverage: Option<Box<native_block_coverage::Coverage>>,
     diagnostic_markers: diagnostic_markers::DiagnosticMarkers,
     cxx_images: Vec<cxx_unwind::Image>,
     sorting: bool,
@@ -358,6 +388,10 @@ pub struct Machine {
     pub startup_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     fast_instruction_slice: bool,
     fast_worker_slice: bool,
+    fast_audio_dsp: bool,
+    fast_audio_dsp_seen: u8,
+    fast_gc_scan: bool,
+    fast_gc_scan_seen: u8,
     pub auto_stub: bool,
     auto_stub_calls: BTreeMap<u64, u64>,
 }
@@ -386,6 +420,10 @@ impl Machine {
             instruction_observer: None,
             display_profile: None,
             pc_bins: None,
+            native_block_coverage: (std::env::var_os("WINEGLASS_TRACE_NATIVE_BLOCK_COVERAGE")
+                .as_deref()
+                == Some(std::ffi::OsStr::new("1")))
+            .then(Box::default),
             diagnostic_markers: diagnostic_markers::DiagnosticMarkers::default(),
             cxx_images: Vec::new(),
             sorting: false,
@@ -402,8 +440,21 @@ impl Machine {
                 == Some(std::ffi::OsStr::new("1")),
             fast_scalar_fp_memory: std::env::var_os("WINEGLASS_FAST_SCALAR_FP_MEMORY").as_deref()
                 == Some(std::ffi::OsStr::new("1")),
+            fast_audio_dsp: std::env::var_os("WINEGLASS_FAST_AUDIO_DSP").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
+            fast_audio_dsp_seen: 0,
+            fast_gc_scan: std::env::var_os("WINEGLASS_FAST_GC_SCAN").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
+            fast_gc_scan_seen: 0,
             native_calls: None,
+            native_branch_observer: None,
             native_block: None,
+            leaf_mask: (std::env::var_os("WINEGLASS_FAST_LEAF_MASK").as_deref()
+                == Some(std::ffi::OsStr::new("1")))
+            .then(|| Box::new(leaf_mask::Cache::default())),
+            decoded_blocks: (std::env::var_os("WINEGLASS_FAST_DECODED_BLOCKS").as_deref()
+                == Some(std::ffi::OsStr::new("1")))
+            .then(|| Box::new(decoded_blocks::Cache::default())),
             auto_stub: false,
             auto_stub_calls: BTreeMap::new(),
         }
@@ -534,17 +585,28 @@ impl Machine {
         let fp_environment = self.cpu.fp_environment;
         self.cpu = saved;
         self.cpu.fp_environment = fp_environment;
+        self.report_native_block_coverage(false);
         result
+    }
+
+    fn report_native_block_coverage(&mut self, force: bool) {
+        if let Some(c) = &mut self.native_block_coverage {
+            if let Some(report) = c.report(self.steps, force) {
+                eprintln!("[native-block-coverage] {report}");
+            }
+        }
     }
 
     pub fn run_unlimited(&mut self) -> Result<RunOutcome, ExecError> {
         let result = self.run_to_exit_with_budget(None, None);
+        self.report_native_block_coverage(true);
         self.top_level_outcome(result)
     }
 
     pub fn run(&mut self, max_steps: u64) -> Result<RunOutcome, ExecError> {
         let start_steps = self.steps;
         let result = self.run_to_exit(start_steps.saturating_add(max_steps));
+        self.report_native_block_coverage(true);
         self.top_level_outcome(result)
     }
 
@@ -759,8 +821,179 @@ impl Machine {
         self.try_unobserved_core::<false>(max_count)
     }
 
+    // The common interpreter path only compares the fetched opcode. Keep
+    // exact sequence validation, special-entry scanning, and first-hit
+    // diagnostics out of the hot instruction loop and its register frame.
+    #[cold]
+    #[inline(never)]
+    fn try_audio_dsp_candidate(&mut self, word: u32, budget: u32) -> u32 {
+        let pc = self.cpu.pc;
+        let Some(end) = audio_dsp::span(word).and_then(|bytes| pc.checked_add(bytes as u64)) else {
+            return 0;
+        };
+        let crosses = |target| (pc..end).contains(&target);
+        // Refuse to skip a special entry embedded in this candidate span.
+        // Exact matching also excludes all BL/import hooks.
+        if crosses(EXIT_SENTINEL)
+            || crosses(stub_callbacks::CALLBACK_RETURN)
+            || (pc <= *self.stub_range.end() && *self.stub_range.start() < end)
+            || self
+                .native_block
+                .is_some_and(|(entry, _, _)| crosses(entry))
+        {
+            return 0;
+        }
+        let n = audio_dsp::try_loop(word, &mut self.cpu, &mut self.memory, budget);
+        if n != 0 {
+            let bit = match word {
+                audio_dsp::FIRST_WORD => 1,
+                audio_dsp::PCM_FIRST_WORD => 2,
+                audio_dsp::RMS_FIRST_WORD => 4,
+                _ => 8,
+            };
+            if self.fast_audio_dsp_seen & bit == 0 {
+                self.fast_audio_dsp_seen |= bit;
+                if std::env::var_os("WINEGLASS_RESOURCE_PHASE_TRACE").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+                {
+                    eprintln!(
+                        "[audio-dsp] first verified native {} loop pc={pc:#x}, retired {n} guest instructions",
+                        match bit {
+                            1 => "stereo gain/add",
+                            2 => "PCM conversion",
+                            4 => "RMS envelope",
+                            _ => "peak envelope",
+                        }
+                    );
+                }
+            }
+        }
+        n
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_gc_scan_candidate(&mut self, word: u32, budget: u32) -> u32 {
+        let pc = self.cpu.pc;
+        let Some(end) = gc_scan::span(word).and_then(|bytes| pc.checked_add(bytes as u64)) else {
+            return 0;
+        };
+        let crosses = |target| (pc..end).contains(&target);
+        if crosses(EXIT_SENTINEL)
+            || crosses(stub_callbacks::CALLBACK_RETURN)
+            || (pc <= *self.stub_range.end() && *self.stub_range.start() < end)
+            || self
+                .native_block
+                .is_some_and(|(entry, _, _)| crosses(entry))
+        {
+            return 0;
+        }
+        let n = gc_scan::try_scan(word, &mut self.cpu, &self.memory, budget);
+        if n != 0 {
+            let (bit, name) = match word {
+                gc_scan::BACK_FIRST => (1, "backward pointer rejection"),
+                gc_scan::MASK_FIRST => (2, "bitmap skip"),
+                gc_scan::FRONT_FIRST => (4, "forward pointer rejection"),
+                _ => (8, "single pointer rejection"),
+            };
+            if self.fast_gc_scan_seen & bit == 0 {
+                self.fast_gc_scan_seen |= bit;
+                if std::env::var_os("WINEGLASS_RESOURCE_PHASE_TRACE").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+                {
+                    eprintln!(
+                        "[gc-scan] first verified native {name} loop pc={pc:#x}, retired {n} guest instructions"
+                    );
+                }
+            }
+        }
+        n
+    }
+
+    fn try_leaf_mask_candidate(&mut self, pc: u64, word: u32, budget: u32) -> u32 {
+        if budget < leaf_mask::MIN_STEPS {
+            return 0;
+        }
+        let Some(cache) = self.leaf_mask.as_mut() else {
+            return 0;
+        };
+        let Some(leaf) = cache.probe(pc, word, &self.memory) else {
+            return 0;
+        };
+        let end = pc + leaf_mask::BYTES; // checked by probe
+        let inside = |p: u64| (pc..end).contains(&p);
+        if inside(EXIT_SENTINEL)
+            || inside(stub_callbacks::CALLBACK_RETURN)
+            || (!self.stub_range.is_empty()
+                && *self.stub_range.start() < end
+                && pc <= *self.stub_range.end())
+            || self.native_block.is_some_and(|(entry, _, _)| inside(entry))
+            || self
+                .native_calls
+                .as_ref()
+                .is_some_and(|(sites, _)| sites.iter().copied().any(inside))
+            || self
+                .native_branch_observer
+                .as_ref()
+                .is_some_and(|(edges, _)| edges.iter().any(|&(at, _, _)| inside(at)))
+        {
+            return 0;
+        }
+        let Some(n) = leaf.run(&mut self.cpu, &self.memory, budget) else {
+            return 0;
+        };
+        if cache.calls == 0 {
+            eprintln!("[leaf-mask] first verified A64 mask-test leaf pc={pc:#x}, retired {n} guest instructions");
+        }
+        cache.calls = cache.calls.saturating_add(1);
+        cache.steps = cache.steps.saturating_add(u64::from(n));
+        n
+    }
+
     #[inline(never)]
     fn try_unobserved_core<const WORKER: bool>(
+        &mut self,
+        max_count: u32,
+    ) -> Result<u32, ExecError> {
+        let Some(cache) = self.leaf_mask.as_ref() else {
+            return self.try_unobserved_dispatch::<WORKER, false>(max_count);
+        };
+        let start = self.steps;
+        if start < cache.retry_at {
+            return self.try_unobserved_dispatch::<WORKER, false>(max_count);
+        }
+        let credited = cache.steps;
+        let result = self.try_unobserved_dispatch::<WORKER, true>(max_count);
+        self.leaf_mask
+            .as_mut()
+            .unwrap()
+            .note_window(start, self.steps, credited);
+        result
+    }
+
+    #[inline]
+    fn try_unobserved_dispatch<const WORKER: bool, const LEAF: bool>(
+        &mut self,
+        max_count: u32,
+    ) -> Result<u32, ExecError> {
+        let Some(cache) = self.decoded_blocks.as_ref() else {
+            return self.try_unobserved_selected::<WORKER, false, LEAF>(max_count);
+        };
+        let start = self.steps;
+        if start < cache.retry_at {
+            return self.try_unobserved_selected::<WORKER, false, LEAF>(max_count);
+        }
+        let before = cache.steps;
+        let result = self.try_unobserved_selected::<WORKER, true, LEAF>(max_count);
+        self.decoded_blocks
+            .as_mut()
+            .unwrap()
+            .note_window(start, self.steps, before);
+        result
+    }
+
+    #[inline(never)]
+    fn try_unobserved_selected<const WORKER: bool, const DECODED: bool, const LEAF: bool>(
         &mut self,
         max_count: u32,
     ) -> Result<u32, ExecError> {
@@ -771,6 +1004,7 @@ impl Machine {
         {
             return Ok(0);
         }
+        let mut block_probe = true;
         let mut done = 0;
         while done < max_count {
             let pc = self.cpu.pc;
@@ -781,19 +1015,32 @@ impl Machine {
                 break;
             }
             if let Some((entry, bound, run)) = self.native_block {
-                // Workers never used the main-only native block translator.
-                if WORKER && pc == entry {
-                    break;
-                }
-                if pc == entry && max_count - done >= bound {
-                    if let Some(n) = run(&mut self.cpu, &self.memory) {
-                        assert!(n > 0 && n <= bound);
-                        self.steps += u64::from(n);
-                        done += n;
-                        continue;
+                if pc == entry {
+                    // Workers never used the main-only native block translator.
+                    if WORKER {
+                        if let Some(c) = &mut self.native_block_coverage {
+                            c.worker_skip(entry, bound);
+                        }
+                        break;
+                    }
+                    let remaining = max_count - done;
+                    if remaining >= bound {
+                        let outcome = run(&mut self.cpu, &self.memory);
+                        if let Some(c) = &mut self.native_block_coverage {
+                            c.attempted(entry, bound, outcome);
+                        }
+                        if let Some(n) = outcome {
+                            assert!(n > 0 && n <= bound);
+                            self.steps += u64::from(n);
+                            done += n;
+                            continue;
+                        }
+                    } else if let Some(c) = &mut self.native_block_coverage {
+                        c.budget_skip(entry, bound, remaining);
                     }
                 }
             }
+
             let lr = self.cpu.x[30];
             let word = match self.memory.instruction(pc) {
                 Ok(word) => word,
@@ -805,6 +1052,73 @@ impl Machine {
                     return Err(ExecError::GuestMemoryFault { pc, lr, error });
                 }
             };
+            if LEAF && leaf_mask::first(word) {
+                let n = self.try_leaf_mask_candidate(pc, word, max_count - done);
+                if n != 0 {
+                    self.steps += u64::from(n);
+                    done += n;
+                    continue;
+                }
+            }
+            if DECODED && block_probe {
+                let cache = self.decoded_blocks.as_mut().expect("specialized opt-in");
+                if cache.admits(pc, word, &mut self.memory) {
+                    let res = cache.run(
+                        &mut self.cpu,
+                        &mut self.memory,
+                        &mut self.steps,
+                        max_count - done,
+                        *self.stub_range.start(),
+                        *self.stub_range.end(),
+                        self.native_block.map(|(at, _, _)| at),
+                    );
+                    match res {
+                        Ok(0) => {}
+                        Ok(n) => {
+                            done += n;
+                            continue;
+                        }
+                        Err(error) => {
+                            if let ExecError::GuestMemoryFault { pc, lr, error } = &error {
+                                memory_fault_trace::note(self, *pc, *lr, error);
+                            }
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            // Check the cheap opcode signature before loading the opt-in flag.
+            if matches!(
+                word,
+                audio_dsp::FIRST_WORD
+                    | audio_dsp::PCM_FIRST_WORD
+                    | audio_dsp::RMS_FIRST_WORD
+                    | audio_dsp::PEAK_FIRST_WORD
+            ) && self.fast_audio_dsp
+            {
+                let n = self.try_audio_dsp_candidate(word, max_count - done);
+                if n != 0 {
+                    self.steps += u64::from(n);
+                    done += n;
+                    continue;
+                }
+            }
+
+            if matches!(
+                word,
+                gc_scan::BACK_FIRST
+                    | gc_scan::MASK_FIRST
+                    | gc_scan::FRONT_FIRST
+                    | gc_scan::SINGLE_FIRST
+            ) && self.fast_gc_scan
+            {
+                let n = self.try_gc_scan_candidate(word, max_count - done);
+                if n != 0 {
+                    self.steps += u64::from(n);
+                    done += n;
+                    continue;
+                }
+            }
             // Verified call-site hooks (including exact ASTC replay) still run once
             // in the worker's existing scalar path, with the original register order.
             if WORKER
@@ -816,21 +1130,56 @@ impl Machine {
             {
                 break;
             }
-            // Existing bulk-loop fusions must retain their original bounds.
-            if matches!(word, 0x54ff_ff81 | 0x54ff_ff61) {
-                break;
+            // Only leave the slice for a taken back edge whose first opcode
+            // could start one of the bulk loops. The outer loop still validates
+            // the entire sequence, memory ranges and remaining step budget.
+            if matches!(word, 0x54ff_ff81 | 0x54ff_ff61) && !self.cpu.z {
+                let (offset, mask, expected) = if word == 0x54ff_ff81 {
+                    (16, 0xffc0_03e0, 0xf940_03e0)
+                } else {
+                    (20, 0xffff_fc00, 0x3940_0000)
+                };
+                if self
+                    .memory
+                    .instruction(pc.wrapping_sub(offset))
+                    .is_ok_and(|op| op & mask == expected)
+                {
+                    break;
+                }
             }
             self.steps += 1;
             let next = pc.wrapping_add(4);
             self.cpu.pc = next;
-            if let Err(e) = self.execute(word, pc, next) {
-                return Err(match e {
-                    ExecError::Memory(error) => {
-                        memory_fault_trace::note(self, pc, lr, &error);
-                        ExecError::GuestMemoryFault { pc, lr, error }
+            // Unsigned-offset STR and zero-extending LDR, all GPR widths.
+            // Keep signed loads, prefetch, and uncommon memory paths in execute.
+            if word & 0x3f80_0000 == 0x3900_0000 && next != 0 {
+                let size = word >> 30;
+                let rt = word & 31;
+                let store = word & (1 << 22) == 0;
+                let base = self.cpu.read_sp((word >> 5) & 31);
+                let addr = base.wrapping_add(u64::from((word >> 10) & 4095) << size);
+                if let Some(value) =
+                    self.memory
+                        .try_register_access(addr, size, store, self.cpu.read(rt))
+                {
+                    if !store {
+                        self.cpu.write(rt, value);
                     }
-                    other => other,
-                });
+                    done += 1;
+                    block_probe = false;
+                    continue;
+                }
+            }
+            if !self.execute_simple(word, pc) {
+                if let Err(e) = self.execute_remaining(word, pc, next) {
+                    return Err(match e {
+                        ExecError::Memory(error) => {
+                            memory_fault_trace::note(self, pc, lr, &error);
+                            ExecError::GuestMemoryFault { pc, lr, error }
+                        }
+                        other => other,
+                    });
+                }
             }
             if self.cpu.pc == 0
                 && pc != 0
@@ -846,6 +1195,9 @@ impl Machine {
                         error: MemoryError::Unmapped { addr: 0, len: 4 },
                     }),
                 });
+            }
+            if DECODED {
+                block_probe = self.cpu.pc != next;
             }
             done += 1;
         }
@@ -1388,13 +1740,16 @@ impl Machine {
                     return Err(ExecError::UnsupportedExceptionUnwind {
                         symbol: res.name.clone(),
                         call_site,
-                    })
+                    });
                 }
                 None if self.auto_stub && !res.known => {
                     let count = self.auto_stub_calls.entry(pc).or_default();
                     *count = count.saturating_add(1);
                     if count.is_power_of_two() {
-                        eprintln!("[auto-stub] import {:?} library={:?} caller={call_site:#x} calls={count} result=0", res.name, res.library);
+                        eprintln!(
+                            "[auto-stub] import {:?} library={:?} caller={call_site:#x} calls={count} result=0",
+                            res.name, res.library
+                        );
                     }
                     self.return_empty(call_site);
                     return Ok(None);
@@ -1444,7 +1799,7 @@ impl Machine {
         Ok(None)
     }
 
-    #[inline]
+    #[inline(always)]
     fn add_sub_immediate(&mut self, w: u32) {
         let sf = (w >> 31) & 1;
         let sub = (w >> 30) & 1 == 1;
@@ -1481,8 +1836,206 @@ impl Machine {
         }
     }
 
+    // Branches are frequent enough to avoid entering the full SIMD and
+    // system instruction decoder. Keep hooks on calls and returns intact.
+    #[inline]
+    fn execute_branch(&mut self, w: u32, pc: u64, next: u64) -> bool {
+        // RET / BR / BLR
+        if (w & 0xFFFF_FC1F) == 0xD65F_0000 {
+            let rn = (w >> 5) & 0x1F;
+            self.cpu.pc = if rn == 30 {
+                self.cpu.x[30]
+            } else {
+                self.cpu.read(rn)
+            };
+            self.observe_native_branch(pc, w);
+            return true;
+        }
+        if (w & 0xFFFF_FC1F) == 0xD61F_0000 {
+            let rn = (w >> 5) & 0x1F;
+            self.cpu.pc = self.cpu.read(rn);
+            return true;
+        }
+        if (w & 0xFFFF_FC1F) == 0xD63F_0000 {
+            let rn = (w >> 5) & 0x1F;
+            self.cpu.x[30] = next;
+            self.cpu.pc = self.cpu.read(rn);
+            return true;
+        }
+        // B / BL
+        if (w & 0x7C00_0000) == 0x1400_0000 {
+            let link = (w >> 31) & 1 == 1;
+            let imm = sign_extend((w & 0x03FF_FFFF) as i64, 26) << 2;
+            if link {
+                self.cpu.x[30] = next;
+                if let Some((sites, handler)) = &mut self.native_calls {
+                    if sites.contains(&pc) && handler(pc, &mut self.cpu, &mut self.memory) {
+                        return true;
+                    }
+                }
+            }
+            self.cpu.pc = pc.wrapping_add(imm as u64);
+            if link {
+                self.observe_native_branch(pc, w);
+            }
+            return true;
+        }
+        if w & 0x7c00_0000 == 0x3400_0000 {
+            self.compare_test_branch(w, pc);
+            return true;
+        }
+        false
+    }
+
+    #[inline(always)]
+    fn move_wide(&mut self, w: u32, opc: u32) {
+        let shift = ((w >> 21) & 3) * 16;
+        let imm = u64::from((w >> 5) & 0xffff) << shift;
+        let rd = w & 31;
+        let value = match opc {
+            0 => !imm,
+            2 => imm,
+            3 => (self.cpu.read(rd) & !(0xffffu64 << shift)) | imm,
+            _ => unreachable!("caller declined unsupported MOV-wide op"),
+        };
+        self.cpu.write(
+            rd,
+            if w >> 31 == 0 {
+                value as u32 as u64
+            } else {
+                value
+            },
+        );
+    }
+
+    #[inline(always)]
+    fn add_sub_register(&mut self, w: u32) {
+        let sf = (w >> 31) & 1;
+        let sub = (w >> 30) & 1 == 1;
+        let setflags = (w >> 29) & 1 == 1;
+        let is_ext = ((w >> 21) & 1) == 1;
+        let rm = (w >> 16) & 0x1F;
+        let rn = (w >> 5) & 0x1F;
+        let rd = w & 0x1F;
+        let b_raw = self.cpu.read(rm);
+        let b = if is_ext {
+            // Extended register: option bits 15..13, imm3 bits 12..10.
+            let option = (w >> 13) & 0x7;
+            let imm3 = (w >> 10) & 0x7;
+            let ext = extend_reg(b_raw, option, sf);
+            ext << imm3
+        } else {
+            let shift_ty = (w >> 22) & 0x3;
+            let imm6 = (w >> 10) & 0x3F;
+            shift_val(b_raw, shift_ty, imm6, sf)
+        };
+        let a = if is_ext {
+            self.cpu.read_sp(rn)
+        } else {
+            self.cpu.read(rn)
+        };
+        let r = if sub {
+            a.wrapping_sub(b)
+        } else {
+            a.wrapping_add(b)
+        };
+        if setflags {
+            let width = if sf == 1 { 64 } else { 32 };
+            if sub {
+                self.cpu.set_flags_sub(a, b, r, width);
+            } else {
+                self.cpu.set_flags_add(a, b, r, width);
+            }
+        }
+        let out = if sf == 1 { r } else { (r as u32) as u64 };
+        if is_ext && !setflags {
+            self.cpu.write_sp(rd, out);
+        } else {
+            self.cpu.write(rd, out);
+        }
+    }
+
+    #[inline(always)]
+    fn compare_test_branch(&mut self, w: u32, pc: u64) {
+        let nz = (w >> 24) & 1 != 0;
+        let v = self.cpu.read(w & 31);
+        if w & 0x0200_0000 == 0 {
+            let is_zero = if w >> 31 != 0 { v == 0 } else { v as u32 == 0 };
+            if is_zero != nz {
+                let imm = sign_extend(((w >> 5) & 0x7ffff) as i64, 19) << 2;
+                self.cpu.pc = pc.wrapping_add(imm as u64);
+            }
+        } else {
+            let bit = ((w >> 31) << 5) | ((w >> 19) & 31);
+            if ((v >> bit) & 1 != 0) == nz {
+                let imm = sign_extend(((w >> 5) & 0x3fff) as i64, 14) << 2;
+                self.cpu.pc = pc.wrapping_add(imm as u64);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn execute_simple(&mut self, w: u32, pc: u64) -> bool {
+        // Common loop operations can avoid the general decoder.
+        if w & 0x1f00_0000 == 0x1100_0000 {
+            self.add_sub_immediate(w);
+            return true;
+        }
+        if w & 0xff00_0010 == 0x5400_0000 {
+            if self.cpu.cond(w & 15) {
+                self.cpu.pc =
+                    pc.wrapping_add((sign_extend(((w >> 5) & 0x7ffff) as i64, 19) << 2) as u64);
+            }
+            return true;
+        }
+        if w & 0x7fe0_ffe0 == 0x2a00_03e0 {
+            let value = self.cpu.read((w >> 16) & 31);
+            self.cpu.write(
+                w & 31,
+                if w >> 31 == 0 {
+                    value as u32 as u64
+                } else {
+                    value
+                },
+            );
+            return true;
+        }
+        // Only architecturally allocated encodings enter the additional
+        // narrow route. Preserve the legacy decoder's status/behavior for
+        // reserved words and leave extended-register ADD/SUB to it.
+        if w & 0x1f80_0000 == 0x1280_0000 {
+            let opc = (w >> 29) & 3;
+            if opc != 1 && (w >> 31 != 0 || (w >> 21) & 3 < 2) {
+                self.move_wide(w, opc);
+                return true;
+            }
+        }
+        if w & 0x1f20_0000 == 0x0b00_0000 && (w >> 22) & 3 != 3 && (w >> 31 != 0 || w & 0x8000 == 0)
+        {
+            self.add_sub_register(w);
+            return true;
+        }
+        if w & 0x7c00_0000 == 0x3400_0000 {
+            self.compare_test_branch(w, pc);
+            return true;
+        }
+        false
+    }
+
     #[inline]
     fn execute(&mut self, w: u32, pc: u64, next: u64) -> Result<(), ExecError> {
+        if self.fast_instruction_slice && self.execute_simple(w, pc) {
+            return Ok(());
+        }
+        self.execute_remaining(w, pc, next)
+    }
+
+    #[inline]
+    fn execute_remaining(&mut self, w: u32, pc: u64, next: u64) -> Result<(), ExecError> {
+        if w & 0x3e00_0000 == 0x2c00_0000 {
+            return self.execute_fp_pair(w, pc);
+        }
+
         if w & 0x3e00_0000 == 0x3800_0000 {
             return self.execute_integer_memory(w);
         }
@@ -1496,30 +2049,6 @@ impl Machine {
             return self.execute_fp_memory(w);
         }
         if self.fast_instruction_slice {
-            // Common loop operations can avoid the general decoder.
-            if w & 0x1f00_0000 == 0x1100_0000 {
-                self.add_sub_immediate(w);
-                return Ok(());
-            }
-            if w & 0xff00_0010 == 0x5400_0000 {
-                if self.cpu.cond(w & 15) {
-                    self.cpu.pc =
-                        pc.wrapping_add((sign_extend(((w >> 5) & 0x7ffff) as i64, 19) << 2) as u64);
-                }
-                return Ok(());
-            }
-            if w & 0x7fe0_ffe0 == 0x2a00_03e0 {
-                let value = self.cpu.read((w >> 16) & 31);
-                self.cpu.write(
-                    w & 31,
-                    if w >> 31 == 0 {
-                        value as u32 as u64
-                    } else {
-                        value
-                    },
-                );
-                return Ok(());
-            }
             if w & 0xff80_0000 == 0x1e00_0000 {
                 let rn = ((w >> 5) & 31) as usize;
                 let rm = ((w >> 16) & 31) as usize;
@@ -1561,6 +2090,9 @@ impl Machine {
                 }
             }
         }
+        if w & 0x1c00_0000 == 0x1400_0000 && self.execute_branch(w, pc, next) {
+            return Ok(());
+        }
         use scalar_fp_route::ScalarFpRoute;
         match scalar_fp_route::scalar_fp_route(w) {
             ScalarFpRoute::Scalar => self.execute_fp(w, pc),
@@ -1569,6 +2101,90 @@ impl Machine {
         }
     }
 
+    #[inline]
+    fn try_read_lanes(&mut self, addr: u64, scale: i64) -> Option<(u64, u64)> {
+        if scale == 8 {
+            self.memory.read_array::<16>(addr).ok().map(|bytes| {
+                let packed = u128::from_le_bytes(bytes);
+                (packed as u64, (packed >> 64) as u64)
+            })
+        } else {
+            self.memory.read_array::<8>(addr).ok().map(|bytes| {
+                let packed = u64::from_le_bytes(bytes);
+                (u64::from(packed as u32), packed >> 32)
+            })
+        }
+    }
+    #[inline]
+    fn try_write_lanes(&mut self, addr: u64, scale: i64, v1: u64, v2: u64) -> bool {
+        if scale == 8 {
+            let packed = u128::from(v1) | (u128::from(v2) << 64);
+            self.memory.write_bytes(addr, &packed.to_le_bytes()).is_ok()
+        } else {
+            let packed = u64::from(v1 as u32) | (u64::from(v2 as u32) << 32);
+            self.memory.write_bytes(addr, &packed.to_le_bytes()).is_ok()
+        }
+    }
+
+    fn execute_fp_pair(&mut self, w: u32, pc: u64) -> Result<(), ExecError> {
+        let opc = (w >> 30) & 0x3; // 00=S(4), 01=D(8), 10=Q(16)
+        let mode = (w >> 23) & 0x3;
+        let load = ((w >> 22) & 1) == 1;
+        let imm7 = sign_extend(((w >> 15) & 0x7F) as i64, 7);
+        let rt2 = ((w >> 10) & 0x1F) as usize;
+        let rn = (w >> 5) & 0x1F;
+        let rt = (w & 0x1F) as usize;
+        let scale: i64 = match opc {
+            0b00 => 4,
+            0b01 => 8,
+            0b10 => 16,
+            _ => return Err(ExecError::UnsupportedInstruction { pc, word: w }),
+        };
+        let offset = imm7 * scale;
+        let base = self.cpu.read_sp(rn);
+        let addr = if mode == 0b01 {
+            base
+        } else {
+            base.wrapping_add(offset as u64)
+        };
+        if opc == 0b10 {
+            if load {
+                for (reg, a) in [(rt, addr), (rt2, addr.wrapping_add(16))] {
+                    self.cpu.set_q(reg, self.memory.read_u128(a)?);
+                }
+            } else {
+                for (reg, a) in [(rt, addr), (rt2, addr.wrapping_add(16))] {
+                    let v = self.cpu.get_q(reg);
+                    self.memory.write_bytes(a, &v.to_le_bytes())?;
+                }
+            }
+        } else if load {
+            if let Some((lo, hi)) = self
+                .fast_pair_probe
+                .then(|| self.try_read_lanes(addr, scale))
+                .flatten()
+            {
+                self.cpu.fp[rt] = lo;
+                self.cpu.fp[rt2] = hi;
+            } else {
+                // A split access can fault after the first lane retires.
+                self.cpu.fp[rt] = self.read_pair(addr, scale)?;
+                self.cpu.fp[rt2] = self.read_pair(addr.wrapping_add(scale as u64), scale)?;
+            }
+        } else {
+            let (lo, hi) = (self.cpu.fp[rt], self.cpu.fp[rt2]);
+            if !self.fast_pair_probe || !self.try_write_lanes(addr, scale, lo, hi) {
+                self.write_pair(addr, scale, lo)?;
+                self.write_pair(addr.wrapping_add(scale as u64), scale, hi)?;
+            }
+        }
+        if mode == 0b01 {
+            self.cpu.write_sp(rn, base.wrapping_add(offset as u64));
+        } else if mode == 0b11 {
+            self.cpu.write_sp(rn, addr);
+        }
+        Ok(())
+    }
     fn execute_integer_pair(&mut self, w: u32) -> Result<(), ExecError> {
         let opc = (w >> 30) & 0x3; // 00 = 32-bit, 10 = 64-bit
         let mode = (w >> 23) & 0x3; // 01 post, 11 pre, 00 offset (bit24..23)
@@ -1594,17 +2210,7 @@ impl Machine {
             // Only a fully validated combined read may skip the scalar pair.
             // Otherwise retain exact fault address/width and ordered behavior.
             let combined = if self.fast_pair_probe && matches!(opc, 0 | 2) {
-                if scale == 8 {
-                    self.memory.read_array::<16>(addr).ok().map(|bytes| {
-                        let packed = u128::from_le_bytes(bytes);
-                        (packed as u64, (packed >> 64) as u64)
-                    })
-                } else {
-                    self.memory.read_array::<8>(addr).ok().map(|bytes| {
-                        let packed = u64::from_le_bytes(bytes);
-                        (u64::from(packed as u32), packed >> 32)
-                    })
-                }
+                self.try_read_lanes(addr, scale)
             } else {
                 None
             };
@@ -1626,13 +2232,7 @@ impl Machine {
             let v1 = self.cpu.read(rt);
             let v2 = self.cpu.read(rt2);
             let combined = if self.fast_pair_probe && matches!(opc, 0 | 2) {
-                if scale == 8 {
-                    let packed = u128::from(v1) | (u128::from(v2) << 64);
-                    self.memory.write_bytes(addr, &packed.to_le_bytes()).is_ok()
-                } else {
-                    let packed = u64::from(v1 as u32) | (u64::from(v2 as u32) << 32);
-                    self.memory.write_bytes(addr, &packed.to_le_bytes()).is_ok()
-                }
+                self.try_write_lanes(addr, scale, v1, v2)
             } else {
                 false
             };
@@ -1778,7 +2378,16 @@ impl Machine {
         }
     }
 
-    fn execute_legacy(&mut self, w: u32, pc: u64, next: u64) -> Result<(), ExecError> {
+    #[inline]
+    fn observe_native_branch(&mut self, pc: u64, word: u32) {
+        if let Some((edges, observer)) = &mut self.native_branch_observer {
+            if edges.contains(&(pc, word, self.cpu.pc)) && self.threads.on_main_thread() {
+                observer(pc, &self.cpu, &mut self.memory);
+            }
+        }
+    }
+
+    fn execute_legacy(&mut self, w: u32, pc: u64, _next: u64) -> Result<(), ExecError> {
         // YIELD and SEVL are hints on this non-blocking scheduler. Guest threads already rotate on bounded slices.
         if matches!(w, 0xd503_201f | 0xd503_203f | 0xd503_20bf) {
             return Ok(());
@@ -1804,73 +2413,10 @@ impl Machine {
             }
             return Ok(());
         }
-        // RET / BR / BLR
-        if (w & 0xFFFF_FC1F) == 0xD65F_0000 {
-            let rn = (w >> 5) & 0x1F;
-            self.cpu.pc = if rn == 30 {
-                self.cpu.x[30]
-            } else {
-                self.cpu.read(rn)
-            };
-            return Ok(());
-        }
-        if (w & 0xFFFF_FC1F) == 0xD61F_0000 {
-            let rn = (w >> 5) & 0x1F;
-            self.cpu.pc = self.cpu.read(rn);
-            return Ok(());
-        }
-        if (w & 0xFFFF_FC1F) == 0xD63F_0000 {
-            let rn = (w >> 5) & 0x1F;
-            self.cpu.x[30] = next;
-            self.cpu.pc = self.cpu.read(rn);
-            return Ok(());
-        }
-        // B / BL
-        if (w & 0x7C00_0000) == 0x1400_0000 {
-            let link = (w >> 31) & 1 == 1;
-            let imm = sign_extend((w & 0x03FF_FFFF) as i64, 26) << 2;
-            if link {
-                self.cpu.x[30] = next;
-                if let Some((sites, handler)) = &mut self.native_calls {
-                    if sites.contains(&pc) && handler(pc, &mut self.cpu, &mut self.memory) {
-                        return Ok(());
-                    }
-                }
-            }
-            self.cpu.pc = pc.wrapping_add(imm as u64);
-            return Ok(());
-        }
         // B.cond
         if (w & 0xFF00_0010) == 0x5400_0000 {
             let imm = sign_extend(((w >> 5) & 0x7_FFFF) as i64, 19) << 2;
             if self.cpu.cond(w & 0xF) {
-                self.cpu.pc = pc.wrapping_add(imm as u64);
-            }
-            return Ok(());
-        }
-        // CBZ / CBNZ
-        if (w & 0x7E00_0000) == 0x3400_0000 {
-            let sf = (w >> 31) & 1;
-            let nz = (w >> 24) & 1 == 1;
-            let rt = w & 0x1F;
-            let v = self.cpu.read(rt);
-            let is_zero = if sf == 1 { v == 0 } else { (v as u32) == 0 };
-            if is_zero != nz {
-                let imm = sign_extend(((w >> 5) & 0x7_FFFF) as i64, 19) << 2;
-                self.cpu.pc = pc.wrapping_add(imm as u64);
-            }
-            return Ok(());
-        }
-        // TBZ / TBNZ
-        if (w & 0x7E00_0000) == 0x3600_0000 {
-            let b5 = (w >> 31) & 1;
-            let nz = (w >> 24) & 1 == 1;
-            let b40 = (w >> 19) & 0x1F;
-            let bit = (b5 << 5) | b40;
-            let imm = sign_extend(((w >> 5) & 0x3FFF) as i64, 14) << 2;
-            let rt = w & 0x1F;
-            let set = ((self.cpu.read(rt) >> bit) & 1) == 1;
-            if set == nz {
                 self.cpu.pc = pc.wrapping_add(imm as u64);
             }
             return Ok(());
@@ -1890,20 +2436,10 @@ impl Machine {
         // MOV wide: MOVN/MOVZ/MOVK (bits 28..23 = 100101)
         if ((w >> 23) & 0x3F) == 0b100_101 {
             let opc = (w >> 29) & 0x3;
-            let hw = ((w >> 21) & 0x3) as u32;
-            let imm16 = ((w >> 5) & 0xFFFF) as u64;
-            let rd = w & 0x1F;
-            let sf = (w >> 31) & 1;
-            let shift = hw * 16;
-            let cur = self.cpu.read(rd);
-            let val = match opc {
-                0b00 => !(imm16 << shift),                                // MOVN
-                0b10 => imm16 << shift,                                   // MOVZ
-                0b11 => (cur & !(0xFFFFu64 << shift)) | (imm16 << shift), // MOVK
-                _ => return Err(ExecError::UnsupportedInstruction { pc, word: w }),
-            };
-            self.cpu
-                .write(rd, if sf == 1 { val } else { (val as u32) as u64 });
+            if opc == 1 {
+                return Err(ExecError::UnsupportedInstruction { pc, word: w });
+            }
+            self.move_wide(w, opc);
             return Ok(());
         }
         if w & 0x1f00_0000 == 0x1100_0000 {
@@ -1912,49 +2448,7 @@ impl Machine {
         }
         // ADD/SUB shifted or extended register (bits 28..24 = 01011)
         if ((w >> 24) & 0x1F) == 0x0B {
-            let sf = (w >> 31) & 1;
-            let sub = (w >> 30) & 1 == 1;
-            let setflags = (w >> 29) & 1 == 1;
-            let is_ext = ((w >> 21) & 1) == 1;
-            let rm = (w >> 16) & 0x1F;
-            let rn = (w >> 5) & 0x1F;
-            let rd = w & 0x1F;
-            let b_raw = self.cpu.read(rm);
-            let b = if is_ext {
-                // Extended register: option bits 15..13, imm3 bits 12..10.
-                let option = (w >> 13) & 0x7;
-                let imm3 = (w >> 10) & 0x7;
-                let ext = extend_reg(b_raw, option, sf);
-                ext << imm3
-            } else {
-                let shift_ty = (w >> 22) & 0x3;
-                let imm6 = (w >> 10) & 0x3F;
-                shift_val(b_raw, shift_ty, imm6, sf)
-            };
-            let a = if is_ext {
-                self.cpu.read_sp(rn)
-            } else {
-                self.cpu.read(rn)
-            };
-            let r = if sub {
-                a.wrapping_sub(b)
-            } else {
-                a.wrapping_add(b)
-            };
-            if setflags {
-                let width = if sf == 1 { 64 } else { 32 };
-                if sub {
-                    self.cpu.set_flags_sub(a, b, r, width);
-                } else {
-                    self.cpu.set_flags_add(a, b, r, width);
-                }
-            }
-            let out = if sf == 1 { r } else { (r as u32) as u64 };
-            if is_ext && !setflags {
-                self.cpu.write_sp(rd, out);
-            } else {
-                self.cpu.write(rd, out);
-            }
+            self.add_sub_register(w);
             return Ok(());
         }
         // Logical shifted register: AND/ORR/EOR/ANDS (+ BIC/ORN/EON via bit21)
@@ -2431,55 +2925,6 @@ impl Machine {
         }
         if w & 0x3e00_0000 == 0x3c00_0000 {
             return self.execute_fp_memory(w);
-        }
-        // LDP / STP FP/SIMD (S/D pairs): bits 29..25 = 10110
-        if ((w >> 25) & 0x1F) == 0b10110 {
-            let opc = (w >> 30) & 0x3; // 00=S(4), 01=D(8), 10=Q(16)
-            let mode = (w >> 23) & 0x3;
-            let load = ((w >> 22) & 1) == 1;
-            let imm7 = sign_extend(((w >> 15) & 0x7F) as i64, 7);
-            let rt2 = ((w >> 10) & 0x1F) as usize;
-            let rn = (w >> 5) & 0x1F;
-            let rt = (w & 0x1F) as usize;
-            let scale: i64 = match opc {
-                0b00 => 4,
-                0b01 => 8,
-                0b10 => 16,
-                _ => return Err(ExecError::UnsupportedInstruction { pc, word: w }),
-            };
-            let offset = imm7 * scale;
-            let base = self.cpu.read_sp(rn);
-            let addr = if mode == 0b01 {
-                base
-            } else {
-                base.wrapping_add(offset as u64)
-            };
-            if opc == 0b10 {
-                if load {
-                    for (reg, a) in [(rt, addr), (rt2, addr.wrapping_add(16))] {
-                        self.cpu.set_q(reg, self.memory.read_u128(a)?);
-                    }
-                } else {
-                    for (reg, a) in [(rt, addr), (rt2, addr.wrapping_add(16))] {
-                        let v = self.cpu.get_q(reg);
-                        self.memory.write_bytes(a, &v.to_le_bytes())?;
-                    }
-                }
-            } else if load {
-                self.cpu.fp[rt] = self.read_pair(addr, scale)?;
-                self.cpu.fp[rt2] = self.read_pair(addr.wrapping_add(scale as u64), scale)?;
-            } else {
-                let v1 = self.cpu.fp[rt];
-                let v2 = self.cpu.fp[rt2];
-                self.write_pair(addr, scale, v1)?;
-                self.write_pair(addr.wrapping_add(scale as u64), scale, v2)?;
-            }
-            if mode == 0b01 {
-                self.cpu.write_sp(rn, base.wrapping_add(offset as u64));
-            } else if mode == 0b11 {
-                self.cpu.write_sp(rn, addr);
-            }
-            return Ok(());
         }
         if let Some(result) = self.vector_replicate(w) {
             return result;
@@ -4890,5 +5335,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod simple_dispatch_tests;
 #[cfg(test)]
 mod slice_dispatch_tests;

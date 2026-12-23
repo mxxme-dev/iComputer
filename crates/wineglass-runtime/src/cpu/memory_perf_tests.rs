@@ -243,7 +243,7 @@ fn branch_fixture(callee: u64) -> Machine {
 
 #[test]
 fn same_set_guest_branch_return_observes_rewritten_callee() {
-    let callee = CODE + 32 * 0x1000;
+    let callee = CODE + crate::memory::CODE_ALIAS_STRIDE;
     let mut m = branch_fixture(callee);
     let run = |m: &mut Machine| m.call_guest_callback(CODE, &[0, 3, 0x4000], &[], 40);
     assert_eq!(run(&mut m), Ok(3));
@@ -259,8 +259,11 @@ fn code_cache_branch_microbenchmark() {
     const REPETITIONS: u64 = 120_000;
     const GUEST_STEPS: u64 = 11 * REPETITIONS + 3;
     for (kind, callee) in [
-        ("same_set", CODE + 32 * 0x1000),
-        ("different_set", CODE + 33 * 0x1000),
+        ("same_set", CODE + crate::memory::CODE_ALIAS_STRIDE),
+        (
+            "different_set",
+            CODE + crate::memory::CODE_ALIAS_STRIDE + 0x1000,
+        ),
     ] {
         let mut m = branch_fixture(callee);
         let mut samples = Vec::new();

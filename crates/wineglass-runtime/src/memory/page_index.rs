@@ -44,6 +44,15 @@ impl PageIndex {
     }
 
     #[inline]
+    pub(super) fn resident_mut(&mut self, base: u64) -> Option<&mut Page> {
+        if base >= DENSE_END {
+            return None;
+        }
+        let (i, j) = Self::indices(base);
+        self.dense.as_mut()?.get_mut(i)?.as_mut()?.pages[j].as_mut()
+    }
+
+    #[inline]
     pub(super) fn get_or_alloc(&mut self, base: u64) -> &mut Page {
         if base < DENSE_END {
             let (i, j) = Self::indices(base);

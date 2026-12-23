@@ -193,3 +193,90 @@ fn worker_slice_observers_stay_on_scalar_path() {
     assert_eq!(m.try_unobserved_core::<true>(12).unwrap(), 0);
     assert_eq!((m.steps, m.cpu.pc), (0, ENTRY));
 }
+
+#[test]
+fn stereo_audio_fusion_preserves_two_real_worker_quanta() {
+    let mut words = super::super::audio_dsp::stereo_words().to_vec();
+    words.push(0xd65f_03c0); // RET
+    const SRC: u64 = 0x3000;
+    const DST: u64 = 0x6000;
+    let mut a = build(false, &words, None);
+    let mut b = build(true, &words, None);
+    for m in [&mut a, &mut b] {
+        m.memory.map_region(SRC, 0x1000);
+        m.memory.map_region(DST, 0x1000);
+        for i in 0..64 * 8 {
+            let f = i as f32 * -0.003;
+            m.memory.write_u32(SRC + 4 * i, f.to_bits()).unwrap();
+            m.memory.write_u32(DST + 4 * i, 1.0f32.to_bits()).unwrap();
+        }
+        let id = spawn(m, 0x1100, 0);
+        let c = m
+            .threads
+            .workers
+            .get_mut(&id)
+            .unwrap()
+            .cpu
+            .as_mut()
+            .unwrap();
+        c.x[8] = 60;
+        c.x[19] = SRC;
+        c.x[20] = DST;
+        c.fp[0] = 0.125f32.to_bits() as u64;
+        c.fp[2] = (-0.25f32).to_bits() as u64;
+        c.fp_hi[3] = 0xdead_beef;
+    }
+    a.fast_audio_dsp = false;
+    b.fast_audio_dsp = true;
+    for q in 0..2 {
+        a.pump_pthreads().unwrap();
+        b.pump_pthreads().unwrap();
+        eq_state(&a, &b);
+        assert_eq!(
+            a.memory.read_bytes(DST, 60 * 32),
+            b.memory.read_bytes(DST, 60 * 32)
+        );
+        if q == 0 {
+            assert_eq!(a.steps, 2048);
+        }
+    }
+}
+
+#[test]
+fn gc_scan_fusion_preserves_two_real_worker_quanta() {
+    let words = super::super::gc_scan::back_words();
+    const SRC: u64 = 0x3000;
+    let mut a = build(false, &words, None);
+    let mut b = build(true, &words, None);
+    for m in [&mut a, &mut b] {
+        m.memory.map_region(0xf00, 0x100);
+        m.memory.write_u32(ENTRY - 0xac, 0xd65f03c0).unwrap();
+        m.memory.map_region(SRC, 0x1000);
+        for i in 0..400 {
+            m.memory.write_u64(SRC + 8 * i, 0).unwrap();
+        }
+        let id = spawn(m, 0x1100, 0);
+        let c = m
+            .threads
+            .workers
+            .get_mut(&id)
+            .unwrap()
+            .cpu
+            .as_mut()
+            .unwrap();
+        c.x[19] = SRC + 16 * 180;
+        c.x[21] = SRC;
+        c.x[24] = 0x200000;
+        c.x[25] = 0x100000;
+    }
+    a.fast_gc_scan = false;
+    b.fast_gc_scan = true;
+    for q in 0..2 {
+        a.pump_pthreads().unwrap();
+        b.pump_pthreads().unwrap();
+        eq_state(&a, &b);
+        if q == 0 {
+            assert_eq!(a.steps, 2048);
+        }
+    }
+}
