@@ -59,3 +59,24 @@ Set only the flags needed for the next run. These are diagnostics, not performan
 The resource trace records counts, bytes, and elapsed time, not asset names or contents in its new summary lines. Timing caps mean that only the stated number of calls were measured. A hot guest address is a sampling result, not a full call trace. Debug logs can still contain private data outside these summaries.
 
 For a reproducible report, note the build, host/GPU, app version, guest display scale, and whether the slowdown is at startup, first level entry, first death/restart, or during sustained play. Compare equivalent actions and settings. Do not present synthetic benchmark speedups as whole-game improvements.
+
+## Jetpack Joyride offline compatibility
+
+The 1.104.1 ARM64 app was tested with a locally supplied, unencrypted IPA on Windows. The original world and player rendered; scripted touch input reached 27 m. The 390-tick headless workload took 110.3 seconds after optimization versus 158.7 seconds before it. This is a startup-plus-gameplay workload, not an FPS benchmark. The largest startup callback is still about 33 seconds.
+
+For a source-built runtime, use your own trusted IPA and the following PowerShell launch configuration (no game files are supplied):
+
+```powershell
+$env:WINEGLASS_OFFLINE = "1"
+$env:WINEGLASS_LOCAL_KEYCHAIN = "1"
+$env:WINEGLASS_FAST_INSTRUCTION_SLICE = "1"
+$env:WINEGLASS_FAST_PAIR_PROBE = "1"
+$env:WINEGLASS_FAST_SCALAR_FP_MEMORY = "1"
+$env:WINEGLASS_FAST_STRING_PATHS = "1"
+$env:WINEGLASS_FAST_WORKER_SLICE = "1"
+$env:WINEGLASS_FAST_BIT_REVERSE = "1"
+$env:WINEGLASS_LIVE_DISPLAY_TIMEOUT_MS = "60000"
+& .\target\release\wineglass.exe run "path\to\your.ipa"
+```
+
+The local keychain is volatile and guest-only; offline networking reports failures rather than inventing successful requests. No account login, cloud save, purchasing, or online content is verified. The live watchdog is bounded; a long callback may appear frozen during startup. The experimental generation-stamped decoded-block cache remains opt-in (`WINEGLASS_FAST_DECODED_BLOCKS=1` and `WINEGLASS_FAST_DECODED_GENERATIONS=1`); game-level performance of that mode is not verified.

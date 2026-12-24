@@ -82,6 +82,7 @@ Framework coverage is expanding through a large wiring pass. Many Foundation, UI
 | :--- | :---: | :--- |
 | [StandardCalculator](https://github.com/everettjf/copyapp) | `Working` | Independently built unsigned ARM64 Release bundle opens, accepts keypad input, and performs calculator operations. *(Not Apple's Calculator binary.)* |
 | Geometry Dash 2.208 | `Playable` | Menu and local gameplay run on desktop and Android. Touch and audio work in tested runs. Startup is slow, performance hitches, audio underruns, and online levels are not yet proven fixed on device. |
+| Jetpack Joyride 1.104.1 | `Playable offline (experimental)` | Windows native window reached the title screen; headless gameplay rendered the world and player and reached 27 m. Long startup pauses remain. See [performance notes](docs/PERFORMANCE.md#jetpack-joyride-offline-compatibility). |
 | Minecraft 1.26.52 | `Blocked` | Blocked by the current 512 MiB in-memory bundle limit. Needs streaming bundle loading. |
 | Hotline Miami 0.6.0 | `Blocked` | Exits without creating a key `UIWindow`. Needs deeper UIKit lifecycle work. |
 | Terraria 1.4.5.6 | `Blocked` | Blocked by unsupported embedded dynamic libraries, including `UnityFramework`. |
