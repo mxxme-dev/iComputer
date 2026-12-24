@@ -38,6 +38,7 @@ pub(super) struct MeshTexture {
 
 #[derive(Clone, Debug)]
 pub(super) struct MeshPlan {
+    pub(super) deform: Option<DeformPlan>,
     pub(super) position: usize,
     pub(super) layout: PositionLayout,
     pub(super) color: MeshColor,
@@ -46,6 +47,320 @@ pub(super) struct MeshPlan {
     pub(super) matrix_tail: Vec<String>,
     pub(super) locations: HashMap<String, usize>,
 }
+#[derive(Clone, Debug)]
+pub(super) enum DeformPlan {
+    Extrude {
+        bottom: String,
+        upper: bool,
+        shade: bool,
+    },
+    Ribbon {
+        height: String,
+        scale: String,
+        width: String,
+        black: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum DeformDraw {
+    Extrude {
+        bottom: f32,
+        upper: bool,
+        shade: bool,
+    },
+    Ribbon {
+        height: f32,
+        scale: f32,
+        width: f32,
+        black: bool,
+    },
+}
+
+impl DeformDraw {
+    // Deformation and UV interpolation are evaluated from the actual
+    // attribute and uniforms. Nonlinear fragment lighting is currently
+    // approximated by per-vertex modulation in the retained RGBA pipeline.
+    pub(super) fn vertex(self, p: [f32; 4], uv: [f32; 2]) -> ([f32; 4], [f32; 2], [f32; 4]) {
+        match self {
+            Self::Extrude {
+                bottom,
+                upper,
+                shade,
+            } => {
+                let d = (p[1] - bottom) * p[2];
+                let d = if upper { d.min(0.) } else { d.max(0.) };
+                let z = (d / 20.).abs();
+                let light = if !shade {
+                    1.
+                } else if upper {
+                    (1.75 - z * 0.5).max(0.75)
+                } else {
+                    (0.7 + (z * 12.).clamp(0., 1.) * 0.4) * (1.6 - z * 0.7)
+                };
+                (
+                    [p[0], p[1] - d, 0., 1.],
+                    [uv[0], uv[1] - d / 10.],
+                    [light; 4],
+                )
+            }
+            Self::Ribbon {
+                height,
+                scale,
+                width,
+                black,
+            } => {
+                let d = 0.4 * scale + p[2] * (-0.7 * scale - 0.4 * scale);
+                (
+                    [p[0], p[1] + d + height, 0., 1.],
+                    [uv[0] * width / scale, p[2]],
+                    if black { [0., 0., 0., 1.] } else { [1.; 4] },
+                )
+            }
+        }
+    }
+}
+
+// Bounded lowering for a common textured height-field extrusion and
+// an interpolated ribbon. Match complete expressions, not app identity.
+fn lower_deform(v: &str, f: &str, bindings: &HashMap<u32, String>) -> Option<MeshPlan> {
+    let v = active_es100(v)?;
+    let f = active_es100(f)?;
+    let mut vt = tokens(&v);
+    let ft = tokens(&f);
+    let main = vt
+        .windows(5)
+        .position(|w| w == ["void", "main", "(", ")", "{"])?;
+    let helper = vt[..main]
+        .iter()
+        .rposition(|t| *t == "float")
+        .and_then(|_| {
+            vt[..main]
+                .windows(3)
+                .rposition(|w| w[0] == "float" && w[2] == "(")
+        });
+    let interpolation = if let Some(i) = helper {
+        let h = &vt[i..main];
+        let ["float", fun, "(", "float", t, ",", "float", a, ",", "float", b, ")", "{", "return", r1, "+", r2, "*", "(", r3, "-", r4, ")", ";", "}"] =
+            h
+        else {
+            return None;
+        };
+        if r1 != a || r2 != t || r3 != b || r4 != a {
+            return None;
+        }
+        let fun = *fun;
+        vt.drain(i..main);
+        Some(fun)
+    } else {
+        None
+    };
+    // Parse float locals with the same statement grammar as assignments,
+    // preserving their declarations separately from actual output writes.
+    let parse_local = |t: &mut Vec<&str>| {
+        let start = t
+            .windows(5)
+            .position(|w| w == ["void", "main", "(", ")", "{"])?
+            + 5;
+        let mut i = start;
+        while i < t.len() && t[i] != "}" {
+            if t[i] == "float" && t.get(i + 2) == Some(&"=") {
+                t.remove(i);
+            }
+            i += t[i..].iter().position(|v| *v == ";")? + 1;
+        }
+        Some(())
+    };
+    parse_local(&mut vt)?;
+    let mut ft = ft;
+    parse_local(&mut ft)?;
+    let vs = parse(&vt)?;
+    let fs = parse(&ft)?;
+    let [matrix, "*", "vec4", "(", px, ",", py, op, local, rest @ ..] =
+        vs.assignments.get("gl_Position")?.as_slice()
+    else {
+        return None;
+    };
+    if vs.uniforms.get(matrix) != Some(&"mat4") {
+        return None;
+    }
+    let p = px.strip_suffix(".x")?;
+    if py.strip_suffix(".y") != Some(p) || vs.attrs.get(p) != Some(&"vec4") {
+        return None;
+    }
+    let posy = format!("{p}.y");
+    let posz = format!("{p}.z");
+    let fx = fs.assignments.get("gl_FragColor")?;
+    let ["texture2D", "(", sampler, ",", coord, ")", tail @ ..] = fx.as_slice() else {
+        return None;
+    };
+    if fs.uniforms.get(sampler) != Some(&"sampler2D")
+        || fs.vary.get(coord) != Some(&"vec2")
+        || vs.vary.get(coord) != Some(&"vec2")
+    {
+        return None;
+    }
+    let vx = format!("{coord}.x");
+    let vy = format!("{coord}.y");
+    let ux = vs.assignments.get(vx.as_str())?;
+    let uy = vs.assignments.get(vy.as_str())?;
+    let u = ux.first()?.strip_suffix(".x")?;
+    if vs.attrs.get(u) != Some(&"vec2") {
+        return None;
+    }
+    let texy = format!("{u}.y");
+    let scalar = vs.assignments.get(local)?;
+    let (deform, color) = if *op == "-" && rest == [",", "0.0", ",", "1.0", ")"] {
+        let [clamp, "(", "(", y, "-", bottom, ")", "*", z, ",", "0.0", ")"] = scalar.as_slice()
+        else {
+            return None;
+        };
+        if !matches!(*clamp, "max" | "min")
+            || *y != posy
+            || *z != posz
+            || vs.uniforms.get(bottom) != Some(&"float")
+            || ux.len() != 1
+            || uy.as_slice() != [texy.as_str(), "-", local, "/", "10.0"]
+        {
+            return None;
+        }
+        let upper = *clamp == "min";
+        let mut shade = false;
+        let mut depth_name = None;
+        let mut color = MeshColor::White;
+        if !tail.is_empty() {
+            if upper {
+                let ["*", "max", "(", "1.75", "-", depth, "*", "0.5", ",", "0.75", ")"] = tail
+                else {
+                    return None;
+                };
+                if vs.assignments.get(depth)?.as_slice() != ["abs", "(", local, "/", "20.0", ")"]
+                    || vs.vary.get(depth) != Some(&"float")
+                    || fs.vary.get(depth) != Some(&"float")
+                {
+                    return None;
+                }
+                depth_name = Some(*depth);
+                if fs.assignments.len() != 1 {
+                    return None;
+                }
+            } else {
+                let ["*", mul, extra @ ..] = tail else {
+                    return None;
+                };
+                let ["(", "0.7", "+", "clamp", "(", depth, "*", "12.0", ",", "0.0", ",", "1.0", ")", "*", "0.4", ")", "*", "(", "1.6", "-", depth2, "*", "0.7", ")"] =
+                    fs.assignments.get(mul)?.as_slice()
+                else {
+                    return None;
+                };
+                if depth != depth2
+                    || vs.assignments.get(depth)?.as_slice() != [local, "/", "20.0"]
+                    || fs.assignments.len() != 2
+                    || vs.vary.get(depth) != Some(&"float")
+                    || fs.vary.get(depth) != Some(&"float")
+                {
+                    return None;
+                }
+                depth_name = Some(*depth);
+                if let ["*", name] = extra {
+                    if fs.uniforms.get(name) != Some(&"vec4") {
+                        return None;
+                    }
+                    color = MeshColor::Uniform((*name).into());
+                } else if !extra.is_empty() {
+                    return None;
+                }
+            }
+            shade = true;
+        } else if fs.assignments.len() != 1 {
+            return None;
+        }
+        if shade && vs.assignments.len() != 5 {
+            return None;
+        }
+        if !shade && vs.assignments.len() != 4 {
+            return None;
+        }
+        if shade && depth_name.is_none() {
+            return None;
+        }
+        (
+            DeformPlan::Extrude {
+                bottom: (*bottom).into(),
+                upper,
+                shade,
+            },
+            color,
+        )
+    } else if *op == "+" {
+        let ["+", height, ",", "0.0", ",", "1.0", ")"] = rest else {
+            return None;
+        };
+        let [fun, "(", z, ",", "0.4", "*", scale, ",", "-", "0.7", "*", scale2, ")"] =
+            scalar.as_slice()
+        else {
+            return None;
+        };
+        if Some(*fun) != interpolation
+            || *z != posz
+            || scale != scale2
+            || vs.uniforms.get(height) != Some(&"float")
+            || vs.uniforms.get(scale) != Some(&"float")
+        {
+            return None;
+        }
+        let [_, "*", width, "/", scale3] = ux.as_slice() else {
+            return None;
+        };
+        if scale3 != scale
+            || vs.uniforms.get(width) != Some(&"float")
+            || uy.as_slice() != [posz.as_str()]
+            || !tail.is_empty()
+        {
+            return None;
+        }
+        let black = fs.assignments.len() == 4
+            && (0..3).all(|i| {
+                fs.assignments
+                    .get(format!("gl_FragColor[{i}]").as_str())
+                    .is_some_and(|rhs| rhs.as_slice() == ["0.0"])
+            });
+        // Plain textured ribbon is exact; unrecognized fragment operations
+        // are refused (including array-component writes not in the parser).
+        if (fs.assignments.len() != 1 && !black) || vs.assignments.len() != 4 {
+            return None;
+        }
+        (
+            DeformPlan::Ribbon {
+                height: (*height).into(),
+                scale: (*scale).into(),
+                width: (*width).into(),
+                black,
+            },
+            MeshColor::White,
+        )
+    } else {
+        return None;
+    };
+    let locations = attribute_locations(&vs, bindings, [Some(p), None, Some(u)]).ok()?;
+    Some(MeshPlan {
+        deform: Some(deform),
+        position: *locations.get(p)?,
+        layout: PositionLayout::Vec4,
+        color,
+        texture: Some(MeshTexture {
+            uv: *locations.get(u)?,
+            sampler: (*sampler).into(),
+        }),
+        matrix: Some((*matrix).into()),
+        matrix_tail: vec![],
+        locations: locations
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect(),
+    })
+}
+
 fn active_es100(mut s: &str) -> Option<String> {
     if !s.is_ascii() {
         return None;
@@ -233,6 +548,9 @@ pub(super) fn lower(
     fragment: &str,
     attrs: &HashMap<u32, String>,
 ) -> Result<MeshPlan, &'static str> {
+    if let Some(plan) = lower_deform(vertex, fragment, attrs) {
+        return Ok(plan);
+    }
     let vs = active_es100(vertex).ok_or("unsupported vertex preprocessing")?;
     let fs = active_es100(fragment).ok_or("unsupported fragment preprocessing")?;
     let vs = parse(&tokens(&vs)).ok_or("unsupported vertex shader statements or declarations")?;
@@ -457,6 +775,7 @@ pub(super) fn lower(
         Some(VaryingInput::Uniform(name)) => MeshColor::Uniform(name.into()),
     };
     Ok(MeshPlan {
+        deform: None,
         position: location(position)?,
         layout,
         color,
@@ -473,6 +792,37 @@ pub(super) fn lower(
 mod tests {
     use super::*;
 
+    #[test]
+    fn heightfield_extrusion_and_ribbon_plan() {
+        let v="attribute vec4 p; attribute vec2 t; uniform mat4 m; uniform float floorY; varying vec2 uv; varying float depth; void main(){ float dy=max((p.y-floorY)*p.z,0.0); gl_Position=m*vec4(p.x,p.y-dy,0.0,1.0); uv.x=t.x; uv.y=t.y-dy/10.0; depth=dy/20.0; }";
+        let f="varying vec2 uv; varying float depth; uniform sampler2D tex; void main(){ float light=(0.7+clamp(depth*12.0,0.0,1.0)*0.4)*(1.6-depth*0.7); gl_FragColor=texture2D(tex,uv)*light; }";
+        let plan = lower(v, f, &HashMap::new()).unwrap();
+        assert!(matches!(
+            plan.deform,
+            Some(DeformPlan::Extrude { shade: true, .. })
+        ));
+        let (p, uv, _) = DeformDraw::Extrude {
+            bottom: 2.,
+            upper: false,
+            shade: true,
+        }
+        .vertex([5., 12., 1., 1.], [0.2, 0.5]);
+        assert_eq!(p, [5., 2., 0., 1.]);
+        assert_eq!(uv, [0.2, -0.5]);
+        let v2="attribute vec4 p; attribute vec2 t; uniform mat4 m; uniform float h; uniform float s; uniform float w; varying vec2 uv; float lerp(float k,float a,float b){return a+k*(b-a);} void main(){float dy=lerp(p.z,0.4*s,-0.7*s); gl_Position=m*vec4(p.x,p.y+dy+h,0.0,1.0); uv.x=t.x*w/s; uv.y=p.z;}";
+        let f2 =
+            "varying vec2 uv; uniform sampler2D tex; void main(){gl_FragColor=texture2D(tex,uv);}";
+        assert!(matches!(
+            lower(v2, f2, &HashMap::new()).unwrap().deform,
+            Some(DeformPlan::Ribbon { .. })
+        ));
+        assert!(lower(
+            &v.replace("depth=dy/20.0;", "depth=dy/20.0; gl_PointSize=3.0;"),
+            f,
+            &HashMap::new()
+        )
+        .is_err());
+    }
     fn locations() -> HashMap<u32, String> {
         [(5, "p"), (2, "c"), (7, "uv")]
             .into_iter()

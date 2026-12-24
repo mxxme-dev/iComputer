@@ -174,6 +174,7 @@ pub(super) enum DrawColor {
 }
 
 pub(super) struct MeshForDraw {
+    pub(super) deform: Option<mesh_shader::DeformDraw>,
     pub(super) environment_unit: Option<u32>,
     pub(super) fog_range: [f32; 2],
     pub(super) fog: Option<[[f32; 4]; 2]>,
@@ -380,6 +381,7 @@ impl Pipeline {
                 None
             };
             combined = mesh_shader::MeshPlan {
+                deform: None,
                 position: slot("aPosition")?,
                 layout: if program.source.contains("aPosition.xy,") {
                     mesh_shader::PositionLayout::Vec2 { z: 0., w: 1. }
@@ -539,7 +541,42 @@ impl Pipeline {
         } else {
             None
         };
+        let scalar = |name: &str| match value(name) {
+            None => Ok(0.),
+            Some(UniformValue::Floats(v)) if v.len() == 1 && v[0].is_finite() => Ok(v[0]),
+            _ => Err("invalid deformation uniform"),
+        };
+        let deform = match &plan.deform {
+            Some(mesh_shader::DeformPlan::Extrude {
+                bottom,
+                upper,
+                shade,
+            }) => Some(mesh_shader::DeformDraw::Extrude {
+                bottom: scalar(bottom)?,
+                upper: *upper,
+                shade: *shade,
+            }),
+            Some(mesh_shader::DeformPlan::Ribbon {
+                height,
+                scale,
+                width,
+                black,
+            }) => {
+                let scale = scalar(scale)?;
+                if scale == 0. {
+                    return Err("zero ribbon texture scale");
+                }
+                Some(mesh_shader::DeformDraw::Ribbon {
+                    height: scalar(height)?,
+                    scale,
+                    width: scalar(width)?,
+                    black: *black,
+                })
+            }
+            None => None,
+        };
         Ok(MeshForDraw {
+            deform,
             environment_unit: match program.uniform("uTexture1") {
                 Some(UniformValue::Int(unit)) if (0..8).contains(unit) => Some(*unit as u32),
                 _ => None,

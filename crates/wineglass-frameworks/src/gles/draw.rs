@@ -687,7 +687,7 @@ fn draw(
                 color,
             });
         }
-        let uv = if let Some((slot, _)) = mesh.texture {
+        let mut uv = if let Some((slot, _)) = mesh.texture {
             let [u, v, ..] = attr(slot, index)
                 .map_err(|c| DrawFailure::new(c, "could not read texture coordinate attribute"))?;
             [
@@ -697,7 +697,7 @@ fn draw(
         } else {
             [0.; 2]
         };
-        let color = match mesh.color {
+        let mut color = match mesh.color {
             pipeline::DrawColor::Attribute(slot) if mesh.projected && !attrs[slot].enabled => {
                 [1.; 4]
             }
@@ -705,6 +705,12 @@ fn draw(
                 .map_err(|c| DrawFailure::new(c, "could not read color attribute"))?,
             pipeline::DrawColor::Solid(value) => value,
         };
+        if let Some(deform) = mesh.deform {
+            let (new_position, new_uv, modulation) = deform.vertex(position, uv);
+            position = new_position;
+            uv = new_uv;
+            color = std::array::from_fn(|i| color[i] * modulation[i]);
+        }
         let mut color = std::array::from_fn(|i| ((color[i] * mesh.tint[i]) * 255. + 0.5) as u8);
 
         if matches!(
