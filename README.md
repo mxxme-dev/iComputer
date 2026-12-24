@@ -82,7 +82,7 @@ Framework coverage is expanding through a large wiring pass. Many Foundation, UI
 | :--- | :---: | :--- |
 | [StandardCalculator](https://github.com/everettjf/copyapp) | `Working` | Independently built unsigned ARM64 Release bundle opens, accepts keypad input, and performs calculator operations. *(Not Apple's Calculator binary.)* |
 | Geometry Dash 2.208 | `Playable` | Menu and local gameplay run on desktop and Android. Touch and audio work in tested runs. Startup is slow, performance hitches, audio underruns, and online levels are not yet proven fixed on device. |
-| Crossy Road | `Working` | Local gameplay, rendering and touch controls work; FPS is currently low and performance needs optimization. |
+| Crossy Road | `Working` | Local gameplay, rendering and touch controls work; Startup is slow and FPS is currently low; performance needs optimization. |
 | Jetpack Joyride 1.104.1 | `Fully working (offline)` | Boots into the title screen and playable local gameplay with the original world, player and touch controls. Startup can still be slow; online services are not verified. See [performance notes](docs/PERFORMANCE.md#jetpack-joyride-offline-compatibility). |
 | Minecraft 1.26.52 | `Blocked` | Blocked by the current 512 MiB in-memory bundle limit. Needs streaming bundle loading. |
 | Hotline Miami 0.6.0 | `Blocked` | Exits without creating a key `UIWindow`. Needs deeper UIKit lifecycle work. |
