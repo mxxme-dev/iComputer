@@ -136,6 +136,12 @@ pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
     );
 
     for name in [
+        "_ZNSt3__115recursive_mutexC1Ev",
+        "_ZNSt3__115recursive_mutexC2Ev",
+        "_ZNSt3__115recursive_mutex4lockEv",
+        "_ZNSt3__115recursive_mutex6unlockEv",
+        "_ZNSt3__115recursive_mutexD1Ev",
+        "_ZNSt3__115recursive_mutexD2Ev",
         "_ZNSt3__15mutex4lockEv",
         "_ZNSt3__15mutex6unlockEv",
         "_ZNSt3__15mutexD1Ev",

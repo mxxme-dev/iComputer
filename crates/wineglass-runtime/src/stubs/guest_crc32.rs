@@ -5,6 +5,36 @@ const MAX_CRC_BYTES: u32 = 64 * 1024 * 1024;
 const CHUNK_BYTES: u32 = 64 * 1024;
 
 pub(super) fn install(reg: &mut StubRegistry) {
+    // Apple's legacy LP64 zlib exposes a table of unsigned long entries.
+    // These are the standard reflected CRC-32 polynomial values, not host pointers.
+    let mut address = 0;
+    reg.register(
+        "get_crc_table",
+        stub_handler(move |_, mem, _| {
+            if address == 0 {
+                let Some(base) = mem.allocate_scratch(2048) else {
+                    return StubOutcome::Return(0);
+                };
+                let mut table = Vec::with_capacity(2048);
+                for i in 0..256u32 {
+                    let mut c = i;
+                    for _ in 0..8 {
+                        c = if c & 1 != 0 {
+                            0xedb88320 ^ (c >> 1)
+                        } else {
+                            c >> 1
+                        };
+                    }
+                    table.extend_from_slice(&u64::from(c).to_le_bytes());
+                }
+                if mem.write_bytes(base, &table).is_err() {
+                    return StubOutcome::Return(0);
+                }
+                address = base;
+            }
+            StubOutcome::Return(address)
+        }),
+    );
     reg.register(
         "crc32",
         stub_handler(|a, mem, _| {
@@ -82,6 +112,30 @@ mod tests {
             .expect("guest crc32 with Mach-O spelling")
     }
 
+    #[test]
+    fn guest_crc_table_is_stable_and_uses_darwin_ulong_stride() {
+        let (mut reg, mut mem) = setup();
+        let ptr = match reg.dispatch("get_crc_table", [0; 8], 0, 0, 0, &mut mem) {
+            Some(StubOutcome::Return(p)) => p,
+            other => panic!("{other:?}"),
+        };
+        assert_ne!(ptr, 0);
+        assert_eq!(mem.read_u64(ptr).unwrap(), 0);
+        assert_eq!(mem.read_u64(ptr + 8).unwrap(), 0x77073096);
+        assert_eq!(mem.read_u64(ptr + 255 * 8).unwrap(), 0x2d02ef8d);
+        assert_eq!(
+            reg.dispatch("get_crc_table", [0; 8], 0, 0, 0, &mut mem),
+            Some(StubOutcome::Return(ptr))
+        );
+        let mut c = 0xffffffffu32;
+        for b in b"123456789" {
+            c = (c >> 8)
+                ^ (mem
+                    .read_u64(ptr + u64::from((c ^ u32::from(*b)) & 255) * 8)
+                    .unwrap() as u32);
+        }
+        assert_eq!(!c, 0xcbf43926);
+    }
     #[test]
     fn guest_crc32_matches_the_standard_check_value() {
         let (mut reg, mut mem) = setup();

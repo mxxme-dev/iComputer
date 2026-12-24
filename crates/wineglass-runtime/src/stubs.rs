@@ -24,6 +24,7 @@ mod guest_zlib;
 mod libcxx;
 mod libcxx_threads;
 mod log_buffer;
+mod os_atomic;
 mod strto_int;
 pub use log_buffer::{LogSnapshot, StubLog};
 mod process_usage;
@@ -595,6 +596,7 @@ impl StubRegistry {
         error_strings::install(self);
         clock_extras::install(self);
         guest_crc32::install(self);
+        os_atomic::install(self);
         guest_deflate::install(self);
         guest_zlib::install(self);
         extra_strings::install(self);
@@ -695,14 +697,20 @@ impl StubRegistry {
                 StubOutcome::Return(text.len() as u64)
             }),
         );
-        for symbol in ["snprintf", "vsnprintf", "sprintf", "__sprintf_chk"] {
+        for symbol in [
+            "snprintf",
+            "vsnprintf",
+            "sprintf",
+            "vsprintf",
+            "__sprintf_chk",
+        ] {
             self.register(
                 symbol,
                 stub_handler(
                     move |a: &StubArgs, mem: &mut GuestMemory, _out: &mut Vec<u8>| {
                         let (dst, cap, fmt_ptr) = if symbol == "__sprintf_chk" {
                             (a.args[0], a.args[2] as usize, a.args[3])
-                        } else if symbol == "sprintf" {
+                        } else if matches!(symbol, "sprintf" | "vsprintf") {
                             (a.args[0], usize::MAX, a.args[1])
                         } else {
                             (a.args[0], a.args[1] as usize, a.args[2])
@@ -710,9 +718,9 @@ impl StubRegistry {
                         let fmt = mem.read_cstring(fmt_ptr, 8192).unwrap_or_default();
                         let mut idx = 0usize;
                         let text = format_guest(&fmt, mem, &mut |m: &GuestMemory| {
-                            let v = if symbol == "vsnprintf" {
-                                m.read_u64(a.args[3].wrapping_add(idx as u64 * 8))
-                                    .unwrap_or(0)
+                            let v = if matches!(symbol, "vsnprintf" | "vsprintf") {
+                                let list = a.args[if symbol == "vsprintf" { 2 } else { 3 }];
+                                m.read_u64(list.wrapping_add(idx as u64 * 8)).unwrap_or(0)
                             } else {
                                 stack_variadic_arg(a, m, idx)
                             };
@@ -721,8 +729,11 @@ impl StubRegistry {
                         });
                         if cap > 0 && dst != 0 {
                             let n = text.len().min(cap - 1);
-                            let _ = mem.write_bytes(dst, &text.as_bytes()[..n]);
-                            let _ = mem.write_bytes(dst + n as u64, &[0]);
+                            let mut bytes = text.as_bytes()[..n].to_vec();
+                            bytes.push(0);
+                            if mem.write_bytes(dst, &bytes).is_err() {
+                                return StubOutcome::Return(u32::MAX as u64);
+                            }
                         }
                         if verbose_runtime_trace {
                             eprintln!(
@@ -916,7 +927,7 @@ impl StubRegistry {
                 } as u64)
             }),
         );
-        for name in ["strtod", "atof"] {
+        for name in ["strtod", "strtof", "atof"] {
             self.register(
                 name,
                 stub_handler(move |a, mem, _| {
@@ -929,10 +940,14 @@ impl StubRegistry {
                             Some((v, s.len() - text.len() + n))
                         })
                         .unwrap_or((0.0, 0));
-                    if name == "strtod" && a.args[1] != 0 {
+                    if name != "atof" && a.args[1] != 0 {
                         let _ = mem.write_u64(a.args[1], a.args[0].wrapping_add(consumed as u64));
                     }
-                    StubOutcome::ReturnFloat(v.to_bits())
+                    StubOutcome::ReturnFloat(if name == "strtof" {
+                        u64::from((v as f32).to_bits())
+                    } else {
+                        v.to_bits()
+                    })
                 }),
             );
         }
@@ -1073,8 +1088,8 @@ impl StubRegistry {
         // Darwin scalar math calls pass their values in s0/s1 or d0/d1.
         for symbol in [
             "sinf", "cosf", "acosf", "tanf", "tanhf", "log2f", "log2", "log10f", "logf", "powf",
-            "fmodf", "sin", "cos", "pow", "log", "fmod", "exp", "exp2f", "expf", "atan2f", "atanf",
-            "asinhf", "asinf",
+            "fmodf", "sin", "cos", "pow", "log", "fmod", "exp", "exp2", "exp2f", "expf", "atan2f",
+            "atanf", "asinhf", "asinf",
         ] {
             self.register(
                 symbol,
@@ -1772,7 +1787,7 @@ fn vm_failure_frames_stop_at_invalid_and_cyclic_records() {
 
 /// Guest heap region (mapped by the loader; handlers only hand out pointers).
 pub const HEAP_BASE: u64 = 0x3000_0000;
-pub const HEAP_SIZE: u64 = 0x2000_0000; // 512 MiB of sparse guest address space
+pub const HEAP_SIZE: u64 = 0x3000_0000; // 768 MiB, ending at scratch start 0x6000_0000
 
 pub struct HeapState {
     bump: u64,
@@ -2359,6 +2374,21 @@ mod tests {
         assert!(object >= image + 24 * 1024 * 1024);
         assert!(object + 328 < HEAP_BASE + HEAP_SIZE - 0x3000);
         assert_eq!(heap.alloc(HEAP_SIZE), 0);
+    }
+
+    #[test]
+    fn heap_can_cross_the_old_512_mib_boundary_without_mapping_scratch() {
+        let mut heap = HeapState::new();
+        let mut mem = GuestMemory::new();
+        mem.map_region(HEAP_BASE, HEAP_SIZE);
+        let large = heap.alloc(512 * 1024 * 1024);
+        assert_ne!(large, 0);
+        let atlas = heap.alloc(4 * 1024 * 1024);
+        assert!(atlas >= 0x5000_0000);
+        mem.write_u32(atlas, 0x12345678).unwrap();
+        assert_eq!(mem.read_u32(atlas).unwrap(), 0x12345678);
+        assert_eq!(mem.allocate_scratch(4096), Some(0x6000_0000));
+        assert!(!mem.is_mapped(0x7000_0000, 4));
     }
 
     #[test]
@@ -2956,6 +2986,27 @@ mod tests {
         );
         assert_eq!(val, Some(StubOutcome::ReturnFloat((-150f64).to_bits())));
         assert_eq!(mem.read_u64(0x1100).unwrap(), 0x1007);
+    }
+
+    #[test]
+    fn vsprintf_uses_the_darwin_va_list_and_terminates_guest_output() {
+        let mut reg = StubRegistry::with_builtins();
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 0x2000);
+        mem.write_bytes(0x1000, b"atlas_%02d_%s\0").unwrap();
+        mem.write_bytes(0x1100, b"background\0").unwrap();
+        mem.write_u64(0x1200, 3).unwrap();
+        mem.write_u64(0x1208, 0x1100).unwrap();
+        let out = reg.dispatch(
+            "_vsprintf",
+            [0x1800, 0x1000, 0x1200, 0, 0, 0, 0, 0],
+            0,
+            0,
+            0,
+            &mut mem,
+        );
+        assert_eq!(out, Some(StubOutcome::Return(19)));
+        assert_eq!(mem.read_cstring(0x1800, 64).unwrap(), "atlas_03_background");
     }
 
     #[test]

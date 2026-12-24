@@ -302,6 +302,10 @@ impl ObjcRuntime {
                 Some("UIResponder"),
                 vec!["viewDidLoad", "view"],
             ),
+            ("UINavigationController", Some("UIViewController"), vec![]),
+            ("UIStoryboard", Some("NSObject"), vec![]),
+            ("GLKView", Some("UIView"), vec![]),
+            ("GLKViewController", Some("UIViewController"), vec![]),
             ("NSLog", Some("NSObject"), vec![]),
         ] {
             r.register_class(name, sup, methods.iter().map(|s| s.to_string()).collect());

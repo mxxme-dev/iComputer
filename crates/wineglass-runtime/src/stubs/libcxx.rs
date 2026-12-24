@@ -1,6 +1,8 @@
 //! arm64 libc++ alternate String layout. Bytes are not required to be UTF-8.
 mod exception_storage;
 mod nothrow;
+mod numeric;
+mod ostream;
 mod sort_i32;
 mod wide;
 
@@ -121,6 +123,69 @@ fn assign(mem: &mut GuestMemory, heap: &mut HeapState, obj: u64, data: &[u8]) ->
         heap.free(mem.read_u64(obj).ok()?);
     }
     mem.write_bytes(obj, &b).ok()
+}
+
+// Darwin libc++ basic_stringbuf: base get/put pointers, a 24-byte
+// string at +64, high-water mark at +88, openmode at +96. Keep the
+// pointers consistent when the backing string crosses SSO or reallocates;
+// linked libc++ str() uses [pbase, max(pptr, high_mark)), not string.size().
+fn stringbuf_write(
+    mem: &mut GuestMemory,
+    heap: &Mutex<HeapState>,
+    buffer: u64,
+    bytes: &[u8],
+) -> Option<()> {
+    let dest = buffer.checked_add(64)?;
+    if !mem.is_mapped(buffer, 100) {
+        return None;
+    }
+    let mut data = read(mem, dest)?;
+    let mode = mem.read_u32(buffer + 96).ok()?;
+    let long = mem.read_bytes(dest + 23, 1).ok()?[0] & 128 != 0;
+    let old_base = if long { mem.read_u64(dest).ok()? } else { dest };
+    let old_end = old_base.checked_add(data.len() as u64)?;
+    let pbase = mem.read_u64(buffer + 40).ok()?;
+    let pptr = mem.read_u64(buffer + 48).ok()?;
+    let cursor = if pbase == old_base && (old_base..=old_end).contains(&pptr) {
+        (pptr - old_base) as usize
+    } else if pbase == 0 && pptr == 0 {
+        data.len()
+    } else {
+        return None;
+    };
+    let end = cursor.checked_add(bytes.len())?;
+    if end > 4 * 1024 * 1024 {
+        return None;
+    }
+    let gptr = mem.read_u64(buffer + 24).ok()?;
+    let read_pos = if (old_base..=old_end).contains(&gptr) {
+        (gptr - old_base) as usize
+    } else {
+        0
+    };
+    data.resize(data.len().max(end), 0);
+    data[cursor..end].copy_from_slice(bytes);
+    assign(mem, &mut heap.lock().unwrap(), dest, &data)?;
+    let base = if data.len() > 22 {
+        mem.read_u64(dest).ok()?
+    } else {
+        dest
+    };
+    let high = base.checked_add(data.len() as u64)?;
+    // Expose only initialized bytes as the put area. Future xsputn calls
+    // grow the backing string safely instead of writing uninitialized capacity.
+    mem.write_u64(buffer + 40, base).ok()?;
+    mem.write_u64(buffer + 48, base.checked_add(end as u64)?)
+        .ok()?;
+    mem.write_u64(buffer + 56, high).ok()?;
+    mem.write_u64(buffer + 88, high).ok()?;
+    if mode & 8 != 0 {
+        mem.write_u64(buffer + 16, base).ok()?;
+        mem.write_u64(buffer + 24, base.checked_add(read_pos as u64)?)
+            .ok()?;
+        mem.write_u64(buffer + 32, high).ok()?;
+    }
+    Some(())
 }
 
 // Resize changes the logical byte count, not the encoding. In particular,
@@ -368,6 +433,12 @@ fn grow_by(mem: &mut GuestMemory, heap: &mut HeapState, args: [u64; 8]) -> Optio
 }
 
 pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
+    // Darwin libc++ steady_clock::time_point holds an int64 nanosecond duration.
+    reg.register(
+        "_ZNSt3__16chrono12steady_clock3nowEv",
+        stub_handler(|_, _, _| StubOutcome::Return(wineglass_host::monotonic_nanos())),
+    );
+
     // The guest scheduler cannot switch threads inside a native handler.
     // libc++ stores both counts biased by one, so -1 means expired.
     reg.register(
@@ -420,6 +491,8 @@ pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
         }),
     );
 
+    ostream::install(reg);
+
     // Narrow libc++ output streams. Store the buffer in the guest stringbuf's
     // own basic_string so its destructor follows the normal allocator path.
     reg.register(
@@ -437,32 +510,42 @@ pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
             &format!("_ZNSt3__113basic_ostreamI{width}NS_11char_traitsI{width}EEE6sentryC1ERS3_"),
             stub_handler(|a, mem, _| {
                 let stream = a.args[1];
-                if let Ok(table) = mem.read_u64(stream) {
-                    if let Ok(offset) = mem.read_u64(table.wrapping_sub(24)) {
-                        let ios = stream.wrapping_add(offset);
-                        let good = mem.read_u32(ios.wrapping_add(32)).ok() == Some(0);
-                        if mem.read_u32(ios.wrapping_add(144)).ok() == Some(u32::MAX) {
-                            let _ = mem.write_u32(ios.wrapping_add(144), 32);
-                        }
-                        let _ = mem.write_bytes(a.args[0], &[good as u8]);
+                // A failed sentry must initialize its bool too: guest stack bytes
+                // are not guaranteed zero, and a false positive dereferences a
+                // null or unmapped stream vtable in the caller.
+                let mut good = false;
+                if let Some(ios) = ostream::ios_address(mem, stream) {
+                    good = mem.read_u32(ios + 32).ok() == Some(0);
+                    if good && mem.read_u32(ios + 144).ok() == Some(u32::MAX) {
+                        let _ = mem.write_u32(ios + 144, 32);
                     }
                 }
+                let _ = mem.write_bytes(a.args[0], &[good as u8]);
                 StubOutcome::Return(a.args[0])
             }),
         );
     }
+    // The base owns a vptr, locale, and six get/put pointers. Guest-derived
+    // stringbuf constructors install their own vptr but expect null buffer
+    // endpoints from this base constructor, even on reused stack storage.
+    reg.register(
+        "_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEEC2Ev",
+        stub_handler(|a, mem, _| {
+            if mem.write_bytes(a.args[0], &[0; 64]).is_err() {
+                StubOutcome::Exit(134)
+            } else {
+                StubOutcome::Return(a.args[0])
+            }
+        }),
+    );
     let storage = heap.clone();
     reg.register(
         "_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsputnEPKcl",
         stub_handler(move |a, mem, _| {
-            let dest = a.args[0].wrapping_add(64);
             let count = a.args[2];
             if count <= 4 * 1024 * 1024 {
-                if let (Some(mut data), Ok(extra)) =
-                    (read(mem, dest), mem.read_bytes(a.args[1], count as usize))
-                {
-                    data.extend(extra);
-                    if assign(mem, &mut storage.lock().unwrap(), dest, &data).is_some() {
+                if let Ok(extra) = mem.read_bytes(a.args[1], count as usize) {
+                    if stringbuf_write(mem, &storage, a.args[0], &extra).is_some() {
                         return StubOutcome::Return(count);
                     }
                 }
@@ -476,8 +559,12 @@ pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
         stub_handler(move |a, mem, _| {
             let dst = a.all_regs[8];
             if let Some(data) = read(mem, a.args[0].wrapping_add(64)) {
-                let _ = mem.write_bytes(dst, &[0; 24]);
-                let _ = assign(mem, &mut storage.lock().unwrap(), dst, &data);
+                if mem.write_bytes(dst, &[0; 24]).is_err()
+                    || assign(mem, &mut storage.lock().unwrap(), dst, &data).is_none() {
+                    eprintln!("[compatibility] stringbuf::str failed to construct its result at call_site={:#x}", a.call_site);
+                    return StubOutcome::Exit(134);
+                }
+
             }
             StubOutcome::Return(dst)
         }),
@@ -486,7 +573,6 @@ pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
         "_ZNSt3__113basic_ostreamIwNS_11char_traitsIwEEE6sentryD1Ev",
         "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE6sentryD1Ev",
         "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED2Ev",
-        "_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEEC2Ev",
         "_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev",
         "_ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev",
     ] {
@@ -506,28 +592,19 @@ pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
     );
     nothrow::install(reg, &heap);
     sort_i32::install(reg);
+    numeric::install(reg);
 
-    reg.register(
-        "_ZNSt3__19to_stringEy",
-        stub_handler(|a, mem, _| {
-            // Darwin arm64 passes the integer in x0, with the fresh
-            // nontrivial return object's storage address separately in x8.
-            // Every unsigned 64-bit decimal is at most 20 bytes (SSO).
-            let dst = a.all_regs[8];
-            let decimal = a.args[0].to_string();
-            let inline = short_repr(decimal.as_bytes()).expect("u64 decimal fits inline");
-            // This is construction, not assignment: do not read/free
-            // potentially uninitialized contents of the destination.
-            if dst == 0 || mem.write_bytes(dst, &inline).is_err() {
-                eprintln!(
-                    "[compatibility] std::to_string: invalid result storage at call_site=0x{:x}",
-                    a.call_site
-                );
-                return StubOutcome::Exit(134);
-            }
+    for kind in ['i', 'j', 'l', 'm', 'x', 'y'] {
+        reg.register(&format!("_ZNSt3__19to_stringE{kind}"),stub_handler(move |a,mem,_|{
+            // AArch64 Darwin returns a nontrivial std::string through x8.
+            // Every integral overload fits the alternate inline string layout.
+            let dst=a.all_regs[8];
+            let decimal=match kind {'i'=>(a.args[0] as i32).to_string(),'j'=>(a.args[0] as u32).to_string(),'l'|'x'=>(a.args[0] as i64).to_string(),_=>a.args[0].to_string()};
+            let inline=short_repr(decimal.as_bytes()).expect("integer decimal fits inline");
+            if dst==0||mem.write_bytes(dst,&inline).is_err(){eprintln!("[compatibility] std::to_string: invalid result storage at call_site=0x{:x}",a.call_site);return StubOutcome::Exit(134)}
             StubOutcome::Return(dst)
-        }),
-    );
+        }));
+    }
 
     for op in ["6__initEPKcm", "C1ERKS5_", "C2ERKS5_", "7reserveEm"] {
         let h = heap.clone();
@@ -735,10 +812,10 @@ pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
             }),
         );
     }
-    {
+    for kind in ["C1", "C2"] {
         let h = heap.clone();
         reg.register(
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2ERKS5_mmRKS4_",
+            &format!("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE{kind}ERKS5_mmRKS4_"),
             stub_handler(move |a, mem, _| {
                 let [dst, src, pos, count, ..] = a.args;
                 if construct_substring(mem, &h, dst, src, pos, count).is_some() {
@@ -754,6 +831,7 @@ pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
     }
     for op in [
         "aSERKS5_",
+        "aSEc",
         "D1Ev",
         "6assignEPKc",
         "6assignEPKcm",
@@ -802,7 +880,7 @@ pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
                     }),
                     "D1Ev" => Some(Vec::new()),
                     "aSERKS5_" => read(mem, src),
-                    "9push_backEc" => Some(vec![src as u8]),
+                    "9push_backEc" | "aSEc" => Some(vec![src as u8]),
                     _ if op.ends_with('m') && n <= HEAP_SIZE => {
                         mem.read_bytes(src, n as usize).ok()
                     }
@@ -875,6 +953,35 @@ mod to_string_tests {
         )
     }
 
+    #[test]
+    fn signed_int_to_string_truncates_high_register_bits() {
+        let mut r = StubRegistry::with_builtins();
+        let mut m = GuestMemory::new();
+        m.map_region(0x1000, 4096);
+        for (value, expected) in [
+            (0xface_feed_0000_0013u64, "19"),
+            (0x1234_5678_ffff_ffffu64, "-1"),
+            (0x80000000u64, "-2147483648"),
+        ] {
+            let mut regs = [0; 31];
+            regs[0] = value;
+            regs[8] = OBJECT;
+            assert_eq!(
+                r.dispatch_fp(
+                    "__ZNSt3__19to_stringEi",
+                    [value, 0, 0, 0, 0, 0, 0, 0],
+                    [0; 8],
+                    0,
+                    STUB,
+                    0,
+                    regs,
+                    &mut m
+                ),
+                Some(StubOutcome::Return(OBJECT))
+            );
+            assert_eq!(read(&m, OBJECT).unwrap(), expected.as_bytes());
+        }
+    }
     #[test]
     fn zero_and_unsigned_max_build_exact_nul_terminated_inline_objects() {
         let mut reg = StubRegistry::with_builtins();
@@ -1201,4 +1308,77 @@ fn shared_weak_lock_cannot_revive_expired_objects() {
         panic!("no destructor")
     };
     assert_eq!((cb.addr, cb.args[0]), (0x1200, 0x1000));
+}
+
+#[test]
+fn narrow_streambuf_ctor_initializes_reused_storage_without_touching_derived_fields() {
+    let mut reg = StubRegistry::with_builtins();
+    let mut mem = GuestMemory::new();
+    mem.map_region(0x1000, 0x1000);
+    mem.write_bytes(0x1100, &[0x7f; 96]).unwrap();
+    let result = reg.dispatch(
+        "__ZNSt3__115basic_streambufIcNS_11char_traitsIcEEEC2Ev",
+        [0x1100, 0, 0, 0, 0, 0, 0, 0],
+        0,
+        0,
+        0,
+        &mut mem,
+    );
+    assert_eq!(result, Some(StubOutcome::Return(0x1100)));
+    assert_eq!(mem.read_bytes(0x1100, 64).unwrap(), vec![0; 64]);
+    assert_eq!(mem.read_bytes(0x1140, 32).unwrap(), vec![0x7f; 32]);
+}
+
+#[cfg(test)]
+mod stringbuf_cursor_tests {
+    use super::*;
+    #[test]
+    fn linked_str_reads_complete_path_after_growth_and_overwrite() {
+        let mut reg = StubRegistry::with_builtins();
+        let mut mem = GuestMemory::new();
+        let b = 0x1000;
+        let input = 0x1200;
+        mem.map_region(b, 4096);
+        mem.map_region(HEAP_BASE, HEAP_SIZE);
+        mem.write_u32(b + 96, 0x18).unwrap();
+        let sym = "__ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsputnEPKcl";
+        for part in ["Configs/", "mission_system/", "mission_level_system_1.json"] {
+            mem.write_bytes(input, part.as_bytes()).unwrap();
+            assert_eq!(
+                reg.dispatch(
+                    sym,
+                    [b, input, part.len() as u64, 0, 0, 0, 0, 0],
+                    0,
+                    0,
+                    0,
+                    &mut mem
+                ),
+                Some(StubOutcome::Return(part.len() as u64))
+            );
+        }
+        let pbase = mem.read_u64(b + 40).unwrap();
+        let pptr = mem.read_u64(b + 48).unwrap();
+        let high = mem.read_u64(b + 88).unwrap();
+        assert_eq!(pptr, high);
+        assert_eq!(mem.read_u64(b + 56).unwrap(), high);
+        assert_eq!(
+            mem.read_bytes(pbase, (high - pbase) as usize).unwrap(),
+            b"Configs/mission_system/mission_level_system_1.json"
+        );
+        assert_eq!(mem.read_u64(b + 16).unwrap(), pbase);
+        assert_eq!(mem.read_u64(b + 32).unwrap(), high);
+        mem.write_u64(b + 48, pbase).unwrap();
+        mem.write_bytes(input, b"configs").unwrap();
+        assert_eq!(
+            reg.dispatch(sym, [b, input, 7, 0, 0, 0, 0, 0], 0, 0, 0, &mut mem),
+            Some(StubOutcome::Return(7))
+        );
+        let base = mem.read_u64(b + 40).unwrap();
+        let end = mem.read_u64(b + 88).unwrap();
+        assert_eq!(
+            mem.read_bytes(base, (end - base) as usize).unwrap(),
+            b"configs/mission_system/mission_level_system_1.json"
+        );
+        assert_eq!(mem.read_u64(b + 48).unwrap(), base + 7);
+    }
 }
