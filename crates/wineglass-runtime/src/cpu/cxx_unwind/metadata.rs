@@ -150,6 +150,19 @@ impl Image {
         ip: u64,
         ty: u64,
     ) -> Option<Option<Handler>> {
+        self.handler_matching(mem, r, ip, |candidate| {
+            ty != 0 && candidate == ty && mem.is_mapped(ty, 16)
+        })
+    }
+
+    /// Resolve a checked type-table entry with a runtime-specific matcher.
+    pub(super) fn handler_matching(
+        &self,
+        mem: &GuestMemory,
+        r: &Row,
+        ip: u64,
+        accept: impl Fn(u64) -> bool,
+    ) -> Option<Option<Handler>> {
         let Some(ls) = r.ls else { return Some(None) };
         let p = usize::try_from(ls.checked_sub(self.ls_base)?).ok()?;
         let b = &self.lsda[p.min(self.lsda.len())..];
@@ -202,14 +215,18 @@ impl Image {
                 return None;
             }
             let disp = u32_(b, entry)? as i32;
-            if disp == 0 {
-                return None;
-            } // catch(...) outside scope
-            let slot = ls
-                .checked_add(entry as u64)?
-                .checked_add_signed(disp as i64)?;
-            if slot % 8 != 0 || ty == 0 || mem.read_u64(slot).ok()? != ty || !mem.is_mapped(ty, 16)
-            {
+            let candidate = if disp == 0 {
+                0
+            } else {
+                let slot = ls
+                    .checked_add(entry as u64)?
+                    .checked_add_signed(disp as i64)?;
+                if slot % 8 != 0 {
+                    return None;
+                }
+                mem.read_u64(slot).ok()?
+            };
+            if !accept(candidate) {
                 return None;
             }
             return Some(Some(Handler {

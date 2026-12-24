@@ -164,6 +164,111 @@ impl Machine {
         }
         None
     }
+    /// Objective-C exact-class / id catches use the same validated compact
+    /// unwind data. Decline intervening cleanups, unsupported frame encodings,
+    /// arbitrary RTTI and nested exception ownership rather than guessing.
+    pub(super) fn try_objc_throw(&mut self, object: u64, class: &str, ret: u64) -> bool {
+        if object == 0
+            || class.is_empty()
+            || self.objc_catches.contains_key(&self.threads.current_id())
+        {
+            return false;
+        }
+        let trace = std::env::var_os("WINEGLASS_TRACE_EXCEPTION").is_some();
+        let result = (|| {
+            let stack = self.threads.cxx_stack()?;
+            let mut ctx = self.cpu.clone();
+            let mut ret = ret;
+            for _ in 0..64 {
+                if ret % 4 != 0 {
+                    return None;
+                }
+                let ip = ret.checked_sub(1)?;
+                let image = self.cxx_images.iter().find(|img| img.code_at(ip))?;
+                let row = image.row(ip)?;
+                if trace {
+                    eprintln!(
+                        "[objc-exception] checking frame ip={ip:#x} encoding={:#x}",
+                        row.encoding
+                    );
+                }
+                if let Some(slot) = row.personality {
+                    let ptr = self.memory.read_u64(slot).ok()?;
+                    let personality = self.stub_for_addr(ptr)?.name.trim_start_matches('_');
+                    if personality != "objc_personality_v0" {
+                        return None;
+                    }
+                }
+                let h = image.handler_matching(&self.memory, &row, ip, |candidate| {
+                    if candidate == 0 {
+                        return true;
+                    }
+                    let Some(ty) = self.stub_for_addr(candidate) else {
+                        return false;
+                    };
+                    let ty = ty.name.trim_start_matches('_');
+                    ty == "OBJC_EHTYPE_id" || ty.strip_prefix("OBJC_EHTYPE_$_") == Some(class)
+                })?;
+                if let Some(h) = h {
+                    if ctx.sp % 16 != 0
+                        || ctx.x[29] % 16 != 0
+                        || ctx.sp < stack.start
+                        || ctx.x[29] < ctx.sp
+                        || ctx.x[29].checked_add(16)? > stack.end
+                    {
+                        return None;
+                    }
+                    return Some((ctx, h));
+                }
+                ret = restore(&self.memory, &mut ctx, &stack, row.encoding)?;
+            }
+            None
+        })();
+        let Some((mut ctx, h)) = result else {
+            if trace {
+                eprintln!("[objc-exception] no supported catch path");
+            }
+            return false;
+        };
+        let Some(token) = self.memory.allocate_scratch(32) else {
+            return false;
+        };
+        // A guest-owned opaque _Unwind_Exception token. Only objc_begin_catch
+        // may consume it; never expose or invoke a host unwinder pointer.
+        self.objc_catches
+            .insert(self.threads.current_id(), (token, object, false));
+        ctx.x[0] = token;
+        ctx.x[1] = u64::from(h.selector);
+        ctx.pc = h.landing;
+        self.memory.reservation = None;
+        self.cpu = ctx;
+        crate::crash_summary::caught(self.threads.on_main_thread(), h.landing, h.selector);
+        if trace {
+            eprintln!(
+                "[objc-exception] entering guest catch at {:#x} selector={}",
+                h.landing, h.selector
+            );
+        }
+        true
+    }
+    pub(super) fn objc_begin_catch(&mut self, token: u64) -> Option<u64> {
+        let active = self.objc_catches.get_mut(&self.threads.current_id())?;
+        if active.0 != token || active.2 {
+            return None;
+        }
+        active.2 = true;
+        Some(active.1)
+    }
+    pub(super) fn objc_end_catch(&mut self) -> bool {
+        let id = self.threads.current_id();
+        if !self.objc_catches.get(&id).is_some_and(|active| active.2) {
+            return false;
+        }
+        let (token, _, _) = self.objc_catches.remove(&id).unwrap();
+        self.memory.release_scratch(token);
+        true
+    }
+
     pub(super) fn try_primary_throw(&mut self, args: [u64; 8], ret: u64) -> bool {
         if args[0] == 0 || args[1] == 0 || args[2] != 0 {
             return false;

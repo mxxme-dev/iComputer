@@ -34,6 +34,158 @@ fn string_value<'a>(
         .or_else(|| bundle_file_manager::path_string(state, args, memory, object))
 }
 
+/// Decode a real bounded NUL-terminated guest C string using NSStringEncoding.
+pub(super) fn decode_cstring(memory: &GuestMemory, ptr: u64, encoding: u64) -> Option<String> {
+    if ptr == 0 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    for i in 0..=MAX_TEXT {
+        let b = memory.read_u8(ptr.checked_add(i as u64)?).ok()?;
+        if b == 0 {
+            return match encoding {
+                UTF8 => String::from_utf8(bytes).ok(),
+                ASCII if bytes.is_ascii() => String::from_utf8(bytes).ok(),
+                ISO_LATIN_1 => Some(bytes.into_iter().map(char::from).collect()),
+                _ => None,
+            };
+        }
+        bytes.push(b);
+    }
+    None
+}
+
+pub(super) fn string_range(
+    state: &FrameworkState,
+    args: &StubArgs,
+    memory: &GuestMemory,
+) -> (u64, u64) {
+    let not_found = (i64::MAX as u64, 0);
+    let Some(haystack) = string_value(state, args.args[0], args, memory) else {
+        return not_found;
+    };
+    let Some(needle) = string_value(state, args.args[2], args, memory) else {
+        return not_found;
+    };
+    let Some(at) = haystack.find(needle.as_ref()) else {
+        return not_found;
+    };
+    (
+        haystack[..at].encode_utf16().count() as u64,
+        needle.encode_utf16().count() as u64,
+    )
+}
+
+pub(super) fn string_length(
+    state: &FrameworkState,
+    args: &StubArgs,
+    memory: &GuestMemory,
+) -> Option<usize> {
+    Some(
+        string_value(state, args.args[0], args, memory)?
+            .encode_utf16()
+            .count(),
+    )
+}
+
+pub(super) fn cstring_with_encoding(
+    state: &mut FrameworkState,
+    args: &StubArgs,
+    memory: &mut GuestMemory,
+) -> Option<u64> {
+    let text = string_value(state, args.args[0], args, memory)?.into_owned();
+    let encoding = args.args[2];
+    if encoding == UTF8 || (matches!(encoding, ASCII | ISO_LATIN_1) && text.is_ascii()) {
+        state.c_strings.get(&text, memory)
+    } else {
+        None
+    }
+}
+
+pub(super) fn decode_data(state: &FrameworkState, data: u64, encoding: u64) -> Option<String> {
+    let bytes = state.data_blobs.get(&data)?;
+    if bytes.len() > MAX_TEXT {
+        return None;
+    }
+    match encoding {
+        UTF8 => String::from_utf8(bytes.clone()).ok(),
+        ASCII if bytes.is_ascii() => String::from_utf8(bytes.clone()).ok(),
+        ISO_LATIN_1 => Some(bytes.iter().copied().map(char::from).collect()),
+        _ => None,
+    }
+}
+
+pub(super) fn encode_base64(state: &FrameworkState, data: u64, options: u64) -> Option<String> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    if options & !0x33 != 0 || options & 3 == 3 {
+        return None;
+    }
+    let bytes = state.data_blobs.get(&data)?;
+    if bytes.len() > MAX_TEXT {
+        return None;
+    }
+    let encoded = STANDARD.encode(bytes);
+    if std::env::var_os("WINEGLASS_CRYPTO_TRACE").is_some() {
+        eprintln!(
+            "[foundation] base64 encode input_len={} output_len={}",
+            bytes.len(),
+            encoded.len()
+        );
+    }
+    let width = match options & 3 {
+        1 => 64,
+        2 => 76,
+        _ => return Some(encoded),
+    };
+    let separator = match options & 0x30 {
+        0x10 => "\r",
+        0x20 => "\n",
+        _ => "\r\n",
+    };
+    let mut out = String::new();
+    for (i, line) in encoded.as_bytes().chunks(width).enumerate() {
+        if i > 0 {
+            out.push_str(separator)
+        }
+        out.push_str(std::str::from_utf8(line).ok()?);
+    }
+    Some(out)
+}
+pub(super) fn decode_base64(
+    state: &FrameworkState,
+    args: &StubArgs,
+    memory: &GuestMemory,
+    options: u64,
+) -> Option<Vec<u8>> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    if options & !1 != 0 {
+        return None;
+    }
+    let value = string_value(state, args.args[2], args, memory);
+    if std::env::var_os("WINEGLASS_CRYPTO_TRACE").is_some() {
+        eprintln!(
+            "[foundation] base64 decode string_len={:?}",
+            value.as_ref().map(|s| s.len())
+        );
+    }
+    let value = value?;
+    let result = if options == 0 {
+        STANDARD.decode(value.as_bytes()).ok()
+    } else {
+        let cleaned: Vec<u8> = value
+            .bytes()
+            .filter(|v| v.is_ascii_alphanumeric() || matches!(v, b'+' | b'/' | b'='))
+            .collect();
+        STANDARD.decode(cleaned).ok()
+    };
+    if std::env::var_os("WINEGLASS_CRYPTO_TRACE").is_some() {
+        eprintln!(
+            "[foundation] base64 decode output_len={:?}",
+            result.as_ref().map(|v| v.len())
+        );
+    }
+    result
+}
 pub(super) fn copy_string(
     state: &mut FrameworkState,
     args: &StubArgs,
@@ -142,4 +294,24 @@ pub(super) fn constant_utf8_string(
 ) -> Option<u64> {
     let text = constant_cfstring(args, memory, object)?;
     state.c_strings.get(&text, memory)
+}
+
+#[cfg(test)]
+mod cstring_tests {
+    use super::*;
+    #[test]
+    fn cstring_decoding_is_bounded_strict_and_encoding_aware() {
+        let mut m = GuestMemory::new();
+        m.map_region(0x1000, 0x1000);
+        m.write_bytes(0x1000, b"caf\xc3\xa9\0").unwrap();
+        assert_eq!(decode_cstring(&m, 0x1000, UTF8).as_deref(), Some("café"));
+        assert!(decode_cstring(&m, 0x1000, ASCII).is_none());
+        m.write_bytes(0x1010, b"caf\xe9\0").unwrap();
+        assert!(decode_cstring(&m, 0x1010, UTF8).is_none());
+        assert_eq!(
+            decode_cstring(&m, 0x1010, ISO_LATIN_1).as_deref(),
+            Some("café")
+        );
+        assert!(decode_cstring(&m, 0, UTF8).is_none());
+    }
 }

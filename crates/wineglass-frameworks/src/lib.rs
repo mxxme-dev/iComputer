@@ -15,6 +15,7 @@ mod connection_offline;
 mod guest_cache;
 mod keychain_local;
 mod record_sort;
+mod session_offline;
 mod storyboard;
 pub use application_lifecycle::{UIKitActivationCall, UIKitApplicationState, UIKitLaunchReturn};
 pub use record_sort::install as install_record_sort;
@@ -29,6 +30,7 @@ pub use audio_bridge::AudioBridge;
 mod bitmap;
 mod bundle_file_manager;
 mod c_strings;
+mod common_crypto;
 mod dispatch_main;
 mod display_link;
 mod display_profile;
@@ -58,6 +60,7 @@ mod system_reachability;
 mod touch;
 mod user_defaults;
 mod volume_attributes;
+mod xml_api;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 pub use touch::{GuestTouch, GuestTouchCall, GuestTouchPhase};
@@ -249,6 +252,7 @@ pub struct FrameworkState {
     pub launched_with_args: Vec<u64>,
     pub last_nslog: Option<String>,
     pub strings: HashMap<u64, String>,
+    exceptions: HashMap<u64, (u64, u64, u64)>,
     uuids: HashMap<u64, [u8; 16]>,
     pub colors: HashMap<u64, ColorRgba>,
     pub fonts: HashMap<u64, f32>,
@@ -287,6 +291,7 @@ pub struct FrameworkState {
     data_byte_views: foundation_data::ByteViews,
     /// `NSError` object id -> (code, description).
     pub errors: HashMap<u64, (i64, String)>,
+    error_details: HashMap<u64, (u64, u64)>,
     pub battery_monitoring_enabled: bool,
     pub network_policy: wineglass_host::NetworkPolicy,
     foundation_http: foundation_http::Http,
@@ -301,6 +306,8 @@ pub struct FrameworkState {
     scene_list: Option<u64>,
     storyboards: storyboard::State,
     connection_offline: connection_offline::State,
+    session_offline: session_offline::State,
+    block_copies: objc_property::BlockCopies,
     keychain_local: keychain_local::State,
     pub storyboard_init: Option<ButtonAction>,
     pub storyboard_load: Option<ButtonAction>,
@@ -1186,6 +1193,21 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
     }
 
     streams::install(registry, state.clone());
+    xml_api::install(registry, state.clone());
+    common_crypto::install(registry);
+    {
+        let st = state.clone();
+        registry.register(
+            "objc_exception_throw",
+            stub_handler(move |a, _, _| {
+                let g = st.lock().unwrap();
+                let object = a.args[0];
+                let class = g.objc.object_class(object).unwrap_or("").to_owned();
+                StubOutcome::ObjcThrow { object, class }
+            }),
+        );
+    }
+
     let prior = registry.registered_handler("close");
     let file_descriptors = posix_bundle_io::install(registry, state.clone());
     let close = file_descriptors.wrap_close(prior);
@@ -1857,6 +1879,26 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     return StubOutcome::Return(0);
                 }
 
+                if sel_name == "initWithBase64EncodedString:options:" && g.objc.object_class(receiver).is_some_and(|class| g.objc.is_subclass_of(class,"NSData")) {
+                    if let Some(data)=foundation_data::decode_base64(&g,a,mem,a.args[3]) {
+                        g.data_blobs.insert(receiver,data);return StubOutcome::Return(receiver);
+                    }
+                    return StubOutcome::Return(0);
+                }
+                if sel_name == "initWithData:encoding:" && g.objc.object_class(receiver)==Some("NSString") {
+                    if let Some(text)=foundation_data::decode_data(&g,a.args[2],a.args[3]) {
+                        g.strings.insert(receiver,text);return StubOutcome::Return(receiver);
+                    }
+                    return StubOutcome::Return(0);
+                }
+                if matches!(sel_name.as_str(), "initWithCString:encoding:" | "initWithUTF8String:") && g.objc.object_class(receiver)==Some("NSString") {
+                    let encoding = if sel_name == "initWithUTF8String:" { 4 } else { a.args[3] };
+                    if let Some(text) = foundation_data::decode_cstring(mem, a.args[2], encoding) {
+                        g.strings.insert(receiver,text);
+                        return StubOutcome::Return(receiver);
+                    }
+                    return StubOutcome::Return(0);
+                }
                 if matches!(sel_name.as_str(),"initWithBytes:length:encoding:"|"initWithBytesNoCopy:length:encoding:freeWhenDone:") && g.objc.object_class(receiver)==Some("NSString") {
                     let [_,_,ptr,len,encoding,..]=a.args;
                     if len<=16*1024*1024 && matches!(encoding,1|4){
@@ -2011,6 +2053,20 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         "stringWithString:" if cls_name == "NSString" => {
                             return StubOutcome::Return(foundation_data::copy_string(&mut g, a, mem));
                         }
+                        "dictionaryWithObjects:forKeys:count:" if matches!(cls_name.as_str(),"NSDictionary"|"NSMutableDictionary") => {
+                            let count=a.args[4];if count>4096{return StubOutcome::Return(0)}
+                            let mut values=Vec::new();for i in 0..count{let Some(key)=a.args[3].checked_add(i*8).and_then(|p|mem.read_u64(p).ok()).filter(|p|*p!=0)else{return StubOutcome::Return(0)};let Some(value)=a.args[2].checked_add(i*8).and_then(|p|mem.read_u64(p).ok()).filter(|p|*p!=0)else{return StubOutcome::Return(0)};values.push((key,value));}
+                            let obj=g.objc.alloc_object(&cls_name);g.dictionaries.insert(obj,values);return StubOutcome::Return(obj);
+                        }
+                        "exceptionWithName:reason:userInfo:" if cls_name=="NSException" => {
+                            let obj=g.objc.alloc_object("NSException");
+                            g.exceptions.insert(obj,(a.args[2],a.args[3],a.args[4]));
+                            return StubOutcome::Return(obj);
+                        }
+                        "stringWithCString:encoding:" if cls_name == "NSString" => {
+                            let text = foundation_data::decode_cstring(mem, a.args[2], a.args[3]);
+                            return StubOutcome::Return(text.map_or(0, |text| g.ns_string(text)));
+                        }
                         "stringWithUTF8String:" => {
                             let text = mem.read_cstring(a.args[2], 4096).unwrap_or_default();
                             let obj = g.objc.alloc_object("NSString");
@@ -2132,6 +2188,11 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                             g.resource_phase_profile.record(kind, started, input_bytes, 0, result != 0);
                             return StubOutcome::Return(result);
                         }
+                        "dataWithBase64EncodedString:" | "dataWithBase64EncodedString:options:" if cls_name=="NSData" => {
+                            let options=if sel_name=="dataWithBase64EncodedString:" {0}else{a.args[3]};
+                            let Some(data)=foundation_data::decode_base64(&g,a,mem,options) else {return StubOutcome::Return(0)};
+                            let obj=g.objc.alloc_object("NSData");g.data_blobs.insert(obj,data);return StubOutcome::Return(obj);
+                        }
                         "dataWithBytes:length:"=>{
                             if a.args[3]>64*1024*1024{return StubOutcome::Return(0)}
                             let Ok(data)=mem.read_bytes(a.args[2],a.args[3]as usize)else{return StubOutcome::Return(0)};
@@ -2231,6 +2292,10 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                                 .insert(obj, wineglass_host::HttpRequest::get(url_str));
                             return StubOutcome::Return(obj);
                         }
+                        "defaultSessionConfiguration" | "ephemeralSessionConfiguration" | "sessionWithConfiguration:" | "sessionWithConfiguration:delegate:delegateQueue:" if g.offline => {
+                            if let Some(result)=session_offline::class_message(&mut g,&cls_name,&sel_name,a){return result;}
+                            return StubOutcome::Return(0);
+                        }
                         "sharedSession" => {
                             let obj = g.objc.alloc_object("NSURLSession");
                             return StubOutcome::Return(obj);
@@ -2261,6 +2326,32 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                 }
 
                 if let Some(result)=connection_offline::message(&mut g,receiver,&sel_name,a){return result;}
+                if let Some(result)=session_offline::message(&mut g,receiver,&sel_name,a,mem){return result;}
+                if sel_name=="initWithDomain:code:userInfo:" && g.objc.object_class(receiver)==Some("NSError") {
+                    let domain=bundle_file_manager::path_string(&g,a,mem,a.args[2]).map(|s|s.into_owned()).unwrap_or_default();
+                    if domain.is_empty(){return StubOutcome::Return(0)}
+                    let description=format!("{domain} error {}",a.args[3]as i64);
+                    g.errors.insert(receiver,(a.args[3] as i64,description));g.error_details.insert(receiver,(a.args[2],a.args[4]));return StubOutcome::Return(receiver);
+                }
+                if sel_name=="initWithURL:" && matches!(g.objc.object_class(receiver),Some("NSURLRequest"|"NSMutableURLRequest")) {
+                    let Some(url)=g.urls.get(&a.args[2]).cloned()else{return StubOutcome::Return(0)};
+                    g.requests.insert(receiver,wineglass_host::HttpRequest::get(url));return StubOutcome::Return(receiver);
+                }
+                if sel_name=="performSelectorOnMainThread:withObject:waitUntilDone:" {
+                    let selector=a.args[2];
+                    let name=g.objc.selector_name(selector).map(str::to_owned).or_else(||mem.read_cstring(selector,256).ok().filter(|v|!v.is_empty()&&v.len()<256&&v.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b':'))));
+                    if let Some(name)=name {
+                        if let Some(imp)=g.objc.object_class(receiver).and_then(|c|g.objc.lookup_guest_imp(c,&name)) {
+                            if a.args[4]!=0 && a.on_main_thread {return StubOutcome::CallGuestWithArgs(imp,[receiver,selector,a.args[3],0,0,0,0,0]);}
+                            if a.args[4]==0&&g.pending_main.len()<256 {
+                                g.pending_main.push_back((std::time::Instant::now(),ButtonAction{target:receiver,selector,sender:a.args[3],imp},None));
+                                eprintln!("[wineglass:dispatch] queued guest main selector");
+                            }
+                        }
+                    }
+                    return StubOutcome::Return(0);
+                }
+
                 if let Some(result) = storyboard::instance_message(&mut g, receiver, &sel_name, a, mem) { return result; }
                 if let Some(value) = g.firebase_options.property(receiver, &sel_name) {
                     return StubOutcome::Return(value);
@@ -2412,6 +2503,9 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         }.copied().unwrap_or(0))
                     }
                     "count" if g.arrays.contains_key(&receiver)=>StubOutcome::Return(g.arrays[&receiver].len() as u64),
+                    "cStringUsingEncoding:" => {
+                        StubOutcome::Return(foundation_data::cstring_with_encoding(&mut g, a, mem).unwrap_or(0))
+                    }
                     "UTF8String"|"fileSystemRepresentation" if g.strings.contains_key(&receiver)=>{
                         let g = &mut *g;
                         let text = &g.strings[&receiver];
@@ -2508,6 +2602,28 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         StubOutcome::Return(if g.container.as_ref().is_some_and(|c|c.files.contains_key(&name)){
                             g.ns_string(format!("/app/{name}"))
                         }else{0})
+                    }
+                    "base64EncodedStringWithOptions:" | "base64EncodedString" if g.data_blobs.contains_key(&receiver) => {
+                        let options=if sel_name=="base64EncodedString" {0}else{a.args[2]};
+                        let value=foundation_data::encode_base64(&g,receiver,options);
+                        StubOutcome::Return(value.map_or(0,|value|g.ns_string(value)))
+                    }
+                    "domain" | "userInfo" if g.error_details.contains_key(&receiver) => {
+                        let (domain,info)=g.error_details[&receiver];StubOutcome::Return(if sel_name=="domain"{domain}else{info})
+                    }
+                    "setObject:forKey:" | "setObject:forKeyedSubscript:" if g.objc.object_class(receiver)==Some("NSMutableDictionary") => {
+                        let key=a.args[3];let value=a.args[2];if key==0{return StubOutcome::Return(0)}
+                        let text=bundle_file_manager::path_string(&g,a,mem,key).map(|s|s.into_owned());
+                        let existing=g.dictionaries.get(&receiver).and_then(|entries|entries.iter().position(|(id,_)|*id==key||text.as_ref().is_some_and(|text|bundle_file_manager::path_string(&g,a,mem,*id).is_some_and(|s|s==*text))));
+                        let entries=g.dictionaries.entry(receiver).or_default();if let Some(i)=existing{entries.remove(i);}if value!=0&&entries.len()<4096{entries.push((key,value));}StubOutcome::Return(0)
+                    }
+                    "name" | "reason" | "userInfo" if g.exceptions.contains_key(&receiver) => {
+                        let (name,reason,info)=g.exceptions[&receiver];
+                        StubOutcome::Return(match sel_name.as_str(){"name"=>name,"reason"=>reason,_=>info})
+                    }
+                    "rangeOfString:" => {
+                        let (location, length) = foundation_data::string_range(&g, a, mem);
+                        StubOutcome::Return2(location, length)
                     }
                     "dataUsingEncoding:" => {
                         StubOutcome::Return(foundation_data::encode_string(&mut g, a, mem))
@@ -3108,10 +3224,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         StubOutcome::Return(0)
                     }
                     "length" => {
-                        let len = g
-                            .strings
-                            .get(&receiver)
-                            .map(|s| s.len())
+                        let len = foundation_data::string_length(&g, a, mem)
                             .or_else(|| g.data_blobs.get(&receiver).map(|b| b.len()))
                             .unwrap_or(0);
                         StubOutcome::Return(len as u64)
@@ -3624,6 +3737,24 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
         );
     }
 
+    // Length-delimited lookup for the Swift Optional<Any> ABI.
+    registry.register(
+        "swift_getTypeByMangledNameInContext",
+        stub_handler(|a, mem, _| {
+            let name = usize::try_from(a.args[1])
+                .ok()
+                .filter(|&len| len <= 512)
+                .and_then(|len| mem.read_bytes(a.args[0], len).ok());
+            if name.as_deref() == Some(b"ypSg") {
+                return StubOutcome::Return(install_optional_any_metadata(mem));
+            }
+            eprintln!(
+                "[wineglass:swift] unsupported length-delimited type lookup len={}",
+                a.args[1]
+            );
+            StubOutcome::Return(0)
+        }),
+    );
     // `swift_getTypeByMangledNameInContext2(name, context) -> metadata`:
     // return the known guest metadata for a matching class name, else a
     // stable per-name scratch slot (identity semantics for cast checks).
@@ -4387,6 +4518,46 @@ fn format_swift_decimal(value: f64) -> String {
     } else {
         value.to_string()
     }
+}
+
+// Swift 64-bit Optional<Any> value witnesses: the four-word existential
+// uses a null type pointer for none. Unsupported ownership operations trap
+// instead of treating arbitrary reference-containing values as POD.
+fn install_optional_any_metadata(mem: &mut GuestMemory) -> u64 {
+    let base = wineglass_runtime::HEAP_BASE + wineglass_runtime::HEAP_SIZE - 0x3000;
+    let metadata = base + 0x100;
+    let witnesses = base + 0x1100;
+    let code = base + 0x2100;
+    let words: [u32; 21] = [
+        0xa9402428, 0xa9412c2a, 0xa9002408, 0xa9012c0a, 0xd65f03c0, 0xf9400c01, 0xb40000c1,
+        0xf85f8028, 0xb9405109, 0x37880089, 0xf9400508, 0xd61f0100, 0xd65f03c0, 0xd4200000,
+        0xf9400c08, 0xf100011f, 0x1a9f17e0, 0xd65f03c0, 0x34000041, 0xf9000c1f, 0xd65f03c0,
+    ];
+    for (i, word) in words.iter().enumerate() {
+        mem.write_u32(code + (i as u64) * 4, *word).unwrap();
+    }
+    mem.write_u64(metadata - 8, witnesses).unwrap();
+    mem.write_u64(metadata, 0x202).unwrap();
+    let trap = code + 0x34;
+    for (offset, value) in [
+        (0x00, trap),
+        (0x08, code + 0x14),
+        (0x10, trap),
+        (0x18, trap),
+        (0x20, code),
+        (0x28, trap),
+        (0x30, trap),
+        (0x38, trap),
+        (0x40, 32),
+        (0x48, 32),
+        (0x50, 0x230007),
+        (0x60, code + 0x38),
+        (0x68, code + 0x50),
+        (0x70, code + 0x48),
+    ] {
+        mem.write_u64(witnesses + offset, value).unwrap();
+    }
+    metadata
 }
 
 fn install_locale_metadata(mem: &mut GuestMemory) -> u64 {

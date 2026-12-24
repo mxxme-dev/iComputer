@@ -78,6 +78,12 @@ pub enum StubOutcome {
     CxxThreadKey,
     JumpBuffer(bool),
     MissingMessage,
+    /// Raise an actual guest Objective-C exception. The interpreter must unwind
+    /// to a verified landing pad, never return to the throwing instruction.
+    ObjcThrow {
+        object: u64,
+        class: String,
+    },
     TlvBootstrap,
     TlvAtExit,
     ErrnoAddress,

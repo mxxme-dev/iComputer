@@ -367,6 +367,7 @@ pub(super) fn message(
     }
     let (key_arg, kind) = match sel {
         "valueForKey:" | "objectForKey:" => (2, "get"),
+        "stringForKey:" => (2, "get_string"),
         "integerForKey:" => (2, "get_int"),
         "boolForKey:" => (2, "get_bool"),
         "floatForKey:" => (2, "get_float"),
@@ -388,6 +389,17 @@ pub(super) fn message(
     };
     if kind == "get" {
         return Some(Return(object(g, &key)));
+    }
+    if kind == "get_string" {
+        let value = g.user_defaults.domain.as_ref()?.values.get(&key);
+        let text = match value {
+            Some(Value::String(s)) if s.len() <= MAX_TEXT => Some(s.clone()),
+            Some(Value::Integer(i)) => Some(i.to_string()),
+            Some(Value::Real(v)) => Some(v.to_string()),
+            Some(Value::Boolean(v)) => Some(if *v { "1" } else { "0" }.to_owned()),
+            _ => None,
+        };
+        return Some(Return(text.map_or(0, |s| g.ns_string(s))));
     }
     if kind.starts_with("get_") {
         let n = g

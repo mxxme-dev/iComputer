@@ -1,5 +1,6 @@
 //! arm64 libc++ alternate String layout. Bytes are not required to be UTF-8.
 mod exception_storage;
+mod istream;
 mod nothrow;
 mod numeric;
 mod ostream;
@@ -433,6 +434,30 @@ fn grow_by(mem: &mut GuestMemory, heap: &mut HeapState, args: [u64; 8]) -> Optio
 }
 
 pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
+    istream::install(reg);
+    // basic_string::copy copies raw bytes and does not append NUL.
+    reg.register(
+        "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4copyEPcmm",
+        stub_handler(|a, mem, _| {
+            let [obj, dest, count, pos, ..] = a.args;
+            let Some(data) = read(mem, obj) else {
+                return StubOutcome::Exit(134);
+            };
+            if pos > data.len() as u64 {
+                return StubOutcome::Exit(134);
+            }
+            let take = count.min(data.len() as u64 - pos) as usize;
+            if take != 0
+                && mem
+                    .write_bytes(dest, &data[pos as usize..pos as usize + take])
+                    .is_err()
+            {
+                return StubOutcome::Exit(134);
+            }
+            StubOutcome::Return(take as u64)
+        }),
+    );
+
     // Darwin libc++ steady_clock::time_point holds an int64 nanosecond duration.
     reg.register(
         "_ZNSt3__16chrono12steady_clock3nowEv",
@@ -492,6 +517,29 @@ pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
     );
 
     ostream::install(reg);
+    // Darwin libc++ random_device draws from the host operating-system RNG.
+    for variant in ["C1", "C2"] {
+        reg.register(
+            &format!("_ZNSt3__113random_device{variant}ERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE"),
+            stub_handler(|a, _, _| StubOutcome::Return(a.args[0])),
+        );
+    }
+    for variant in ["D1", "D2"] {
+        reg.register(
+            &format!("_ZNSt3__113random_device{variant}Ev"),
+            stub_handler(|_, _, _| StubOutcome::Return(0)),
+        );
+    }
+    reg.register(
+        "_ZNSt3__113random_deviceclEv",
+        stub_handler(|_, _, _| {
+            let mut bytes = [0u8; 4];
+            match getrandom::fill(&mut bytes) {
+                Ok(()) => StubOutcome::Return(u32::from_ne_bytes(bytes) as u64),
+                Err(_) => StubOutcome::Exit(134),
+            }
+        }),
+    );
 
     // Narrow libc++ output streams. Store the buffer in the guest stringbuf's
     // own basic_string so its destructor follows the normal allocator path.

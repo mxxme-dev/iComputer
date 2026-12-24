@@ -423,6 +423,7 @@ pub struct Machine {
     native_block_coverage: Option<Box<native_block_coverage::Coverage>>,
     diagnostic_markers: diagnostic_markers::DiagnosticMarkers,
     cxx_images: Vec<cxx_unwind::Image>,
+    objc_catches: BTreeMap<u64, (u64, u64, bool)>,
     sorting: bool,
     threads: pthreads::Threads,
     guest_callbacks: stub_callbacks::GuestCallbacks,
@@ -473,6 +474,7 @@ impl Machine {
             .then(Box::default),
             diagnostic_markers: diagnostic_markers::DiagnosticMarkers::default(),
             cxx_images: Vec::new(),
+            objc_catches: BTreeMap::new(),
             sorting: false,
             threads: pthreads::Threads::default(),
             guest_callbacks: stub_callbacks::GuestCallbacks::default(),
@@ -1713,6 +1715,42 @@ impl Machine {
                         line: self.cpu.x[2] as u32,
                         expression: string(3),
                     });
+                }
+                Some(StubOutcome::ObjcThrow { object, class }) => {
+                    if self.try_objc_throw(object, &class, call_site) {
+                        return Ok(None);
+                    }
+                    return Err(ExecError::UnsupportedExceptionUnwind {
+                        symbol: res.name.clone(),
+                        call_site,
+                    });
+                }
+                None if res.name.trim_start_matches('_') == "objc_exception_throw" => {
+                    return Err(ExecError::UnsupportedExceptionUnwind {
+                        symbol: res.name.clone(),
+                        call_site,
+                    });
+                }
+                None if res.name.trim_start_matches('_') == "objc_begin_catch" => {
+                    let Some(object) = self.objc_begin_catch(args[0]) else {
+                        return Err(ExecError::UnsupportedExceptionUnwind {
+                            symbol: res.name.clone(),
+                            call_site,
+                        });
+                    };
+                    self.cpu.x[0] = object;
+                    self.cpu.pc = call_site;
+                    return Ok(None);
+                }
+                None if res.name.trim_start_matches('_') == "objc_end_catch" => {
+                    if !self.objc_end_catch() {
+                        return Err(ExecError::UnsupportedExceptionUnwind {
+                            symbol: res.name.clone(),
+                            call_site,
+                        });
+                    }
+                    self.cpu.pc = call_site;
+                    return Ok(None);
                 }
                 Some(StubOutcome::MissingMessage) => {
                     self.return_empty(call_site);

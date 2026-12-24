@@ -312,6 +312,12 @@ fn service_main_queue(
             eprintln!("[compatibility] offline connection failure callback: {e}");
         }
     }
+    let sessions = state.lock().unwrap().take_session_work();
+    for (imp, block, error) in sessions {
+        if let Err(e) = machine.call_guest_callback(imp, &[block, 0, 0, error], &[], 12_000_000) {
+            eprintln!("[compatibility] offline session completion: {e}");
+        }
+    }
     let storekit = state.lock().unwrap().take_storekit_work();
     for (imp, args) in storekit {
         if let Err(e) = machine.call_guest_callback(imp, &args, &[], 12_000_000) {

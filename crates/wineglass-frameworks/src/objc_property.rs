@@ -350,7 +350,7 @@ fn fail(message: &str, site: u64) -> StubOutcome {
 }
 
 pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
-    let blocks: BlockCopies = Default::default();
+    let blocks = state.lock().unwrap().block_copies.clone();
     let byrefs: BlockCopies = Default::default();
     let byref_assign = byrefs.clone();
     let nested_blocks = blocks.clone();
@@ -454,73 +454,67 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
         );
     }
     let st = state.clone();
-    reg.register(
-        "objc_setProperty_atomic_copy",
-        stub_handler(move |a, mem, _| {
-            let [object, _, value, offset, ..] = a.args;
-            let Some(slot) = slot(mem, object, offset) else {
-                return fail("invalid copy-property ivar", a.call_site);
-            };
-            match copy_block(mem, &a.addr_names, &blocks, value) {
-                Ok(Some(c)) => {
-                    if let Some(helper) = c.helper {
-                        let state = st.clone();
-                        return StubOutcome::GuestCallback(GuestCallback::new(
-                            helper,
-                            [c.object, value, 0, 0, 0, 0, 0, 0],
-                            move |_, mem| match swap_and_release(&state, mem, slot, c.object) {
-                                Ok(Some(release)) => GuestCallbackResult::Call(release),
-                                Ok(None) => GuestCallbackResult::Return(0),
-                                Err(error) => GuestCallbackResult::Fail(error),
-                            },
-                        ));
-                    }
-                    return match swap_and_release(&st, mem, slot, c.object) {
-                        Ok(Some(release)) => StubOutcome::GuestCallback(release),
-                        Ok(None) => StubOutcome::Return(0),
-                        Err(error) => fail(error, a.call_site),
-                    };
-                }
-                Ok(None) => {}
-                Err(error) => return fail(error, a.call_site),
-            }
-            let mut g = st.lock().unwrap();
-            if value != 0 {
-                if let Some(copy) = guest_method(&mut g, mem, value, "copyWithZone:") {
-                    // -copyWithZone: returns an owned value; don't retain it again.
-                    drop(g);
+    let copy_set = stub_handler(move |a, mem, _| {
+        let [object, _, value, offset, ..] = a.args;
+        let Some(slot) = slot(mem, object, offset) else {
+            return fail("invalid copy-property ivar", a.call_site);
+        };
+        match copy_block(mem, &a.addr_names, &blocks, value) {
+            Ok(Some(c)) => {
+                if let Some(helper) = c.helper {
                     let state = st.clone();
                     return StubOutcome::GuestCallback(GuestCallback::new(
-                        copy.imp,
-                        [value, copy.selector, 0, 0, 0, 0, 0, 0],
-                        move |response, mem| match swap_and_release(
-                            &state,
-                            mem,
-                            slot,
-                            response.x[0],
-                        ) {
+                        helper,
+                        [c.object, value, 0, 0, 0, 0, 0, 0],
+                        move |_, mem| match swap_and_release(&state, mem, slot, c.object) {
                             Ok(Some(release)) => GuestCallbackResult::Call(release),
                             Ok(None) => GuestCallbackResult::Return(0),
                             Err(error) => GuestCallbackResult::Fail(error),
                         },
                     ));
                 }
+                return match swap_and_release(&st, mem, slot, c.object) {
+                    Ok(Some(release)) => StubOutcome::GuestCallback(release),
+                    Ok(None) => StubOutcome::Return(0),
+                    Err(error) => fail(error, a.call_site),
+                };
             }
-            let owned = native_copy(&mut g, mem, &a.addr_names, value);
-            drop(g);
-            let Some(owned) = owned else {
-                return fail(
-                    "value has no supported copyWithZone: implementation",
-                    a.call_site,
-                );
-            };
-            match swap_and_release(&st, mem, slot, owned) {
-                Ok(Some(release)) => StubOutcome::GuestCallback(release),
-                Ok(None) => StubOutcome::Return(0),
-                Err(error) => fail(error, a.call_site),
+            Ok(None) => {}
+            Err(error) => return fail(error, a.call_site),
+        }
+        let mut g = st.lock().unwrap();
+        if value != 0 {
+            if let Some(copy) = guest_method(&mut g, mem, value, "copyWithZone:") {
+                // -copyWithZone: returns an owned value; don't retain it again.
+                drop(g);
+                let state = st.clone();
+                return StubOutcome::GuestCallback(GuestCallback::new(
+                    copy.imp,
+                    [value, copy.selector, 0, 0, 0, 0, 0, 0],
+                    move |response, mem| match swap_and_release(&state, mem, slot, response.x[0]) {
+                        Ok(Some(release)) => GuestCallbackResult::Call(release),
+                        Ok(None) => GuestCallbackResult::Return(0),
+                        Err(error) => GuestCallbackResult::Fail(error),
+                    },
+                ));
             }
-        }),
-    );
+        }
+        let owned = native_copy(&mut g, mem, &a.addr_names, value);
+        drop(g);
+        let Some(owned) = owned else {
+            return fail(
+                "value has no supported copyWithZone: implementation",
+                a.call_site,
+            );
+        };
+        match swap_and_release(&st, mem, slot, owned) {
+            Ok(Some(release)) => StubOutcome::GuestCallback(release),
+            Ok(None) => StubOutcome::Return(0),
+            Err(error) => fail(error, a.call_site),
+        }
+    });
+    reg.register("objc_setProperty_atomic_copy", copy_set.clone());
+    reg.register("objc_setProperty_nonatomic_copy", copy_set);
 
     reg.register(
         "objc_getProperty",

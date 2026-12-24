@@ -27,44 +27,50 @@ fn integer_text(
     if width > MAX_WIDTH {
         return None;
     }
-    let value = if bits == 32 {
+    let value = if bits == 1 {
+        u64::from(value as u8 != 0)
+    } else if bits == 32 {
         value as u32 as u64
     } else {
         value
     };
     let mut prefix = String::new();
-    let digits = match flags & 0x4a {
-        0x8 => {
-            if value != 0 && flags & 0x200 != 0 {
-                prefix.push_str(if flags & 0x4000 != 0 { "0X" } else { "0x" });
-            }
-            if flags & 0x4000 != 0 {
-                format!("{value:X}")
-            } else {
-                format!("{value:x}")
-            }
-        }
-        0x40 => {
-            if value != 0 && flags & 0x200 != 0 {
-                prefix.push('0');
-            }
-            format!("{value:o}")
-        }
-        _ => {
-            if signed {
-                let n = if bits == 32 {
-                    value as i32 as i64
-                } else {
-                    value as i64
-                };
-                if n < 0 {
-                    prefix.push('-');
-                } else if flags & 0x800 != 0 {
-                    prefix.push('+');
+    let digits = if bits == 1 && flags & 1 != 0 {
+        if value == 0 { "false" } else { "true" }.to_owned()
+    } else {
+        match flags & 0x4a {
+            0x8 => {
+                if value != 0 && flags & 0x200 != 0 {
+                    prefix.push_str(if flags & 0x4000 != 0 { "0X" } else { "0x" });
                 }
-                n.unsigned_abs().to_string()
-            } else {
-                value.to_string()
+                if flags & 0x4000 != 0 {
+                    format!("{value:X}")
+                } else {
+                    format!("{value:x}")
+                }
+            }
+            0x40 => {
+                if value != 0 && flags & 0x200 != 0 {
+                    prefix.push('0');
+                }
+                format!("{value:o}")
+            }
+            _ => {
+                if signed {
+                    let n = if bits == 32 {
+                        value as i32 as i64
+                    } else {
+                        value as i64
+                    };
+                    if n < 0 {
+                        prefix.push('-');
+                    } else if flags & 0x800 != 0 {
+                        prefix.push('+');
+                    }
+                    n.unsigned_abs().to_string()
+                } else {
+                    value.to_string()
+                }
             }
         }
     };
@@ -160,6 +166,7 @@ fn insert(mem: &mut GuestMemory, stream: u64, value: u64, bits: u32, signed: boo
 
 pub(super) fn install(reg: &mut StubRegistry) {
     for (symbol, bits, signed) in [
+        ("b", 1, false),
         ("i", 32, true),
         ("j", 32, false),
         ("l", 64, true),
@@ -203,6 +210,9 @@ mod tests {
     #[test]
     fn integer_format_sign_base_prefix_alignment() {
         for (n, b, s, f, w, fill, out) in [
+            (1, 1, false, 2, 0, b' ', "1"),
+            (0, 1, false, 1, 7, b'_', "__false"),
+            (1, 1, false, 0x21, 7, b'_', "true___"),
             (u64::from(u32::MAX), 32, true, 2, 0, b' ', "-1"),
             (u64::from(u32::MAX), 32, true, 0x4208, 0, b' ', "0XFFFFFFFF"),
             (12, 32, true, 0x812, 6, b'0', "+00012"),
