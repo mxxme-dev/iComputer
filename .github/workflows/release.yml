@@ -61,17 +61,21 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $dist = Join-Path $env:RUNNER_TEMP 'wineglass-windows'
           New-Item -ItemType Directory -Path $dist | Out-Null
-          $asset = Join-Path $dist 'Wineglass-Windows-x86_64.exe'
+          if ($env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid build commit SHA' }
+          $short = $env:GITHUB_SHA.Substring(0, 7)
+          $filename = "Wineglass-$short-Windows-x86_64.exe"
+          $asset = Join-Path $dist $filename
           Copy-Item -LiteralPath 'crates/wineglass-launcher/target/release/wineglass-launcher.exe' -Destination $asset
           $process = Start-Process -FilePath $asset -ArgumentList '--verify-bundle' -WorkingDirectory $dist -WindowStyle Hidden -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "Windows bundle verification failed: $($process.ExitCode)" }
           $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
           "sha256=$hash" >> $env:GITHUB_OUTPUT
+          "filename=$filename" >> $env:GITHUB_OUTPUT
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: wineglass-release-windows
-          path: ${{ runner.temp }}/wineglass-windows/Wineglass-Windows-x86_64.exe
+          path: ${{ runner.temp }}/wineglass-windows/${{ steps.asset.outputs.filename }}
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
@@ -138,7 +142,10 @@ jobs:
           tools=$(mktemp -d "$RUNNER_TEMP/wineglass-tools.XXXXXX")
           dist="$RUNNER_TEMP/wineglass-linux"
           mkdir "$dist"
-          asset="$dist/Wineglass-Linux-x86_64.AppImage"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          short="${GITHUB_SHA:0:7}"
+          filename="Wineglass-$short-Linux-x86_64.AppImage"
+          asset="$dist/$filename"
 
           download() {
             local url="$1" path="$2" sha="$3"
@@ -165,12 +172,12 @@ jobs:
             env -u DISPLAY -u WAYLAND_DISPLAY APPIMAGE_EXTRACT_AND_RUN=1 "$asset" --verify-bundle
           )
           read -r hash _ < <(sha256sum "$asset")
-          printf 'sha256=%s\n' "$hash" >> "$GITHUB_OUTPUT"
+          printf 'sha256=%s\nfilename=%s\n' "$hash" "$filename" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: wineglass-release-linux
-          path: ${{ runner.temp }}/wineglass-linux/Wineglass-Linux-x86_64.AppImage
+          path: ${{ runner.temp }}/wineglass-linux/${{ steps.asset.outputs.filename }}
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
@@ -204,8 +211,10 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/release-assets"
           [[ "$WINDOWS_SHA" =~ ^[0-9a-f]{64}$ && "$LINUX_SHA" =~ ^[0-9a-f]{64}$ ]]
-          win=windows/Wineglass-Windows-x86_64.exe
-          linux=linux/Wineglass-Linux-x86_64.AppImage
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          short="${GITHUB_SHA:0:7}"
+          win="windows/Wineglass-$short-Windows-x86_64.exe"
+          linux="linux/Wineglass-$short-Linux-x86_64.AppImage"
           [[ -f "$win" && -s "$win" && ! -L "$win" && -f "$linux" && -s "$linux" && ! -L "$linux" ]]
           printf '%s  %s\n%s  %s\n' "$WINDOWS_SHA" "$win" "$LINUX_SHA" "$linux" | sha256sum -c -
 
@@ -231,4 +240,4 @@ jobs:
             "$short" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" > "$RUNNER_TEMP/notes.md"
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "Wineglass $short" --latest="$latest" --notes-file "$RUNNER_TEMP/notes.md" \
-            windows/Wineglass-Windows-x86_64.exe linux/Wineglass-Linux-x86_64.AppImage
+            "windows/Wineglass-$short-Windows-x86_64.exe" "linux/Wineglass-$short-Linux-x86_64.AppImage"

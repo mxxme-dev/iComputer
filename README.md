@@ -41,18 +41,18 @@ Pre-built binaries are available on [GitHub Releases](https://github.com/mxxme-d
 
 | Platform | Asset | Verification |
 | :--- | :--- | :--- |
-| **Windows x86-64** | `Wineglass-Windows-x86_64.exe` | Local one-file bundle passed `--verify-bundle`; 13 launcher tests passed |
-| **Linux x86-64** | `Wineglass-Linux-x86_64.AppImage` | Staging fixture passed; clean AppImage launch and live gameplay still need hosted/native testing |
+| **Windows x86-64** | `Wineglass-<commit>-Windows-x86_64.exe` | Local one-file bundle passed `--verify-bundle`; 13 launcher tests passed |
+| **Linux x86-64** | `Wineglass-<commit>-Linux-x86_64.AppImage` | Staging fixture passed; clean AppImage launch and live gameplay still need hosted/native testing |
 | **Android ARM64** | CI-signed APK | Installs and runs on real ARM64 hardware; preserves imported IPAs, containers, and saves across updates |
 
 The Windows executable includes both the launcher and the Wineglass translation runtime—you do not need to download Wineglass separately. A **Vulkan-capable graphics driver** and Windows system libraries are required. If `VCRUNTIME140.dll` is missing, install the [Microsoft Visual C++ v14 Redistributable (x64)](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/).
 
 ## Quickstart
 
-1. Download a build from Releases: open `Wineglass-Windows-x86_64.exe`, install the Android APK, or make the Linux AppImage executable and run it:
+1. Download a build from Releases: open `Wineglass-<commit>-Windows-x86_64.exe`, install the Android APK, or make the Linux AppImage executable and run it (replace `abcdef0` with the actual seven-character commit identifier):
    ```sh
-   chmod +x Wineglass-Linux-x86_64.AppImage
-   ./Wineglass-Linux-x86_64.AppImage
+   chmod +x Wineglass-abcdef0-Linux-x86_64.AppImage
+   ./Wineglass-abcdef0-Linux-x86_64.AppImage
    ```
 2. In the launcher, import or select a trusted, unencrypted ARM64 iPhoneOS `.ipa` (or paste its file path on desktop if the picker is unavailable). Source-built runtimes also accept supported `.app` bundles.
 3. Launch the app from the library. It opens in a native window; touch works natively on Android, and your pointer acts as touch input on desktop. Keep it offline for the first test.
