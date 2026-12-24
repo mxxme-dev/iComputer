@@ -9,6 +9,7 @@ Wineglass is experimental. It supports selected ARM64 iPhoneOS apps and APIs, no
 | Project-owned Mach-O fixtures | Headless guest execution and the native guest calculator scene; the calculator uses real guest callbacks. | General application or device compatibility. |
 | External StandardCalculator | An independently built unsigned ARM64 Release app opens and accepts calculator input. Addition, clear, and editing have focused regression coverage. | The older Debug dylib layout, Apple's Calculator, or Linux interactive parity. See the [target audit](targets/standardcalculator-imports.md). |
 | Geometry Dash 2.208 | The local menu and gameplay render, and test runs produced audio. A user playtest reached the end of Stereo Madness. | The fix for a crash after level clear has unit and smoke coverage only, not a verified full replay. Occasional loading stalls and audio gaps remain; icon-menu audio and full editor behavior need testing. Windows save-and-reopen retained progress in a live user test. |
+| Hill Climb Racing 1.69.0 | Windows offline playtest reached the menu and drove 62 m, collected 60 coins and a gem in a headless 900-tick run; interactive play was confirmed. | Terrain lighting is approximated; additional stages, sound, complete save behavior and online services are not verified. |
 
 The Geometry Dash **Featured** screen remains blank in online testing. The transfer fails before connecting. A visible menu, PCM output, or a passing API test is not evidence that every screen, audio path, or server feature works.
 
