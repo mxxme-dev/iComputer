@@ -5,6 +5,7 @@
 mod audio_dsp;
 #[cfg(test)]
 mod backend_contract;
+mod bit_reverse_loop;
 mod cxx_unwind;
 mod decoded_blocks;
 mod diagnostic_markers;
@@ -354,12 +355,56 @@ type NativeBranchObserver = Box<dyn FnMut(u64, &CpuState, &mut GuestMemory) + Se
 /// Side-effect-free memory reads only. A successful translation reports the
 /// exact number of guest instructions executed. None leaves the CPU untouched.
 pub type NativeBlock = fn(&mut CpuState, &GuestMemory) -> Option<u32>;
+// A tiny negative filter avoids a binary search at ordinary BL sites.
+// A filter hit is never sufficient: verify membership in the sorted list.
+struct NativeCallSiteIndex {
+    sites: Box<[u64]>,
+    occupied: Box<[u64; 1024]>,
+}
+
+impl NativeCallSiteIndex {
+    #[inline]
+    fn bucket(pc: u64) -> usize {
+        (((pc >> 2) ^ (pc >> 13) ^ (pc >> 24)) & 0xffff) as usize
+    }
+
+    fn new(mut sites: Vec<u64>) -> Self {
+        sites.sort_unstable();
+        sites.dedup();
+        let mut occupied = Box::new([0u64; 1024]);
+        for &pc in &sites {
+            let at = Self::bucket(pc);
+            occupied[at >> 6] |= 1u64 << (at & 63);
+        }
+        Self {
+            sites: sites.into_boxed_slice(),
+            occupied,
+        }
+    }
+
+    #[inline]
+    fn contains(&self, pc: u64) -> bool {
+        let at = Self::bucket(pc);
+        (self.occupied[at >> 6] & (1u64 << (at & 63))) != 0 && self.sites.binary_search(&pc).is_ok()
+    }
+
+    #[inline]
+    fn intersects(&self, start: u64, end: u64) -> bool {
+        self.sites
+            .get(self.sites.partition_point(|&pc| pc < start))
+            .is_some_and(|&pc| pc < end)
+    }
+}
+
 pub struct Machine {
     pub native_block: Option<(u64, u32, NativeBlock)>,
     decoded_blocks: Option<Box<decoded_blocks::Cache>>,
     leaf_mask: Option<Box<leaf_mask::Cache>>,
     /// Optional fast path for verified BL call sites. False executes the guest routine.
     pub native_calls: Option<(Vec<u64>, NativeCall)>,
+    // Immutable sorted exact-site index for large sets of verified native calls.
+    // Keep the legacy public list and its caller-defined ordering unchanged.
+    indexed_native_calls: Option<(NativeCallSiteIndex, NativeCall)>,
     pub native_branch_observer: Option<(Vec<(u64, u32, u64)>, NativeBranchObserver)>,
     pub cpu: CpuState,
     pub memory: GuestMemory,
@@ -392,6 +437,8 @@ pub struct Machine {
     fast_audio_dsp_seen: u8,
     fast_gc_scan: bool,
     fast_gc_scan_seen: u8,
+    fast_bit_reverse: bool,
+    fast_bit_reverse_seen: bool,
     pub auto_stub: bool,
     auto_stub_calls: BTreeMap<u64, u64>,
 }
@@ -446,7 +493,11 @@ impl Machine {
             fast_gc_scan: std::env::var_os("WINEGLASS_FAST_GC_SCAN").as_deref()
                 == Some(std::ffi::OsStr::new("1")),
             fast_gc_scan_seen: 0,
+            fast_bit_reverse: std::env::var_os("WINEGLASS_FAST_BIT_REVERSE").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
+            fast_bit_reverse_seen: false,
             native_calls: None,
+            indexed_native_calls: None,
             native_branch_observer: None,
             native_block: None,
             leaf_mask: (std::env::var_os("WINEGLASS_FAST_LEAF_MASK").as_deref()
@@ -458,6 +509,24 @@ impl Machine {
             auto_stub: false,
             auto_stub_calls: BTreeMap::new(),
         }
+    }
+
+    /// Replace the indexed exact-call hook. Sort and deduplicate once at install
+    /// time, then perform logarithmic lookups on BL dispatch and range guards.
+    /// The legacy hook, if present, still executes first.
+    pub fn set_indexed_native_calls(&mut self, sites: Vec<u64>, handler: NativeCall) {
+        self.indexed_native_calls = Some((NativeCallSiteIndex::new(sites), handler));
+    }
+
+    #[inline]
+    fn has_native_call_site(&self, pc: u64) -> bool {
+        self.native_calls
+            .as_ref()
+            .is_some_and(|(sites, _)| sites.contains(&pc))
+            || self
+                .indexed_native_calls
+                .as_ref()
+                .is_some_and(|(sites, _)| sites.contains(pc))
     }
 
     pub fn set_instruction_observer(&mut self, observer: Option<InstructionObserver>) {
@@ -910,6 +979,48 @@ impl Machine {
         n
     }
 
+    #[cold]
+    #[inline(never)]
+    fn try_bit_reverse_candidate(&mut self, word: u32, budget: u32) -> u32 {
+        let pc = self.cpu.pc;
+        let Some(end) = bit_reverse_loop::span(word).and_then(|bytes| pc.checked_add(bytes as u64))
+        else {
+            return 0;
+        };
+        let inside = |at: u64| (pc..end).contains(&at);
+        if inside(EXIT_SENTINEL)
+            || inside(stub_callbacks::CALLBACK_RETURN)
+            || (!self.stub_range.is_empty()
+                && pc <= *self.stub_range.end()
+                && *self.stub_range.start() < end)
+            || self.native_block.is_some_and(|(entry, _, _)| inside(entry))
+            || self
+                .native_calls
+                .as_ref()
+                .is_some_and(|(sites, _)| sites.iter().copied().any(inside))
+            || self
+                .indexed_native_calls
+                .as_ref()
+                .is_some_and(|(sites, _)| sites.intersects(pc, end))
+            || self
+                .native_branch_observer
+                .as_ref()
+                .is_some_and(|(edges, _)| edges.iter().any(|&(at, _, _)| inside(at)))
+        {
+            return 0;
+        }
+        let retired = bit_reverse_loop::try_loop(word, &mut self.cpu, &mut self.memory, budget);
+        if retired != 0 && !self.fast_bit_reverse_seen {
+            self.fast_bit_reverse_seen = true;
+            if std::env::var_os("WINEGLASS_RESOURCE_PHASE_TRACE").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
+                eprintln!("[bit-reverse] first verified integer loop pc={pc:#x}, retired {retired} guest instructions");
+            }
+        }
+        retired
+    }
+
     fn try_leaf_mask_candidate(&mut self, pc: u64, word: u32, budget: u32) -> u32 {
         if budget < leaf_mask::MIN_STEPS {
             return 0;
@@ -932,6 +1043,10 @@ impl Machine {
                 .native_calls
                 .as_ref()
                 .is_some_and(|(sites, _)| sites.iter().copied().any(inside))
+            || self
+                .indexed_native_calls
+                .as_ref()
+                .is_some_and(|(sites, _)| sites.intersects(pc, end))
             || self
                 .native_branch_observer
                 .as_ref()
@@ -1071,6 +1186,7 @@ impl Machine {
                         *self.stub_range.start(),
                         *self.stub_range.end(),
                         self.native_block.map(|(at, _, _)| at),
+                        self.fast_bit_reverse,
                     );
                     match res {
                         Ok(0) => {}
@@ -1119,15 +1235,17 @@ impl Machine {
                     continue;
                 }
             }
+            if bit_reverse_loop::span(word).is_some() && self.fast_bit_reverse {
+                let n = self.try_bit_reverse_candidate(word, max_count - done);
+                if n != 0 {
+                    self.steps += u64::from(n);
+                    done += n;
+                    continue;
+                }
+            }
             // Verified call-site hooks (including exact ASTC replay) still run once
             // in the worker's existing scalar path, with the original register order.
-            if WORKER
-                && word & 0xfc00_0000 == 0x9400_0000
-                && self
-                    .native_calls
-                    .as_ref()
-                    .is_some_and(|(sites, _)| sites.contains(&pc))
-            {
+            if WORKER && word & 0xfc00_0000 == 0x9400_0000 && self.has_native_call_site(pc) {
                 break;
             }
             // Only leave the slice for a taken back edge whose first opcode
@@ -1870,6 +1988,11 @@ impl Machine {
                 self.cpu.x[30] = next;
                 if let Some((sites, handler)) = &mut self.native_calls {
                     if sites.contains(&pc) && handler(pc, &mut self.cpu, &mut self.memory) {
+                        return true;
+                    }
+                }
+                if let Some((sites, handler)) = &mut self.indexed_native_calls {
+                    if sites.contains(pc) && handler(pc, &mut self.cpu, &mut self.memory) {
                         return true;
                     }
                 }
@@ -3151,14 +3274,6 @@ impl Machine {
             self.cpu.set_q((w & 31) as usize, value);
             return Ok(());
         }
-        // UADDLV across unsigned byte lanes.
-        if w & 0xbfff_fc00 == 0x2e30_3800 {
-            let bytes = self.cpu.get_q(((w >> 5) & 31) as usize).to_le_bytes();
-            let n = if w & (1 << 30) == 0 { 8 } else { 16 };
-            let sum = bytes[..n].iter().map(|&v| v as u128).sum();
-            self.cpu.set_q((w & 31) as usize, sum);
-            return Ok(());
-        }
         // UMOV from a byte, halfword, word or doubleword lane.
         if w & 0xbfe0_fc00 == 0x0e00_3c00 {
             let imm = (w >> 16) & 31;
@@ -3973,7 +4088,32 @@ fn extend_reg(v: u64, option: u32, _sf: u32) -> u64 {
 }
 
 /// Decode a logical-immediate bitmask (ARM "DecodeBitMasks").
+/// There are only 13 encoded bits. Compute the same masks at build time
+/// rather than repeatedly rotating and replicating them inside hot loops.
+/// The old decoder never produces a zero mask for a successful encoding.
+#[inline]
 fn decode_bitmask(n_bit: u32, immr: u32, imms: u32) -> Option<u64> {
+    let mask = LOGICAL_IMMEDIATE_MASKS[((n_bit << 12) | (immr << 6) | imms) as usize];
+    (mask != 0).then_some(mask)
+}
+
+static LOGICAL_IMMEDIATE_MASKS: [u64; 8192] = {
+    let mut masks = [0; 8192];
+    let mut i = 0;
+    while i < masks.len() {
+        let n = (i >> 12) as u32;
+        let r = ((i >> 6) & 63) as u32;
+        let s = (i & 63) as u32;
+        masks[i] = match decode_bitmask_reference(n, r, s) {
+            Some(mask) => mask,
+            None => 0,
+        };
+        i += 1;
+    }
+    masks
+};
+
+const fn decode_bitmask_reference(n_bit: u32, immr: u32, imms: u32) -> Option<u64> {
     let combined = ((n_bit as u32) << 6) | ((!imms) & 0x3F);
     if combined == 0 {
         return None;
@@ -5339,3 +5479,75 @@ mod tests {
 mod simple_dispatch_tests;
 #[cfg(test)]
 mod slice_dispatch_tests;
+
+#[cfg(test)]
+#[test]
+fn file_hash_simd_normalizes_ascii_words() {
+    // Synthetic filename words exercise sign widening, case/slash masks,
+    // shifts, EXT, BSL, BIT and horizontal reduction together.
+    let words = [
+        0x4f020781, // MOVI V1.4S,#0x5c
+        0x6f020402, // MVNI V2.4S,#0x40
+        0x4f000743, // MOVI V3.4S,#0x1a
+        0x0f08a4c6, // SSHLL V6.8H,V6.8B,#0
+        0x0f10a4d0, // SSHLL V16.4S,V6.4H,#0
+        0x6e102211, // EXT V17.16B,V16.16B,V16.16B,#4
+        0x2ea04632, // USHL V18.2S,V17.2S,V0.2S
+        0x6ea18e13, // CMEQ V19.4S,V16.4S,V1.4S
+        0x0e661046, // SADDW V6.4S,V2.4S,V6.4H
+        0x6ea63466, // CMHI V6.4S,V3.4S,V6.4S
+        0x0e1c3e0b, // UMOV W11,V16.S[3]
+        0x53081d6b, // LSL W11,W11,#24
+        0x6e126230, // EXT V16.16B,V17.16B,V18.16B,#12
+        0x4e1c1d70, // INS V16.S[3],W11
+        0x4ea48611, // ADD V17.4S,V16.4S,V4.4S
+        0x6e701e26, // BSL V6.16B,V17.16B,V16.16B
+        0x6eb31ca6, // BIT V6.16B,V5.16B,V19.16B
+        0x4eb1b8c6, // ADDV S6,V6.4S
+    ];
+    let pc = 0x1000;
+    for input in [
+        *b"Ab\\Z",
+        *b"ABCD",
+        *b"bc/d",
+        *b"z09!",
+        *b"\\\\\\\\",
+        *b"aZ{[",
+        *b"NAME",
+    ] {
+        let mut mem = GuestMemory::new();
+        mem.map_region(pc, 4 * words.len() as u64);
+        for (i, &word) in words.iter().enumerate() {
+            mem.write_u32(pc + 4 * i as u64, word).unwrap();
+        }
+        let mut m = Machine::new(CpuState::new(pc, 0), mem, StubRegistry::new(), vec![]);
+        m.cpu.set_q(6, u128::from(u32::from_le_bytes(input)));
+        m.cpu.set_q(0, 0x00000010_00000008);
+        m.cpu.set_q(4, 0x20000000_00200000_00002000_00000020);
+        m.cpu.set_q(5, 0x2f000000_002f0000_00002f00_0000002f);
+        let mut history = Vec::new();
+        for word in words {
+            m.step().unwrap();
+            history.push((
+                word,
+                m.cpu.get_q(6),
+                m.cpu.get_q(16),
+                m.cpu.get_q(17),
+                m.cpu.get_q(18),
+                m.cpu.get_q(19),
+            ));
+        }
+        let expected = u32::from_le_bytes(input.map(|c| {
+            if c == b'\\' {
+                b'/'
+            } else {
+                c.to_ascii_lowercase()
+            }
+        }));
+        assert_eq!(
+            m.cpu.get_q(6),
+            u128::from(expected),
+            "input={input:?}; history={history:x?}"
+        );
+    }
+}

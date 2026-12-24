@@ -1,9 +1,36 @@
-//! AdvSIMD cross-vector extrema in the ordinary integer element formats.
+//! AdvSIMD cross-vector extrema and widening integer sums.
 use super::CpuState;
 
 impl CpuState {
     #[inline]
     pub(super) fn vector_reduce(&mut self, w: u32) -> Option<()> {
+        // SADDLV/UADDLV widen each lane before summing into a scalar.
+        if w & 0x9f3f_fc00 == 0x0e30_3800 {
+            let q = (w >> 30) & 1;
+            let size = (w >> 22) & 3;
+            if size == 3 || (size == 2 && q == 0) {
+                return None;
+            }
+            let bits = 8 << size;
+            let width = 64 << q;
+            let mask = (1u128 << bits) - 1;
+            let signed = w & (1 << 29) == 0;
+            let data = self.get_q(((w >> 5) & 31) as usize);
+            let mut sum = 0i128;
+            for shift in (0..width).step_by(bits) {
+                let lane = (data >> shift) & mask;
+                sum += if signed && lane & (1 << (bits - 1)) != 0 {
+                    lane as i128 - (1i128 << bits)
+                } else {
+                    lane as i128
+                };
+            }
+            self.set_q(
+                (w & 31) as usize,
+                (sum as u128) & ((1u128 << (2 * bits)) - 1),
+            );
+            return Some(());
+        }
         // SMAXV/SMINV and UMAXV/UMINV share one encoding class. U selects
         // unsigned ordering and the low opcode bit selects minimum.
         if w & 0x9f3e_fc00 != 0x0e30_a800 {
@@ -83,6 +110,24 @@ mod tests {
         // UMINV S0, V1.4S.
         assert_eq!(cpu.vector_reduce(0x6eb1_a820), Some(()));
         assert_eq!(cpu.get_q(0), 0x7fff_ffff);
+    }
+
+    #[test]
+    fn widening_sum_sign_extends_each_lane_and_zeroes_high_bits() {
+        let mut cpu = CpuState::default();
+        cpu.set_q(0, 0xffff_8000_ffff_0001_0002_0003_0004_0005);
+        // SADDLV S0,V0.8H from the real guest, including an aliased source.
+        assert_eq!(cpu.vector_reduce(0x4e70_3800), Some(()));
+        assert_eq!(cpu.get_q(0), (-32755i32) as u32 as u128);
+        cpu.set_q(1, 0xffff_ffff_ffff_ffff_8080_8080_8080_8080);
+        // SADDLV H0,V1.8B ignores high half.
+        assert_eq!(cpu.vector_reduce(0x0e30_3820), Some(()));
+        assert_eq!(cpu.get_q(0), 0xfc00);
+        cpu.set_q(1, u128::MAX);
+        assert_eq!(cpu.vector_reduce(0x6eb0_3820), Some(())); // UADDLV D0,V1.4S.
+        assert_eq!(cpu.get_q(0), 4 * u32::MAX as u128);
+        assert_eq!(cpu.vector_reduce(0x2eb0_3820), None); // Unallocated Q=0, size=2.
+        assert_eq!(cpu.vector_reduce(0x4ef0_3820), None); // Unallocated size=3.
     }
 
     #[test]

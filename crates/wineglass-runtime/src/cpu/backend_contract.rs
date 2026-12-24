@@ -95,11 +95,7 @@ fn boundary(machine: &mut Machine) -> Option<Boundary> {
     {
         return Some(Boundary::NativeBlock);
     }
-    if machine
-        .native_calls
-        .as_ref()
-        .is_some_and(|(sites, _)| sites.contains(&pc))
-    {
+    if machine.has_native_call_site(pc) {
         return Some(Boundary::NativeCall);
     }
     if machine
@@ -388,6 +384,12 @@ fn never_cross_callbacks_stubs_native_hooks_or_atomic_system_instructions() {
     let (mut a, mut b) = (fixture(false, 7), fixture(true, 7));
     for m in [&mut a, &mut b] {
         m.native_calls = Some((vec![CODE + 28], Box::new(forbidden_call)));
+    }
+    let r = both(&mut a, &mut b, Role::Main, 128);
+    assert_eq!((r.pc, r.stop), (CODE + 28, Ok(Boundary::NativeCall)));
+    let (mut a, mut b) = (fixture(false, 7), fixture(true, 7));
+    for m in [&mut a, &mut b] {
+        m.set_indexed_native_calls(vec![CODE + 28, CODE + 28], Box::new(forbidden_call));
     }
     let r = both(&mut a, &mut b, Role::Main, 128);
     assert_eq!((r.pc, r.stop), (CODE + 28, Ok(Boundary::NativeCall)));

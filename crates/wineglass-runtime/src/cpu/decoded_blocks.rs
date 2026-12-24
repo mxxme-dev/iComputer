@@ -1,9 +1,14 @@
 //! Bounded predecoded A64 blocks for unobserved, budgeted interpreter slices.
 //! This is an interpreter, not a JIT: blocks contain Rust enums, never executable bytes.
 //! Cache only contiguous instructions within a single guest memory page and mapping.
-//! On every positive hit verify the exact bytes; a store or branch always ends a block.
+//! Verify exact bytes on every positive hit unless the opt-in resident
+//! instruction-page generation stamp proves they are unchanged. A store or
+//! branch always ends a block, so a block cannot execute modified lookahead.
 //! Block retirement preserves scalar GPR, NZCV, PC, fault and scheduler accounting.
-use super::{audio_dsp, gc_scan, sign_extend, stub_callbacks, CpuState, ExecError, EXIT_SENTINEL};
+use super::{
+    audio_dsp, bit_reverse_loop, gc_scan, sign_extend, stub_callbacks, CpuState, ExecError,
+    EXIT_SENTINEL,
+};
 use crate::{memory::PAGE_SIZE, GuestMemory};
 // Fixed cost: at most 128 blocks and 16 guest instructions in a block.
 const CAP: usize = 16;
@@ -77,10 +82,11 @@ impl Op {
         )
     }
 }
-fn decode(w: u32, pc: u64) -> Option<Op> {
+fn decode(w: u32, pc: u64, fast_bit_reverse: bool) -> Option<Op> {
     // Do not replace interpreter accelerator-signature entry points.
     if audio_dsp::span(w).is_some()
         || gc_scan::span(w).is_some()
+        || (fast_bit_reverse && bit_reverse_loop::span(w).is_some())
         || matches!(w, 0x54ff_ff81 | 0x54ff_ff61)
     {
         return None;
@@ -177,11 +183,15 @@ fn decode(w: u32, pc: u64) -> Option<Op> {
 struct Block {
     pc: u64,
     len: u8,
+    generation: Option<u64>,
     words: [u8; 4 * CAP],
     ops: [Op; CAP],
 }
 pub(super) struct Cache {
     slots: Vec<Option<Block>>,
+    generations: bool,
+    #[cfg(test)]
+    stamp_hits: u64,
     reject: [(u64, u32, Option<u32>); SLOTS],
     pub(super) retry_at: u64,
     window: u64,
@@ -194,6 +204,10 @@ impl Default for Cache {
     fn default() -> Self {
         Self {
             slots: vec![None; SLOTS],
+            generations: std::env::var_os("WINEGLASS_FAST_DECODED_GENERATIONS").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
+            #[cfg(test)]
+            stamp_hits: 0,
             reject: [(0, 0, None); SLOTS],
             retry_at: 0,
             window: 0,
@@ -267,6 +281,7 @@ impl Cache {
         stublo: u64,
         stubhi: u64,
         native: Option<u64>,
+        fast_bit_reverse: bool,
     ) -> Result<u32, ExecError> {
         let pc = c.pc;
         if budget < 2 || pc & 3 != 0 || pc == 0 {
@@ -277,47 +292,67 @@ impl Cache {
             return Ok(0);
         }
         let index = ((pc >> 2) ^ (pc >> 11)) as usize & (SLOTS - 1);
-        // Keep all blocks inside one materialized page/one owner. No lookahead
-        // access changes architectural state; a rejected view uses scalar fetch.
-        let Some(view) = m.page_slice(pc, room) else {
-            return Ok(0);
-        };
-        let hit = self.slots[index].as_ref().is_some_and(|b| {
-            let n = 4 * usize::from(b.len.max(1));
-            b.pc == pc && b.words[..n] == view[..n]
-        });
-        if !hit {
-            let mut b = Block {
-                pc,
-                len: 0,
-                words: [0; 4 * CAP],
-                ops: [Op::Empty; CAP],
-            };
-            b.words[..4].copy_from_slice(&view[..4]);
-            for (j, chunk) in view.chunks_exact(4).enumerate() {
-                let w = u32::from_le_bytes(chunk.try_into().unwrap());
-                let Some(op) = decode(w, pc + 4 * j as u64) else {
-                    break;
-                };
-                b.words[4 * j..4 * j + 4].copy_from_slice(chunk);
-                b.ops[j] = op;
-                b.len += 1;
-                if op.terminal() {
-                    break;
-                }
-            }
-            if b.len < 2 {
-                self.reject[index] = (
-                    pc,
-                    u32::from_le_bytes(view[..4].try_into().unwrap()),
-                    (b.len == 1).then(|| u32::from_le_bytes(view[4..8].try_into().unwrap())),
-                );
-                return Ok(0);
-            }
-            self.slots[index] = Some(b);
-            self.builds += 1;
+        // Stamp hits require an aligned, fully mapped resident code page
+        // observed by the preceding ordinary instruction fetch. Otherwise
+        // keep the same exact byte and owner check as the reference route.
+        let generation = if self.generations {
+            m.cached_instruction_generation(pc)
         } else {
+            None
+        };
+        let stamp_hit = generation.is_some()
+            && self.slots[index]
+                .as_ref()
+                .is_some_and(|b| b.pc == pc && b.generation == generation);
+        if stamp_hit {
+            #[cfg(test)]
+            {
+                self.stamp_hits += 1;
+            }
             self.hits += 1;
+        } else {
+            let Some(view) = m.page_slice(pc, room) else {
+                return Ok(0);
+            };
+            let hit = self.slots[index].as_ref().is_some_and(|b| {
+                let n = 4 * usize::from(b.len.max(1));
+                b.pc == pc && b.words[..n] == view[..n]
+            });
+            if hit {
+                self.slots[index].as_mut().unwrap().generation = generation;
+                self.hits += 1;
+            } else {
+                let mut b = Block {
+                    pc,
+                    len: 0,
+                    generation,
+                    words: [0; 4 * CAP],
+                    ops: [Op::Empty; CAP],
+                };
+                b.words[..4].copy_from_slice(&view[..4]);
+                for (j, chunk) in view.chunks_exact(4).enumerate() {
+                    let w = u32::from_le_bytes(chunk.try_into().unwrap());
+                    let Some(op) = decode(w, pc + 4 * j as u64, fast_bit_reverse) else {
+                        break;
+                    };
+                    b.words[4 * j..4 * j + 4].copy_from_slice(chunk);
+                    b.ops[j] = op;
+                    b.len += 1;
+                    if op.terminal() {
+                        break;
+                    }
+                }
+                if b.len < 2 {
+                    self.reject[index] = (
+                        pc,
+                        u32::from_le_bytes(view[..4].try_into().unwrap()),
+                        (b.len == 1).then(|| u32::from_le_bytes(view[4..8].try_into().unwrap())),
+                    );
+                    return Ok(0);
+                }
+                self.slots[index] = Some(b);
+                self.builds += 1;
+            }
         }
         let b = self.slots[index].as_ref().unwrap();
         if b.len < 2 {

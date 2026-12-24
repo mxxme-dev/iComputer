@@ -2,6 +2,25 @@
 //! Replacing an index never invalidates another guest page at that index.
 
 use super::PAGE_SIZE;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// Stamps must never alias after a page is refilled OR a Machine's public
+// GuestMemory is replaced. Allocate globally unique values lazily, only
+// when the decoded-block experiment asks for validation. On exhaustion
+// refuse stamping permanently; exact comparison remains authoritative.
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn fresh_generation() -> Option<u64> {
+    let mut old = NEXT_GENERATION.load(Ordering::Relaxed);
+    loop {
+        let next = old.checked_add(1)?;
+        match NEXT_GENERATION.compare_exchange_weak(old, next, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => return Some(old),
+            Err(current) => old = current,
+        }
+    }
+}
 
 // Unity interleaves code across many images. Keep the two-way policy but
 // allocate payloads lazily, bounded at 2 MiB for a full machine.
@@ -29,11 +48,47 @@ struct Set {
     other: CachedPage,
 }
 
+// Optional sidecar keeps the normal hot raw-page cache layout identical.
+// A pair holds stamped tags in most-recent request order; a filled tag
+// always invalidates its old stamp even if it had previously been evicted.
+#[derive(Clone, Copy, Debug, Default)]
+struct StampSet {
+    recent: (u64, u64),
+    other: (u64, u64),
+}
+
+impl StampSet {
+    fn forget(&mut self, tag: u64) {
+        for entry in [&mut self.recent, &mut self.other] {
+            if entry.0 == tag {
+                entry.1 = 0;
+            }
+        }
+    }
+
+    fn generation(&mut self, tag: u64) -> Option<u64> {
+        if self.recent.0 == tag && self.recent.1 != 0 {
+            return Some(self.recent.1);
+        }
+        if self.other.0 == tag && self.other.1 != 0 {
+            std::mem::swap(&mut self.recent, &mut self.other);
+            return Some(self.recent.1);
+        }
+        let stamp = fresh_generation()?;
+        self.other = self.recent;
+        self.recent = (tag, stamp);
+        Some(stamp)
+    }
+}
+
 #[derive(Debug)]
-pub(super) struct CodeCache(Box<[Set]>);
+pub(super) struct CodeCache(Box<[Set]>, Option<Box<[StampSet]>>);
 impl Default for CodeCache {
     fn default() -> Self {
-        Self(std::iter::repeat_with(Set::default).take(SETS).collect())
+        Self(
+            std::iter::repeat_with(Set::default).take(SETS).collect(),
+            None,
+        )
     }
 }
 impl CodeCache {
@@ -61,8 +116,28 @@ impl CodeCache {
             *word = u32::from_le_bytes(input.try_into().unwrap());
         }
         page.tag = tag;
+        // Only fills can make a tag resident again after eviction or owner
+        // revocation. Forget its old stamp before the raw word is returned.
+        if let Some(stamps) = &mut self.1 {
+            stamps[tag as usize & (SETS - 1)].forget(tag);
+        }
         words[index]
     }
+    /// Stamp the most recently fetched fully mapped/materialized code page.
+    /// A miss is conservative: callers must compare bytes instead. The
+    /// immediately preceding aligned instruction fetch makes hits O(1).
+    #[inline]
+    pub(super) fn recent_generation(&mut self, tag: u64) -> Option<u64> {
+        let index = tag as usize & (SETS - 1);
+        if self.0[index].recent.tag != tag {
+            return None;
+        }
+        let stamps = self
+            .1
+            .get_or_insert_with(|| vec![StampSet::default(); SETS].into_boxed_slice());
+        stamps[index].generation(tag)
+    }
+
     #[inline]
     pub(super) fn invalidate(&mut self, tag: u64) {
         let set = &mut self.0[tag as usize & (SETS - 1)];

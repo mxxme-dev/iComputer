@@ -452,6 +452,16 @@ impl GuestMemory {
         self.instruction_miss(pc, tag, index)
     }
 
+    /// A stamp is available only for a currently resident, fully mapped
+    /// instruction page populated by the regular checked code fetch.
+    #[inline]
+    pub(crate) fn cached_instruction_generation(&mut self, pc: u64) -> Option<u64> {
+        if pc & 3 != 0 {
+            return None;
+        }
+        self.code.recent_generation(pc / PAGE_SIZE)
+    }
+
     // Only the aligned cache-hit path belongs in the dispatch loop.
     #[inline(never)]
     fn instruction_miss(&mut self, pc: u64, tag: u64, index: usize) -> MemResult<u32> {

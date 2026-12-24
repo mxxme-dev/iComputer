@@ -298,3 +298,124 @@ fn decoded_block_bench() {
         println!("fixture={name} ref_ns={:.3} block_ns={:.3} paired_speedup={:.3} covered={:.2}% compiled={} hits={}",(av[4]+av[5])/2.,(bv[4]+bv[5])/2.,(ratios[4]+ratios[5])/2.,100.*bcache.steps as f64/b.steps as f64,bcache.builds,bcache.hits);
     }
 }
+
+#[test]
+fn generation_hits_require_current_resident_page_and_fall_back_exactly() {
+    let words = [0x91000442, 0x91000442, 0x17fffffe];
+    let mut m = make(&words, true, true);
+    m.decoded_blocks.as_mut().unwrap().generations = true;
+    m.cpu.x[2] = 0;
+    let slot = (((CODE >> 2) ^ (CODE >> 11)) as usize) & (SLOTS - 1);
+    let stamp = |m: &Machine| {
+        m.decoded_blocks.as_ref().unwrap().slots[slot]
+            .as_ref()
+            .unwrap()
+            .generation
+    };
+    assert_eq!(m.try_unobserved_slice(3).unwrap(), 3);
+    let initial_stamp = stamp(&m).unwrap();
+    assert_eq!(m.try_unobserved_slice(3).unwrap(), 3);
+    assert_eq!(m.cpu.x[2], 4);
+    assert_eq!(m.decoded_blocks.as_ref().unwrap().stamp_hits, 1);
+    assert_eq!(stamp(&m), Some(initial_stamp));
+
+    // The common resident-page register store is another writer which
+    // invalidates code, even when changing only a lookahead word.
+    assert!(m
+        .memory
+        .try_register_access(CODE + 4, 2, true, 0x91001042)
+        .is_some());
+    assert_eq!(m.memory.cached_instruction_generation(CODE), None);
+    assert_eq!(m.try_unobserved_slice(3).unwrap(), 3);
+    assert_eq!(m.cpu.x[2], 9);
+    let written_stamp = stamp(&m).unwrap();
+    assert_ne!(written_stamp, initial_stamp);
+
+    // Evict the raw-code cache page with two aliases in its two-way set.
+    // The decoded block may survive but must not trust the old stamp.
+    for n in 1..=2 {
+        let other = CODE + n * crate::memory::CODE_ALIAS_STRIDE;
+        m.memory.map_region(other, PAGE_SIZE);
+        m.memory.write_u32(other, 0xd503201f).unwrap();
+        assert_eq!(m.memory.instruction(other), Ok(0xd503201f));
+    }
+    assert_eq!(m.memory.cached_instruction_generation(CODE), None);
+    let old_hits = m.decoded_blocks.as_ref().unwrap().stamp_hits;
+    assert_eq!(m.try_unobserved_slice(3).unwrap(), 3);
+    assert_eq!(m.cpu.x[2], 14);
+    assert_ne!(stamp(&m), Some(written_stamp));
+    assert_eq!(m.decoded_blocks.as_ref().unwrap().stamp_hits, old_hits);
+
+    // Replace the entire public GuestMemory with another fresh cache.
+    // Globally unique stamps must never alias the prior memory's page.
+    let old_stamp = stamp(&m).unwrap();
+    let mut fresh = GuestMemory::new();
+    fresh.map_region(CODE, PAGE_SIZE);
+    for (i, w) in [words[0], 0x91000842, words[2]].into_iter().enumerate() {
+        fresh.write_u32(CODE + 4 * i as u64, w).unwrap();
+    }
+    m.memory = fresh;
+    assert_eq!(m.try_unobserved_slice(3).unwrap(), 3);
+    assert_eq!(m.cpu.x[2], 17);
+    assert_ne!(stamp(&m), Some(old_stamp));
+}
+
+#[test]
+fn generation_partial_owner_and_scratch_revocation_keep_byte_fallback() {
+    let mut m = make(&[0x91000442, 0x91000442, 0x17fffffe], true, true);
+    m.decoded_blocks.as_mut().unwrap().generations = true;
+    // A materialized but partially mapped page can still execute a bounded
+    // exact-byte block, but cannot obtain a full-page generation.
+    let address = 0x9000;
+    m.memory.map_region(address, 64);
+    for (i, w) in [0x91000442, 0x91000442, 0x17fffffe].into_iter().enumerate() {
+        m.memory.write_u32(address + 4 * i as u64, w).unwrap();
+    }
+    m.cpu.pc = address;
+    m.cpu.x[2] = 0;
+    assert_eq!(m.try_unobserved_slice(3).unwrap(), 3);
+    assert_eq!(m.try_unobserved_slice(3).unwrap(), 3);
+    assert_eq!(m.cpu.x[2], 4);
+    assert_eq!(m.memory.cached_instruction_generation(address), None);
+    assert_eq!(m.decoded_blocks.as_ref().unwrap().stamp_hits, 0);
+
+    // Scratch owner removal invalidates an actual previously stamped page.
+    let scratch = m.memory.allocate_scratch(PAGE_SIZE).unwrap();
+    for (i, w) in [0x91000442, 0x91000442, 0x17fffffe].into_iter().enumerate() {
+        m.memory.write_u32(scratch + 4 * i as u64, w).unwrap();
+    }
+    m.cpu.pc = scratch;
+    assert_eq!(m.try_unobserved_slice(3).unwrap(), 3);
+    let before = m.memory.cached_instruction_generation(scratch).unwrap();
+    // A second partial mapping survives revocation, but the old page bytes
+    // and instruction-cache stamp do not.
+    m.memory.map_region(scratch, 64);
+    m.memory.release_scratch(scratch);
+    assert_eq!(m.memory.cached_instruction_generation(scratch), None);
+    for (i, w) in [0x91000442, 0x91001042, 0x17fffffe].into_iter().enumerate() {
+        m.memory.write_u32(scratch + 4 * i as u64, w).unwrap();
+    }
+    let old_x = m.cpu.x[2];
+    assert_eq!(m.try_unobserved_slice(3).unwrap(), 3);
+    assert_eq!(m.cpu.x[2], old_x + 5);
+    assert_eq!(m.memory.cached_instruction_generation(scratch), None);
+    assert_ne!(
+        Some(before),
+        m.memory.cached_instruction_generation(scratch)
+    );
+}
+
+#[test]
+fn generation_terminal_store_cannot_execute_stale_lookahead() {
+    let words = [0x91000442, 0xb9000001, 0x91000442, 0xd65f03c0];
+    for budget in 1..=5 {
+        let (mut reference, mut stamped) = (make(&words, false, false), make(&words, true, true));
+        stamped.decoded_blocks.as_mut().unwrap().generations = true;
+        for m in [&mut reference, &mut stamped] {
+            m.cpu.x[0] = CODE + 8;
+            m.cpu.x[1] = 0x91001042;
+        }
+        assert_eq!(reference.run_to_exit(budget), stamped.run_to_exit(budget));
+        equal(&reference, &stamped);
+    }
+}

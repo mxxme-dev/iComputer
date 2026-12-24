@@ -193,3 +193,45 @@ fn fp_pair_fast_path_matches_ordered_scalar_faults_and_writeback() {
         }
     }
 }
+
+#[test]
+fn indexed_native_sites_preserve_exact_dispatch_and_legacy_precedence() {
+    // At 0x1000 the legacy hook takes precedence. At 0x1004 only indexed
+    // hook handles. At 0x1008 the indexed hook declines and actual BL runs.
+    let words = [0x94000004, 0x94000003, 0x94000002, 0xd503201f, 0x91000442];
+    for fast in [false, true] {
+        let mut m = make(&words, fast);
+        m.native_calls = Some((
+            vec![0x1000],
+            Box::new(|_, cpu, _| {
+                cpu.x[5] += 1;
+                true
+            }),
+        ));
+        let mut sites: Vec<_> = (0..1000).rev().map(|i| 0x2000 + i * 4).collect();
+        sites.extend([0x1008, 0x1004, 0x1000, 0x1004]);
+        m.set_indexed_native_calls(
+            sites,
+            Box::new(|at, cpu, _| {
+                assert_ne!(at, 0x1000, "legacy successful replacement must fire first");
+                assert_eq!(cpu.x[30], at + 4);
+                cpu.x[6] += 1;
+                at == 0x1004
+            }),
+        );
+        assert!(m.has_native_call_site(0x1004));
+        assert!(!m.has_native_call_site(0x100c));
+        assert_eq!(m.try_unobserved_core::<true>(1).unwrap(), 0);
+        assert_eq!((m.cpu.pc, m.steps), (0x1000, 0));
+        let _ = m.run_to_exit(3);
+        assert_eq!(
+            (m.cpu.pc, m.steps, m.cpu.x[5], m.cpu.x[6]),
+            (0x1010, 3, 1, 2)
+        );
+        // Reinstalling must discard old exact-site index.
+        m.set_indexed_native_calls(vec![0x1010], Box::new(|_, _, _| true));
+        assert!(!m.has_native_call_site(0x1004));
+        assert!(m.has_native_call_site(0x1000)); // legacy remains installed
+        assert!(m.has_native_call_site(0x1010));
+    }
+}

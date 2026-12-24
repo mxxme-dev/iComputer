@@ -365,6 +365,14 @@ impl Machine {
         let [a, mut b, c, d, ..] = args;
         let cxx = op.starts_with("ZN");
         let op = match op {
+            "ZNSt3__115recursive_mutexC1Ev" | "ZNSt3__115recursive_mutexC2Ev" => {
+                "cxx_recursive_mutex_init"
+            }
+            "ZNSt3__115recursive_mutex4lockEv" => "pthread_mutex_lock",
+            "ZNSt3__115recursive_mutex6unlockEv" => "pthread_mutex_unlock",
+            "ZNSt3__115recursive_mutexD1Ev" | "ZNSt3__115recursive_mutexD2Ev" => {
+                "pthread_mutex_destroy"
+            }
             "ZNSt3__15mutex4lockEv" => "pthread_mutex_lock",
             "ZNSt3__15mutex6unlockEv" => "pthread_mutex_unlock",
             "ZNSt3__15mutexD1Ev" => "pthread_mutex_destroy",
@@ -549,7 +557,7 @@ impl Machine {
                     }
                 }
             }
-            "pthread_mutex_init" => {
+            "pthread_mutex_init" | "cxx_recursive_mutex_init" => {
                 if a == 0 || !self.memory.is_mapped(a, 64) {
                     EINVAL
                 } else if self
@@ -561,7 +569,9 @@ impl Machine {
                 {
                     EBUSY
                 } else {
-                    let kind = if b == 0 {
+                    let kind = if op == "cxx_recursive_mutex_init" {
+                        Some(2)
+                    } else if b == 0 {
                         Some(0)
                     } else {
                         self.memory.read_u32(b).ok()
@@ -1067,6 +1077,46 @@ impl Machine {
 
     /// Run ready workers while the guest main thread is between display callbacks.
     /// No main instructions execute here. Stop as soon as the ready queue empties.
+    /// Bounded diagnostics for a stalled guest loading screen.
+    pub fn guest_thread_summary(&self) -> String {
+        let detail = self
+            .threads
+            .workers
+            .iter()
+            .take(32)
+            .map(|(&id, w)| {
+                let state = if w.result.is_some() {
+                    "exited"
+                } else if self.threads.ready.contains(&id) {
+                    "ready"
+                } else {
+                    self.threads
+                        .blocked
+                        .iter()
+                        .find(|&&(thread, _)| thread == id)
+                        .map_or("idle", |&(_, wait)| match wait {
+                            Wait::Mutex(_) => "mutex",
+                            Wait::Semaphore(_) => "semaphore",
+                            Wait::Sleep(_) => "sleep",
+                            Wait::Stub => "stub",
+                            Wait::Condition { .. } => "condition",
+                            Wait::Join { .. } => "join",
+                        })
+                };
+                format!(
+                    "{id:#x}:{state}:pc={:#x}:entry={:#x}",
+                    w.cpu.as_ref().map_or(0, |cpu| cpu.pc),
+                    w.entry
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            "ready={} workers={} {detail}",
+            self.threads.ready.len(),
+            self.threads.workers.len()
+        )
+    }
     pub fn service_idle_workers(&mut self, rounds: u32) -> Result<(), ExecError> {
         if self.threads.active != MAIN || self.threads.main_waiting() {
             return Err(ExecError::Pthread(
