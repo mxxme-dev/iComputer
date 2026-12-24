@@ -922,7 +922,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
     wineglass_frameworks::install_record_sort(&mut machine);
     // Diagnostic headless runs may need several billion guest instructions in
     // a single GLKit startup callback (e.g. loading the initial UI graph).
-    // Keep the normal interactive watchdog unchanged and cap the override.
+    // Keep diagnostic headless runs bounded; live callbacks have no fixed step cap.
     let glk_headless_steps = if headless {
         std::env::var("WINEGLASS_HEADLESS_GLK_STEPS")
             .ok()
@@ -1532,33 +1532,16 @@ fn run_cmd(args: &[String]) -> ExitCode {
                                 let args = [callback.target, callback.selector, callback.sender];
                                 let glk_draw =
                                     fw_worker.lock().unwrap().is_glk_draw(callback.selector);
-                                let result = if let Some(timeout) = display_timeout {
-                                    machine.call_guest_callback_with_timeout(
-                                        callback.imp,
-                                        &args,
-                                        if glk_draw { &glk_rect } else { &[] },
-                                        timeout,
-                                    )
-                                } else {
-                                    machine.call_guest_callback(
-                                        callback.imp,
-                                        &args,
-                                        if glk_draw { &glk_rect } else { &[] },
-                                        if glk_draw
-                                            || glk_startup
-                                            || fw_worker
-                                                .lock()
-                                                .unwrap()
-                                                .is_glk_controller(callback.target)
-                                        {
-                                            2_000_000_000
-                                        } else if unity_startup {
-                                            4_000_000_000
-                                        } else {
-                                            192_000_000
-                                        },
-                                    )
-                                };
+                                // A long loading callback must finish rather than be abandoned
+                                // at an arbitrary instruction count. The wall-clock watchdog
+                                // remains opt-in; window close retains its independent deadline.
+                                let result = machine.call_guest_callback_with_budget(
+                                    callback.imp,
+                                    &args,
+                                    if glk_draw { &glk_rect } else { &[] },
+                                    None,
+                                    display_timeout,
+                                );
                                 if let Err(error) = result {
                                     eprintln!("[compatibility] live display callback: {error}");
                                     tick_enabled = false;
