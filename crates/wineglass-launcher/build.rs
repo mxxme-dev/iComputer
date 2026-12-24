@@ -28,7 +28,66 @@ fn build_commit() -> String {
         .unwrap_or_else(|| "dev".to_owned())
 }
 
+// Embed only a small, alpha-aware thumbnail of the original repository artwork.
+// This keeps the launcher from decoding/uploading the 2048px PNG during startup.
+fn build_header_logo() -> io::Result<()> {
+    const SIDE: usize = 64;
+    let input = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/wineglass.png");
+    println!("cargo:rerun-if-changed={}", input.display());
+    let decoder = png::Decoder::new_with_limits(
+        io::BufReader::new(fs::File::open(input)?),
+        png::Limits {
+            bytes: 48 * 1024 * 1024,
+        },
+    );
+    let mut reader = decoder.read_info().map_err(io::Error::other)?;
+    let info = reader.info();
+    let width = info.width as usize;
+    let height = info.height as usize;
+    if !(SIDE..=4096).contains(&width)
+        || width != height
+        || info.color_type != png::ColorType::Rgba
+        || info.bit_depth != png::BitDepth::Eight
+    {
+        return Err(io::Error::other(
+            "Wineglass artwork must be a square 8-bit RGBA PNG",
+        ));
+    }
+    let size = reader
+        .output_buffer_size()
+        .ok_or_else(|| io::Error::other("Invalid logo size"))?;
+    let mut pixels = vec![0; size];
+    reader.next_frame(&mut pixels).map_err(io::Error::other)?;
+    let mut rgba = [0u8; SIDE * SIDE * 4];
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let (mut weighted, mut alpha, mut count) = ([0u64; 3], 0u64, 0u64);
+            for sy in y * height / SIDE..(y + 1) * height / SIDE {
+                for sx in x * width / SIDE..(x + 1) * width / SIDE {
+                    let at = (sy * width + sx) * 4;
+                    let a = u64::from(pixels[at + 3]);
+                    for c in 0..3 {
+                        weighted[c] += u64::from(pixels[at + c]) * a;
+                    }
+                    alpha += a;
+                    count += 1;
+                }
+            }
+            let at = (y * SIDE + x) * 4;
+            if alpha > 0 {
+                for c in 0..3 {
+                    rgba[at + c] = ((weighted[c] + alpha / 2) / alpha) as u8;
+                }
+            }
+            rgba[at + 3] = ((alpha + count / 2) / count) as u8;
+        }
+    }
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
+    fs::write(out.join("header-logo.rgba"), rgba)
+}
+
 fn main() -> io::Result<()> {
+    build_header_logo()?;
     println!("cargo:rustc-env=WINEGLASS_REVISION={}", build_commit());
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=WINEGLASS_EMBED_RUNTIME");

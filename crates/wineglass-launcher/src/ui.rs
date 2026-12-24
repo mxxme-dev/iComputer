@@ -120,6 +120,7 @@ pub struct Launcher {
     pub network_text: String,
     settings_file: Option<PathBuf>,
     index: Vec<Tile>,
+    header_logo: Option<TextureHandle>,
     scan: Option<mpsc::Receiver<IndexReply>>,
     next_scan: Instant,
     search: String,
@@ -156,6 +157,7 @@ impl Launcher {
             runtime,
             settings_file,
             index: vec![],
+            header_logo: None,
             scan: None,
             next_scan: Instant::now(),
             search: String::new(),
@@ -534,7 +536,21 @@ impl Launcher {
                 11.,
                 p.muted,
             );
-            glass(ui, pos2(r.left() + 17., r.top() + 11.), p.text);
+            let logo = self.header_logo.get_or_insert_with(|| {
+                ui.ctx().load_texture(
+                    "wineglass-header-logo",
+                    ColorImage::from_rgba_unmultiplied(
+                        [64, 64],
+                        include_bytes!(concat!(env!("OUT_DIR"), "/header-logo.rgba")),
+                    ),
+                    TextureOptions::LINEAR,
+                )
+            });
+            let logo_rect =
+                Rect::from_center_size(pos2(r.left() + 20., r.center().y), vec2(24., 24.));
+            Image::new((logo.id(), logo_rect.size()))
+                .rounding(4.)
+                .paint_at(ui, logo_rect);
             (r.left() + 36., search.left())
         } else {
             if ui
@@ -999,28 +1015,6 @@ pub fn toggle(ui: &mut Ui, b: &mut bool, p: Colors) -> Response {
         if *b { p.base } else { p.muted },
     );
     res
-}
-fn glass(ui: &Ui, at: Pos2, c: Color32) {
-    let q = |x, y| at + vec2(x, y);
-    ui.painter().add(Shape::line(
-        vec![
-            q(1., 0.),
-            q(9., 0.),
-            q(9., 5.),
-            q(7., 8.),
-            q(3., 8.),
-            q(1., 5.),
-            q(1., 0.),
-        ],
-        Stroke::new(1_f32, c),
-    ));
-    for (a, b) in [
-        (q(5., 8.), q(5., 14.)),
-        (q(2., 14.), q(8., 14.)),
-        (q(1., 5.), q(9., 5.)),
-    ] {
-        ui.painter().line_segment([a, b], Stroke::new(1_f32, c));
-    }
 }
 fn draw_icon(ui: &Ui, r: Rect, icon: Option<&TextureHandle>, name: &str, p: Colors) {
     if let Some(t) = icon {

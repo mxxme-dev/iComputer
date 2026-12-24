@@ -10,6 +10,7 @@ license = "MIT OR Apache-2.0"
 bundled-runtime = ["dep:blake3"]
 
 [build-dependencies]
+png = "=0.18.1"
 blake3 = { version = "=1.8.7", default-features = false, features = ["std", "pure"] }
 
 [dependencies]
