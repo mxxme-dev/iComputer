@@ -3624,6 +3624,7 @@ dependencies = [
  "wineglass-graphics",
  "wineglass-host",
  "wineglass-objc",
+ "wineglass-pvrtc-decode",
  "wineglass-runtime",
 ]
 
@@ -3664,6 +3665,13 @@ version = "0.1.0"
 [[package]]
 name = "wineglass-objc"
 version = "0.1.0"
+
+[[package]]
+name = "wineglass-pvrtc-decode"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "wineglass-runtime"

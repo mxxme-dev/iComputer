@@ -25,6 +25,8 @@ const COLOR_CLEAR_VALUE: u32 = 0x0c22;
 const DEPTH_CLEAR_VALUE: u32 = 0x0b73;
 const STENCIL_CLEAR_VALUE: u32 = 0x0b91;
 const SCISSOR_BOX: u32 = 0x0c10;
+// IMG_texture_compression_pvrtc, decoded into the existing RGBA texture path.
+const PVRTC_FORMATS: [u32; 4] = [0x8c00, 0x8c01, 0x8c02, 0x8c03];
 use window_drawable::{DrawableExtent, RenderbufferId, WindowDrawables};
 #[derive(Clone, Debug, Default)]
 pub struct Context {
@@ -49,6 +51,7 @@ pub struct Context {
     pub front: Option<SceneNode>,
     caps: std::collections::HashSet<u32>,
     blend: (u32, u32),
+    blend_alpha: Option<(u32, u32)>,
     blend_set: bool,
     clear: [f32; 4],
     viewport: Option<[i32; 4]>,
@@ -69,6 +72,24 @@ pub struct Context {
     scissor: Option<[i32; 4]>,
     bound: HashMap<u32, u32>,
     error: u32,
+}
+
+// Opt-in bounded structural trace: no shader source, pixel bytes, or guest data.
+fn texture_state_trace(next: u32) -> bool {
+    use std::sync::{
+        atomic::{AtomicU32, Ordering},
+        OnceLock,
+    };
+    static MIN: OnceLock<Option<u32>> = OnceLock::new();
+    static USED: AtomicU32 = AtomicU32::new(0);
+    MIN.get_or_init(|| {
+        std::env::var("WINEGLASS_GLES_STATE_TRACE_MIN_ID")
+            .ok()?
+            .parse()
+            .ok()
+    })
+    .is_some_and(|min| next >= min)
+        && USED.fetch_add(1, Ordering::Relaxed) < 1600
 }
 
 impl Context {
@@ -291,6 +312,56 @@ impl Context {
         });
     }
 
+    fn upload_compressed(&mut self, args: [u64; 8], mem: &GuestMemory) -> Option<[u64; 2]> {
+        let [target, level, internal, w, h, border, size, ptr] = args;
+        if target != 0x0de1 || !PVRTC_FORMATS.contains(&(internal as u32)) {
+            self.fail(0x500);
+            return None;
+        }
+        if level != 0 || border != 0 || w > 4096 || h > 4096 {
+            self.fail(0x501);
+            return None;
+        }
+        let two_bit = matches!(internal, 0x8c01 | 0x8c03);
+        let alpha = matches!(internal, 0x8c02 | 0x8c03);
+        let Some(expected) = wineglass_pvrtc_decode::input_size(w as u32, h as u32, two_bit) else {
+            self.fail(0x501);
+            return None;
+        };
+        if size != expected as u64 {
+            self.fail(0x501);
+            return None;
+        }
+        if ptr == 0 {
+            self.fail(0x502);
+            return None;
+        }
+        let Ok(bytes) = mem.read_bytes(ptr, expected) else {
+            self.fail(0x502);
+            return None;
+        };
+        let Some(rgba) =
+            wineglass_pvrtc_decode::decode_rgba(&bytes, w as u32, h as u32, two_bit, alpha)
+        else {
+            self.fail(0x505);
+            return None;
+        };
+        let id = self.texture_units.get(&self.active).copied().unwrap_or(0);
+        let image = Arc::new(Texture {
+            size: [w as usize, h as usize],
+            rgba,
+        });
+        if id == 0 {
+            self.textures.insert(0, image);
+        } else {
+            // Preserve the compressed internal format: such images are not color-renderable.
+            self.framebuffers
+                .texture_image_2d(id, internal as u32, image);
+        }
+        eprintln!("[gles] PVRTC texture {id} uploaded {w}x{h} format={internal:#x}");
+        Some([size, w * h * 4])
+    }
+
     fn upload(
         &mut self,
         args: [u32; 8],
@@ -412,6 +483,7 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
         "glDisable",
         "glIsEnabled",
         "glBlendFunc",
+        "glBlendFuncSeparate",
         "glDepthFunc",
         "glDepthMask",
         "glColorMask",
@@ -429,6 +501,7 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
         "glActiveTexture",
         "glBindTexture",
         "glTexImage2D",
+        "glCompressedTexImage2D",
         "glTexParameteri",
         "glTexParameterf",
         "glGenTextures",
@@ -436,6 +509,7 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
         "glDeleteTextures",
         "glGetString",
         "glGetIntegerv",
+        "glGetShaderPrecisionFormat",
         "glGetFloatv",
         "glGetError",
     ] {
@@ -487,6 +561,9 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                             ctx.fail(code);
                         } else {
                             ctx.texture_units.insert(ctx.active, arg[1]);
+                            if texture_state_trace(ctx.next) {
+                                eprintln!("[gles:state] bind next={} unit={} texture={} caller={:#x}", ctx.next, ctx.active, arg[1], a.call_site);
+                            }
                         }
                     }
                     "glPixelStorei" => {
@@ -505,6 +582,13 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                         let id = ctx.texture_units.get(&ctx.active).copied().unwrap_or(0);
                         ctx.parameters.insert((id, arg[1]), value);
                     }
+                    "glCompressedTexImage2D" => {
+                        let kind=crate::resource_phase_profile::Kind::TextureData;
+                        let started=resource_phase_profile.start(kind);
+                        let result=ctx.upload_compressed(a.args,mem);
+                        let [input_bytes,rgba_bytes]=result.unwrap_or_default();
+                        resource_phase_profile.record(kind,started,input_bytes,rgba_bytes,result.is_some());
+                    }
                     "glTexImage2D" => {
                         let ptr = mem.read_u64(a.sp).unwrap_or(0);
                         let kind = if ptr == 0 {
@@ -518,6 +602,9 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                             .filter(|_| ptr != 0 && arg[6] == 0x1908)
                             .and_then(|path| container.as_ref()?.files.get(&path))
                             .map(|data| data.as_slice());
+                        if texture_state_trace(ctx.next) {
+                            eprintln!("[gles:state] upload next={} unit={} texture={} dims={}x{} fmt={:#x}/{:#x} data={} caller={:#x}", ctx.next, ctx.active, ctx.texture_units.get(&ctx.active).copied().unwrap_or(0), arg[3], arg[4], arg[6], arg[7], ptr != 0, a.call_site);
+                        }
                         let result = ctx.upload(arg, ptr, mem, source);
                         let [input_bytes, rgba_bytes] = result.unwrap_or_default();
                         resource_phase_profile.record(
@@ -549,9 +636,16 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                         ctx.caps.remove(&arg[0]);
                     }
                     "glIsEnabled" => return StubOutcome::Return(ctx.caps.contains(&arg[0]) as u64),
-                    "glBlendFunc" => {
-                        ctx.blend = (arg[0], arg[1]);
-                        ctx.blend_set = true;
+                    "glBlendFunc" | "glBlendFuncSeparate" => {
+                        let rgb = (arg[0], arg[1]);
+                        let alpha = if name == "glBlendFuncSeparate" { (arg[2], arg[3]) } else { rgb };
+                        if [rgb.0, rgb.1, alpha.0, alpha.1].into_iter().any(|v| !offscreen::valid_factor(v)) {
+                            ctx.fail(0x500);
+                        } else {
+                            ctx.blend = rgb;
+                            ctx.blend_alpha = (alpha != rgb).then_some(alpha);
+                            ctx.blend_set = true;
+                        }
                     }
                     "glDepthFunc" => {
                         if (0x0200..=0x0207).contains(&arg[0]) {
@@ -599,7 +693,7 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                             0x1f00 => (0, "Wineglass"),
                             0x1f01 => (128, "Wineglass Vulkan"),
                             0x1f02 => (256, "OpenGL ES 2.0 Wineglass (partial)"),
-                            0x1f03 => (384, ""),
+                            0x1f03 => (384, "GL_IMG_texture_compression_pvrtc"),
                             0x8b8c => (512, "OpenGL ES GLSL ES 1.00 (partial)"),
                             _ => {
                                 ctx.fail(0x500);
@@ -648,8 +742,38 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                             ctx.fail(0x502);
                         }
                     }
+                    "glGetShaderPrecisionFormat" => {
+                        if !matches!(arg[0], 0x8b30 | 0x8b31)
+                            || !(0x8df0..=0x8df5).contains(&arg[1])
+                        {
+                            ctx.fail(0x500);
+                        } else if !mem.is_mapped(a.args[2], 8) || !mem.is_mapped(a.args[3], 4) {
+                            ctx.fail(0x502);
+                        } else {
+                            // Supported shader expressions use 32-bit floating-point
+                            // and integer values, independent of precision hints.
+                            let (min, max, bits) = if arg[1] <= 0x8df2 {
+                                (127, 127, 23)
+                            } else {
+                                (31, 30, 0)
+                            };
+                            let _ = mem.write_u32(a.args[2], min);
+                            let _ = mem.write_u32(a.args[2] + 4, max);
+                            let _ = mem.write_u32(a.args[3], bits);
+                        }
+                    }
                     "glGetIntegerv" => {
+                        if arg[0] == 0x86a3 {
+                            let mut bytes=[0u8;16];
+                            for (i,format) in PVRTC_FORMATS.into_iter().enumerate(){bytes[i*4..i*4+4].copy_from_slice(&format.to_le_bytes());}
+                            if a.args[1]==0 || mem.write_bytes(a.args[1],&bytes).is_err(){ctx.fail(0x502);}
+                            return StubOutcome::Return(0);
+                        }
                         let v = match arg[0] {
+                            0x86a2 => PVRTC_FORMATS.len() as u32,
+                            0x0cf5 => if ctx.unpack == 0 { 4 } else { ctx.unpack }, // GL_UNPACK_ALIGNMENT
+                            0x84e0 => 0x84c0 + ctx.active, // GL_ACTIVE_TEXTURE
+                            0x8069 => ctx.texture_units.get(&ctx.active).copied().unwrap_or(0), // GL_TEXTURE_BINDING_2D
                             STENCIL_CLEAR_VALUE => ctx.stencil_clear,
                             0x8ca6 => ctx.bound.get(&FRAMEBUFFER).copied().unwrap_or(0),
                             0x8ca7 => ctx.bound.get(&RENDERBUFFER).copied().unwrap_or(0),
@@ -1197,4 +1321,50 @@ pub(crate) fn set_live_resident_gpu(
     presenter: Option<std::sync::Arc<wineglass_graphics::resident_present::SharedPresentGpu>>,
 ) {
     framebuffers::set_live_resident_gpu(presenter);
+}
+
+#[test]
+fn supported_compressed_format_list_and_precision_queries_are_defined() {
+    let state = Arc::new(Mutex::new(FrameworkState::new()));
+    state.lock().unwrap().current_context = 1;
+    let mut reg = StubRegistry::new();
+    install(&mut reg, state);
+    let mut m = GuestMemory::new();
+    m.map_region(0x1000, 4096);
+    m.write_u32(0x1000, 0xdeadbeef).unwrap();
+    reg.dispatch(
+        "glGetIntegerv",
+        [0x86a2, 0x1000, 0, 0, 0, 0, 0, 0],
+        0,
+        0,
+        0,
+        &mut m,
+    );
+    assert_eq!(m.read_u32(0x1000).unwrap(), PVRTC_FORMATS.len() as u32);
+    reg.dispatch(
+        "glGetIntegerv",
+        [0x86a3, 0x1020, 0, 0, 0, 0, 0, 0],
+        0,
+        0,
+        0,
+        &mut m,
+    );
+    for (i, f) in PVRTC_FORMATS.into_iter().enumerate() {
+        assert_eq!(m.read_u32(0x1020 + 4 * i as u64).unwrap(), f);
+    }
+    reg.dispatch(
+        "glGetShaderPrecisionFormat",
+        [0x8b30, 0x8df2, 0x1004, 0x100c, 0, 0, 0, 0],
+        0,
+        0,
+        0,
+        &mut m,
+    );
+    assert_eq!(m.read_u32(0x1004).unwrap(), 127);
+    assert_eq!(m.read_u32(0x1008).unwrap(), 127);
+    assert_eq!(m.read_u32(0x100c).unwrap(), 23);
+    assert_eq!(
+        reg.dispatch("glGetError", [0; 8], 0, 0, 0, &mut m),
+        Some(StubOutcome::Return(0))
+    );
 }

@@ -1,6 +1,7 @@
 //! Objective-C property accessors for the cooperative Darwin guest runtime.
 
 use super::{guest_objc_class_name, mask48, parse_guest_method_list, FrameworkState, GuestMemory};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use wineglass_runtime::stubs::{
     stub_handler, GuestCallback, GuestCallbackResult, StubOutcome, StubRegistry,
@@ -154,12 +155,304 @@ fn swap_and_release(
     }))
 }
 
+// Apple's 64-bit Block ABI: stack literal (32-byte header + captures),
+// descriptor size and optional guest copy/dispose helpers. Owned copies live
+// for the guest session, like the existing Objective-C ARC object arena.
+const BLOCK_HAS_COPY_DISPOSE: u32 = 1 << 25;
+const BLOCK_IS_GLOBAL: u32 = 1 << 28;
+const BLOCK_NEEDS_FREE: u32 = 1 << 24;
+const MAX_BLOCK_BYTES: u64 = 64 * 1024;
+const MAX_BLOCK_COPIES: usize = 1024;
+
+pub(super) type BlockCopies = Arc<Mutex<HashSet<u64>>>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BlockCopy {
+    pub(super) object: u64,
+    pub(super) helper: Option<u64>,
+}
+
+fn block_kind(
+    mem: &GuestMemory,
+    names: &HashMap<u64, String>,
+    object: u64,
+) -> Option<&'static str> {
+    let isa = mask48(mem.read_u64(object).ok()?);
+    match names.get(&isa)?.trim_start_matches('_') {
+        "NSConcreteStackBlock" => Some("stack"),
+        "NSConcreteGlobalBlock" => Some("global"),
+        "NSConcreteMallocBlock" => Some("malloc"),
+        _ => None,
+    }
+}
+pub(super) fn copy_block(
+    mem: &mut GuestMemory,
+    names: &HashMap<u64, String>,
+    copies: &BlockCopies,
+    object: u64,
+) -> Result<Option<BlockCopy>, &'static str> {
+    if object == 0 {
+        return Ok(None);
+    }
+    let mut owned = copies.lock().unwrap();
+    if owned.contains(&object) {
+        return Ok(Some(BlockCopy {
+            object,
+            helper: None,
+        }));
+    }
+    let Some(kind) = block_kind(mem, names, object) else {
+        return Ok(None);
+    };
+    if !mem.is_mapped(object, 32) {
+        return Err("unmapped Block header");
+    }
+    let flags = mem
+        .read_u32(object + 8)
+        .map_err(|_| "invalid Block flags")?;
+    let invoke = mem
+        .read_u64(object + 16)
+        .map_err(|_| "invalid Block invoke")?;
+    let descriptor = mem
+        .read_u64(object + 24)
+        .map_err(|_| "invalid Block descriptor")?;
+    if invoke == 0 || descriptor == 0 || !mem.is_mapped(descriptor, 16) {
+        return Err("invalid Block descriptor/invoke");
+    }
+    let size = mem
+        .read_u64(descriptor + 8)
+        .map_err(|_| "invalid Block size")?;
+    if !(32..=MAX_BLOCK_BYTES).contains(&size) || !mem.is_mapped(object, size) {
+        return Err("invalid Block literal size");
+    }
+    if kind == "global" || flags & BLOCK_IS_GLOBAL != 0 || kind == "malloc" {
+        return Ok(Some(BlockCopy {
+            object,
+            helper: None,
+        }));
+    }
+    if owned.len() >= MAX_BLOCK_COPIES {
+        return Err("Block copy budget exceeded");
+    }
+    let helper = if flags & BLOCK_HAS_COPY_DISPOSE != 0 {
+        if !mem.is_mapped(descriptor, 32) {
+            return Err("unmapped Block copy descriptor");
+        }
+        let copy = mem
+            .read_u64(descriptor + 16)
+            .map_err(|_| "invalid Block copy helper")?;
+        let dispose = mem
+            .read_u64(descriptor + 24)
+            .map_err(|_| "invalid Block dispose helper")?;
+        if copy == 0 || dispose == 0 {
+            return Err("missing Block helper");
+        }
+        Some(copy)
+    } else {
+        None
+    };
+    let data = mem
+        .read_bytes(object, size as usize)
+        .map_err(|_| "invalid Block bytes")?;
+    let copy = mem
+        .allocate_scratch(size)
+        .ok_or("Block allocation failed")?;
+    let new_isa = names
+        .iter()
+        .find(|(_, name)| name.trim_start_matches('_') == "NSConcreteMallocBlock")
+        .map(|(addr, _)| *addr)
+        .unwrap_or_else(|| mem.read_u64(object).unwrap_or(0));
+    if mem.write_bytes(copy, &data).is_err()
+        || mem.write_u64(copy, new_isa).is_err()
+        || mem
+            .write_u32(copy + 8, (flags & !0xffff) | BLOCK_NEEDS_FREE | 2)
+            .is_err()
+    {
+        mem.release_scratch(copy);
+        return Err("Block copy write failed");
+    }
+    owned.insert(copy);
+    Ok(Some(BlockCopy {
+        object: copy,
+        helper,
+    }))
+}
+
+// Blocks ABI __block record: isa, forwarding pointer, flags, size, optional
+// keep/destroy helpers, captured payload. Promote the actual record and keep
+// both stack and heap forwarding pointers consistent for every capture.
+fn copy_byref(
+    mem: &mut GuestMemory,
+    copies: &BlockCopies,
+    src: u64,
+) -> Result<BlockCopy, &'static str> {
+    if src == 0 || !mem.is_mapped(src, 24) {
+        return Err("invalid byref header");
+    }
+    let forwarding = mem
+        .read_u64(src + 8)
+        .map_err(|_| "invalid byref forwarding")?;
+    let mut owned = copies.lock().unwrap();
+    if owned.contains(&forwarding) {
+        return Ok(BlockCopy {
+            object: forwarding,
+            helper: None,
+        });
+    }
+    if forwarding != src || owned.len() >= MAX_BLOCK_COPIES {
+        return Err("invalid or excessive byref capture");
+    }
+    let flags = mem.read_u32(src + 16).map_err(|_| "invalid byref flags")?;
+    let size = u64::from(mem.read_u32(src + 20).map_err(|_| "invalid byref size")?);
+    if !(24..=MAX_BLOCK_BYTES).contains(&size) || !mem.is_mapped(src, size) {
+        return Err("invalid byref record size");
+    }
+    let helper = if flags & BLOCK_HAS_COPY_DISPOSE != 0 {
+        if size < 40 {
+            return Err("truncated byref helpers");
+        }
+        let keep = mem.read_u64(src + 24).map_err(|_| "missing byref keep")?;
+        let destroy = mem
+            .read_u64(src + 32)
+            .map_err(|_| "missing byref destroy")?;
+        if keep == 0 || destroy == 0 {
+            return Err("missing byref helper");
+        }
+        Some(keep)
+    } else {
+        None
+    };
+    let bytes = mem
+        .read_bytes(src, size as usize)
+        .map_err(|_| "invalid byref bytes")?;
+    let dst = mem
+        .allocate_scratch(size)
+        .ok_or("byref allocation failed")?;
+    if mem.write_bytes(dst, &bytes).is_err()
+        || mem.write_u64(dst + 8, dst).is_err()
+        || mem
+            .write_u32(dst + 16, (flags & !0xffff) | BLOCK_NEEDS_FREE | 2)
+            .is_err()
+        || mem.write_u64(src + 8, dst).is_err()
+    {
+        mem.release_scratch(dst);
+        return Err("byref copy write failed");
+    }
+    owned.insert(dst);
+    Ok(BlockCopy {
+        object: dst,
+        helper,
+    })
+}
+
 fn fail(message: &str, site: u64) -> StubOutcome {
     eprintln!("[compatibility] Objective-C property: {message} at call_site={site:#x}");
     StubOutcome::Exit(134)
 }
 
 pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
+    let blocks: BlockCopies = Default::default();
+    let byrefs: BlockCopies = Default::default();
+    let byref_assign = byrefs.clone();
+    let nested_blocks = blocks.clone();
+    reg.register(
+        "_Block_object_assign",
+        stub_handler(move |a, mem, _| {
+            let [slot, src, flags, ..] = a.args;
+            if slot == 0 || !mem.is_mapped(slot, 8) {
+                return fail("invalid Block capture destination", a.call_site);
+            }
+            if matches!(flags, 3 | 131) || src == 0 {
+                return if mem.write_u64(slot, src).is_ok() {
+                    StubOutcome::Return(0)
+                } else {
+                    fail("invalid object capture", a.call_site)
+                };
+            }
+            let copy = match flags {
+                8 => copy_byref(mem, &byref_assign, src),
+                7 | 135 => copy_block(mem, &a.addr_names, &nested_blocks, src)
+                    .and_then(|c| c.ok_or("unrecognized nested Block")),
+                _ => Err("unsupported Block object assignment"),
+            };
+            match copy {
+                Ok(c) => {
+                    if let Some(helper) = c.helper {
+                        StubOutcome::GuestCallback(GuestCallback::new(
+                            helper,
+                            [c.object, src, 0, 0, 0, 0, 0, 0],
+                            move |_, mem| {
+                                if mem.write_u64(slot, c.object).is_ok() {
+                                    GuestCallbackResult::Return(0)
+                                } else {
+                                    GuestCallbackResult::Fail(
+                                        "Block capture destination became invalid",
+                                    )
+                                }
+                            },
+                        ))
+                    } else if mem.write_u64(slot, c.object).is_ok() {
+                        StubOutcome::Return(0)
+                    } else {
+                        fail("Block capture write failed", a.call_site)
+                    }
+                }
+                Err(reason) => {
+                    eprintln!("[compatibility] Block assignment flags={flags:#x}");
+                    fail(reason, a.call_site)
+                }
+            }
+        }),
+    );
+    let byref_dispose = byrefs.clone();
+    reg.register(
+        "_Block_object_dispose",
+        stub_handler(move |a, mem, _| {
+            let [src, flags, ..] = a.args;
+            // The guest object and promoted record arenas are session-owned.
+            // Do not free a shared forwarding record while another block can refer to it.
+            if src == 0
+                || matches!(flags, 3 | 7 | 131 | 135)
+                || (flags == 8
+                    && src
+                        .checked_add(8)
+                        .and_then(|p| mem.read_u64(p).ok())
+                        .is_some_and(|p| p == src || byref_dispose.lock().unwrap().contains(&p)))
+            {
+                StubOutcome::Return(0)
+            } else {
+                fail("unsupported Block object disposal", a.call_site)
+            }
+        }),
+    );
+    for symbol in ["_Block_copy", "objc_retainBlock"] {
+        let copies = blocks.clone();
+        reg.register(
+            symbol,
+            stub_handler(move |a, mem, _| {
+                if a.args[0] == 0 {
+                    return StubOutcome::Return(0);
+                }
+                match copy_block(mem, &a.addr_names, &copies, a.args[0]) {
+                    Ok(Some(c)) => {
+                        if let Some(helper) = c.helper {
+                            StubOutcome::GuestCallback(GuestCallback::new(
+                                helper,
+                                [c.object, a.args[0], 0, 0, 0, 0, 0, 0],
+                                move |_, _| GuestCallbackResult::Return(c.object),
+                            ))
+                        } else {
+                            StubOutcome::Return(c.object)
+                        }
+                    }
+                    // objc_retainBlock previously acted as a session-lifetime retain
+                    // for native bridge objects; preserve that compatibility path.
+                    Ok(None) if symbol == "objc_retainBlock" => StubOutcome::Return(a.args[0]),
+                    Ok(None) => fail("unrecognized Block copy", a.call_site),
+                    Err(reason) => fail(reason, a.call_site),
+                }
+            }),
+        );
+    }
     let st = state.clone();
     reg.register(
         "objc_setProperty_atomic_copy",
@@ -168,6 +461,29 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
             let Some(slot) = slot(mem, object, offset) else {
                 return fail("invalid copy-property ivar", a.call_site);
             };
+            match copy_block(mem, &a.addr_names, &blocks, value) {
+                Ok(Some(c)) => {
+                    if let Some(helper) = c.helper {
+                        let state = st.clone();
+                        return StubOutcome::GuestCallback(GuestCallback::new(
+                            helper,
+                            [c.object, value, 0, 0, 0, 0, 0, 0],
+                            move |_, mem| match swap_and_release(&state, mem, slot, c.object) {
+                                Ok(Some(release)) => GuestCallbackResult::Call(release),
+                                Ok(None) => GuestCallbackResult::Return(0),
+                                Err(error) => GuestCallbackResult::Fail(error),
+                            },
+                        ));
+                    }
+                    return match swap_and_release(&st, mem, slot, c.object) {
+                        Ok(Some(release)) => StubOutcome::GuestCallback(release),
+                        Ok(None) => StubOutcome::Return(0),
+                        Err(error) => fail(error, a.call_site),
+                    };
+                }
+                Ok(None) => {}
+                Err(error) => return fail(error, a.call_site),
+            }
             let mut g = st.lock().unwrap();
             if value != 0 {
                 if let Some(copy) = guest_method(&mut g, mem, value, "copyWithZone:") {
@@ -411,4 +727,59 @@ mod tests {
         );
         assert_eq!(m.read_u64(SLOT).unwrap(), 0);
     }
+}
+
+#[test]
+fn stack_block_copy_preserves_capture_and_validates_descriptor() {
+    let mut m = GuestMemory::new();
+    m.map_region(0x1000, 0x1000);
+    let block = 0x1100;
+    let desc = 0x1200;
+    let isa = 0x1300;
+    let helper = 0x1400;
+    let names = HashMap::from([(isa, "__NSConcreteStackBlock".into())]);
+    let copies = BlockCopies::default();
+    m.write_u64(block, isa).unwrap();
+    m.write_u32(block + 8, BLOCK_HAS_COPY_DISPOSE).unwrap();
+    m.write_u64(block + 16, 0x1500).unwrap();
+    m.write_u64(block + 24, desc).unwrap();
+    m.write_u64(block + 32, 0xcafe).unwrap();
+    m.write_u64(desc + 8, 40).unwrap();
+    m.write_u64(desc + 16, helper).unwrap();
+    m.write_u64(desc + 24, 0x1410).unwrap();
+    let copy = copy_block(&mut m, &names, &copies, block).unwrap().unwrap();
+    assert_ne!(copy.object, block);
+    assert_eq!(copy.helper, Some(helper));
+    m.write_u64(block + 32, 0).unwrap();
+    assert_eq!(m.read_u64(copy.object + 32).unwrap(), 0xcafe);
+    assert_eq!(
+        copy_block(&mut m, &names, &copies, copy.object),
+        Ok(Some(BlockCopy {
+            object: copy.object,
+            helper: None
+        }))
+    );
+    m.write_u64(desc + 8, 0x100000).unwrap();
+    assert!(copy_block(&mut m, &names, &copies, block).is_err());
+}
+
+#[test]
+fn byref_copy_keeps_forwarding_and_mutable_payload_shared() {
+    let mut m = GuestMemory::new();
+    m.map_region(0x1000, 4096);
+    let src = 0x1100;
+    m.write_u64(src + 8, src).unwrap();
+    m.write_u32(src + 16, 0).unwrap();
+    m.write_u32(src + 20, 32).unwrap();
+    m.write_u64(src + 24, 7).unwrap();
+    let copies: BlockCopies = Default::default();
+    let copy = copy_byref(&mut m, &copies, src).unwrap();
+    assert_ne!(copy.object, src);
+    assert_eq!(copy.helper, None);
+    assert_eq!(m.read_u64(src + 8).unwrap(), copy.object);
+    assert_eq!(m.read_u64(copy.object + 8).unwrap(), copy.object);
+    m.write_u64(copy.object + 24, 12).unwrap();
+    let next = copy_byref(&mut m, &copies, src).unwrap();
+    assert_eq!(next.object, copy.object);
+    assert_eq!(m.read_u64(next.object + 24).unwrap(), 12);
 }

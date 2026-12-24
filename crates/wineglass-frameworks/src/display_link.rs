@@ -26,7 +26,7 @@ impl Link {
         1.0 / f64::from(self.fps)
     }
 
-    fn set_fps(&mut self, fps: u32) {
+    pub(super) fn set_fps(&mut self, fps: u32) {
         if self.fps != fps {
             self.fps = fps;
             if self.due.is_some() {
@@ -237,7 +237,11 @@ impl FrameworkState {
             skipped = skipped.saturating_add(link.advance(now));
             let selector = self.objc.intern_selector(&link.selector);
             actions.push(ButtonAction {
-                sender: id,
+                sender: if link.selector == "glkView:drawInRect:" {
+                    self.vc_views.get(&link.target).copied().unwrap_or(id)
+                } else {
+                    id
+                },
                 target: link.target,
                 selector,
                 imp,

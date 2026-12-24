@@ -367,6 +367,7 @@ impl ColorTarget {
         owned_source: Option<&Arc<Texture>>,
         sampler: Option<super::offscreen::Sampler<'_>>,
         blend: Option<(u32, u32)>,
+        alpha_blend: Option<(u32, u32)>,
         scissor: Option<[i32; 4]>,
         cull: bool,
     ) -> Result<bool, (u32, &'static str)> {
@@ -378,18 +379,21 @@ impl ColorTarget {
         {
             return Err((OP, "draw samples its own framebuffer attachment"));
         }
-        if gpu_pending::enabled()
+        // The current GPU route supports identical RGB/alpha factors only.
+        if alpha_blend.is_none()
+            && gpu_pending::enabled()
             && gpu_pending::queue(image, vertices, owned_source, sampler, blend, scissor, cull)?
         {
             return Ok(false);
         }
         gpu_pending::flush(image);
-        super::offscreen::render(
+        super::offscreen::render_with_alpha(
             Arc::make_mut(&mut image.pixels),
             image.internal == 0x1907,
             vertices,
             sampler,
             blend,
+            alpha_blend,
             scissor,
             cull,
         )

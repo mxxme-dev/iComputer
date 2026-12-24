@@ -8,6 +8,7 @@ members = [
     "crates/wineglass-objc",
     "crates/wineglass-frameworks",
     "crates/wineglass-astc-decode",
+    "crates/wineglass-pvrtc-decode",
     "crates/wineglass-graphics",
     "crates/wineglass-tests",
     "crates/wineglass-cli",
@@ -32,4 +33,7 @@ opt-level = 2
 
 # Run the opt-in host texture decoder at native optimized speed.
 [profile.dev.package.wineglass-astc-decode]
+opt-level = 3
+
+[profile.dev.package.wineglass-pvrtc-decode]
 opt-level = 3

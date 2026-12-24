@@ -33,6 +33,13 @@ struct App {
 pub(super) struct Registry {
     instances: HashMap<u64, Options>,
     app: Option<App>,
+    auth: Option<u64>,
+    remote_config: Option<u64>,
+    remote_fetch_failed: bool,
+    remote_errors: std::collections::HashSet<u64>,
+    auth_blocks: crate::objc_property::BlockCopies,
+    auth_listeners: HashMap<u64, u64>,
+    auth_errors: std::collections::HashSet<u64>,
 }
 
 fn text(g: &FrameworkState, obj: u64, a: &StubArgs, m: &GuestMemory) -> Option<String> {
@@ -136,6 +143,49 @@ pub(crate) fn class_message(
     a: &StubArgs,
     m: &GuestMemory,
 ) -> Option<u64> {
+    if class == "FIRAuth" && eligible(g) && !g.guest_classes.contains_key("FIRAuth") {
+        let requested = match sel {
+            "authWithApp:" => a.args[2],
+            "auth" => g.firebase_options.local.app.map_or(0, |app| app.id),
+            _ => return None,
+        };
+        if g.firebase_options
+            .local
+            .app
+            .is_none_or(|app| app.id != requested)
+        {
+            return Some(0);
+        }
+        if let Some(auth) = g.firebase_options.local.auth {
+            return Some(auth);
+        }
+        let auth = g.objc.alloc_object("FIRAuth");
+        g.firebase_options.local.auth = Some(auth);
+        eprintln!(
+            "[wineglass:firebase] created offline signed-out auth service; no identity or token"
+        );
+        return Some(auth);
+    }
+    if class == "FIRRemoteConfig" && eligible(g) && !g.guest_classes.contains_key(class) {
+        let requested = match sel {
+            "remoteConfigWithApp:" => a.args[2],
+            "remoteConfig" => g.firebase_options.local.app.map_or(0, |app| app.id),
+            _ => return None,
+        };
+        if g.firebase_options
+            .local
+            .app
+            .is_none_or(|app| app.id != requested)
+        {
+            return Some(0);
+        }
+        if let Some(config) = g.firebase_options.local.remote_config {
+            return Some(config);
+        }
+        let config = g.objc.alloc_object("FIRRemoteConfig");
+        g.firebase_options.local.remote_config = Some(config);
+        return Some(config);
+    }
     if class != "FIRApp" || !eligible(g) {
         return None;
     }
@@ -156,6 +206,213 @@ pub(crate) fn class_message(
         }
         _ => None,
     }
+}
+
+/// Remote Config is only an offline local service handle. Fetches report
+/// failure, with no fabricated remote values or backend connection.
+pub(crate) fn remote_message(
+    g: &mut FrameworkState,
+    state: &std::sync::Arc<std::sync::Mutex<FrameworkState>>,
+    obj: u64,
+    sel: &str,
+    a: &StubArgs,
+    m: &mut GuestMemory,
+) -> Option<crate::StubOutcome> {
+    use crate::{objc_property::copy_block, ButtonAction, StubOutcome};
+    use wineglass_runtime::stubs::{GuestCallback, GuestCallbackResult};
+    if !eligible(g) || g.guest_classes.contains_key("FIRRemoteConfig") {
+        return None;
+    }
+    if sel == "domain" && g.firebase_options.local.remote_errors.contains(&obj) {
+        return Some(StubOutcome::Return(
+            g.ns_string("com.google.remoteconfig.ErrorDomain".into()),
+        ));
+    }
+    if g.firebase_options.local.remote_config != Some(obj) {
+        return None;
+    }
+    match sel {
+        "lastFetchTime" => return Some(StubOutcome::Return(0)),
+        "lastFetchStatus" => {
+            return Some(StubOutcome::Return(
+                if g.firebase_options.local.remote_fetch_failed {
+                    2
+                } else {
+                    0
+                },
+            ))
+        }
+        _ => {}
+    }
+    if !matches!(
+        sel,
+        "fetchWithExpirationDuration:completionHandler:"
+            | "fetchWithCompletionHandler:"
+            | "fetchAndActivateWithCompletionHandler:"
+    ) {
+        return None;
+    }
+    // Expiration duration is a double in the FP register bank; the block is x2.
+    g.firebase_options.local.remote_fetch_failed = true;
+    if a.args[2] == 0 {
+        return Some(StubOutcome::Return(0));
+    }
+    if g.pending_main.len() >= 256 {
+        return Some(StubOutcome::Return(0));
+    }
+    let copy = match copy_block(
+        m,
+        &a.addr_names,
+        &g.firebase_options.local.auth_blocks,
+        a.args[2],
+    ) {
+        Ok(Some(copy)) => copy,
+        _ => return Some(StubOutcome::Exit(134)),
+    };
+    let imp = match m.read_u64(copy.object + 16) {
+        Ok(imp) if imp != 0 => imp,
+        _ => return Some(StubOutcome::Exit(134)),
+    };
+    let error = g.objc.alloc_object("NSError");
+    g.errors.insert(
+        error,
+        (8003, "Remote Config cannot fetch while offline.".into()),
+    );
+    g.firebase_options.local.remote_errors.insert(error);
+    // FIRRemoteConfigFetchStatusFailure and FetchAndActivateStatusError both 2.
+    let call = ButtonAction {
+        target: copy.object,
+        selector: 2,
+        sender: error,
+        imp,
+    };
+    eprintln!("[wineglass:firebase] offline Remote Config fetch failed (no network)");
+    if let Some(helper) = copy.helper {
+        let state = state.clone();
+        return Some(StubOutcome::GuestCallback(GuestCallback::new(
+            helper,
+            [copy.object, a.args[2], 0, 0, 0, 0, 0, 0],
+            move |_, _| {
+                state.lock().unwrap().pending_main.push_back((
+                    std::time::Instant::now(),
+                    call,
+                    None,
+                ));
+                GuestCallbackResult::Return(0)
+            },
+        )));
+    }
+    g.pending_main
+        .push_back((std::time::Instant::now(), call, None));
+    Some(StubOutcome::Return(0))
+}
+
+/// Offline authentication remains signed out. Registration notifies listeners
+/// of the real nil user; sign-in reports network failure, never success.
+pub(crate) fn auth_message(
+    g: &mut FrameworkState,
+    state: &std::sync::Arc<std::sync::Mutex<FrameworkState>>,
+    obj: u64,
+    sel: &str,
+    a: &StubArgs,
+    m: &mut GuestMemory,
+) -> Option<crate::StubOutcome> {
+    use crate::{objc_property::copy_block, ButtonAction, StubOutcome};
+    use wineglass_runtime::stubs::{GuestCallback, GuestCallbackResult};
+    if !eligible(g) || g.guest_classes.contains_key("FIRAuth") {
+        return None;
+    }
+    if sel == "domain" && g.firebase_options.local.auth_errors.contains(&obj) {
+        return Some(StubOutcome::Return(
+            g.ns_string("FIRAuthErrorDomain".into()),
+        ));
+    }
+    if g.firebase_options.local.auth != Some(obj) {
+        return None;
+    }
+    match sel {
+        "currentUser" => return Some(StubOutcome::Return(0)),
+        "app" => {
+            return Some(StubOutcome::Return(
+                g.firebase_options.local.app.map_or(0, |app| app.id),
+            ))
+        }
+        "removeAuthStateDidChangeListener:" | "removeIDTokenDidChangeListener:" => {
+            if let Some(block) = g.firebase_options.local.auth_listeners.remove(&a.args[2]) {
+                g.pending_main
+                    .retain(|(_, callback, _)| callback.target != block);
+            }
+            return Some(StubOutcome::Return(0));
+        }
+        _ => {}
+    }
+    let listener = matches!(
+        sel,
+        "addAuthStateDidChangeListener:" | "addIDTokenDidChangeListener:"
+    );
+    if !listener && sel != "signInAnonymouslyWithCompletion:" {
+        return None;
+    }
+    if a.args[2] == 0 {
+        return Some(StubOutcome::Return(0));
+    }
+    if g.pending_main.len() >= 256 || g.firebase_options.local.auth_listeners.len() >= 256 {
+        return Some(StubOutcome::Return(0));
+    }
+    let copy = match copy_block(
+        m,
+        &a.addr_names,
+        &g.firebase_options.local.auth_blocks,
+        a.args[2],
+    ) {
+        Ok(Some(copy)) => copy,
+        _ => return Some(StubOutcome::Exit(134)),
+    };
+    let imp = match m.read_u64(copy.object + 16) {
+        Ok(imp) if imp != 0 => imp,
+        _ => return Some(StubOutcome::Exit(134)),
+    };
+    let (handle, arg1, arg2) = if listener {
+        let handle = g.objc.alloc_object("NSObject");
+        g.firebase_options
+            .local
+            .auth_listeners
+            .insert(handle, copy.object);
+        (handle, obj, 0)
+    } else {
+        let error = g.objc.alloc_object("NSError");
+        g.errors.insert(
+            error,
+            (17020, "The network is unavailable in offline mode.".into()),
+        );
+        g.firebase_options.local.auth_errors.insert(error);
+        eprintln!("[wineglass:firebase] offline sign-in request failed (network unavailable)");
+        (0, 0, error)
+    };
+    let call = ButtonAction {
+        target: copy.object,
+        selector: arg1,
+        sender: arg2,
+        imp,
+    };
+    if let Some(helper) = copy.helper {
+        let state = state.clone();
+        return Some(StubOutcome::GuestCallback(GuestCallback::new(
+            helper,
+            [copy.object, a.args[2], 0, 0, 0, 0, 0, 0],
+            move |_, _| {
+                state.lock().unwrap().pending_main.push_back((
+                    std::time::Instant::now(),
+                    call,
+                    None,
+                ));
+                GuestCallbackResult::Return(handle)
+            },
+        )));
+    }
+    g.pending_main
+        .push_back((std::time::Instant::now(), call, None));
+    Some(StubOutcome::Return(handle))
 }
 
 pub(crate) fn instance_message(
@@ -257,6 +514,7 @@ mod tests {
             landscape: false,
         });
         let cls = g.objc.register_class("FIRApp", Some("NSObject"), vec![]);
+        let auth_cls = g.objc.register_class("FIRAuth", Some("NSObject"), vec![]);
         let opt = g
             .objc
             .register_class("FIROptions", Some("NSObject"), vec![]);
@@ -282,6 +540,7 @@ mod tests {
             }
         };
         assert_eq!(msg(cls, "defaultApp", 0, 0), 0);
+        assert_eq!(msg(auth_cls, "auth", 0, 0), 0);
         let source = msg(opt, "defaultOptions", 0, 0);
         assert_eq!(
             msg(builder, "initWithGoogleAppID:GCMSenderID:", empty, empty),
@@ -305,6 +564,12 @@ mod tests {
         msg(cls, "configureWithOptions:", builder, 0);
         let app = msg(cls, "defaultApp", 0, 0);
         assert_ne!(app, 0);
+        let auth = msg(auth_cls, "authWithApp:", app, 0);
+        assert_ne!(auth, 0);
+        assert_eq!(msg(auth_cls, "auth", 0, 0), auth);
+        assert_eq!(msg(auth_cls, "authWithApp:", wrong, 0), 0);
+        assert_eq!(msg(auth, "currentUser", 0, 0), 0);
+        assert_eq!(msg(auth, "app", 0, 0), app);
         assert_eq!(msg(cls, "isDefaultAppConfigured", 0, 0), 1);
         assert_eq!(msg(app, "isDefaultApp", 0, 0), 1);
         let name = msg(app, "name", 0, 0);

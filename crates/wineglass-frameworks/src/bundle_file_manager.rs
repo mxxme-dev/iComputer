@@ -109,12 +109,41 @@ pub(super) fn path_string<'a>(
 }
 
 pub(super) fn instance_message(
-    g: &FrameworkState,
+    g: &mut FrameworkState,
     receiver: u64,
     selector: &str,
     a: &StubArgs,
     mem: &mut GuestMemory,
 ) -> Option<StubOutcome> {
+    if g.objc
+        .object_class(receiver)
+        .is_some_and(|class| class == CLASS || g.objc.is_subclass_of(class, CLASS))
+    {
+        if let Some(p) =
+            path_string(g, a, mem, a.args[2]).and_then(|raw| super::guest_cache::path(&raw))
+        {
+            if selector == "createDirectoryAtPath:withIntermediateDirectories:attributes:error:" {
+                return Some(StubOutcome::Return(
+                    g.guest_cache.mkdir(&p, a.args[3] != 0) as u64
+                ));
+            }
+            if matches!(
+                selector,
+                "fileExistsAtPath:" | "fileExistsAtPath:isDirectory:" | "isReadableFileAtPath:"
+            ) {
+                let Some((dir, _)) = g.guest_cache.kind(&p) else {
+                    return Some(StubOutcome::Return(0));
+                };
+                if selector == "fileExistsAtPath:isDirectory:"
+                    && a.args[3] != 0
+                    && mem.write_bytes(a.args[3], &[dir as u8]).is_err()
+                {
+                    return Some(StubOutcome::Return(0));
+                }
+                return Some(StubOutcome::Return(1));
+            }
+        }
+    }
     if !matches!(
         selector,
         "fileExistsAtPath:" | "fileExistsAtPath:isDirectory:" | "isReadableFileAtPath:"
@@ -298,24 +327,36 @@ mod tests {
         mem.write_bytes(0x1000, &[0x51, 0xff, 0x52, 0x53]).unwrap();
         let a = args(manager, p, 0x1001);
         assert_eq!(
-            instance_message(&g, manager, "fileExistsAtPath:isDirectory:", &a, &mut mem),
+            instance_message(
+                &mut g,
+                manager,
+                "fileExistsAtPath:isDirectory:",
+                &a,
+                &mut mem
+            ),
             Some(StubOutcome::Return(1))
         );
         assert_eq!(mem.read_bytes(0x1000, 4).unwrap(), [0x51, 1, 0x52, 0x53]);
         assert_eq!(
-            instance_message(&g, manager, "isReadableFileAtPath:", &a, &mut mem),
+            instance_message(&mut g, manager, "isReadableFileAtPath:", &a, &mut mem),
             Some(StubOutcome::Return(1))
         );
 
         g.strings.insert(p, "art/ui/icon.png".into());
         assert_eq!(
-            instance_message(&g, manager, "fileExistsAtPath:isDirectory:", &a, &mut mem),
+            instance_message(
+                &mut g,
+                manager,
+                "fileExistsAtPath:isDirectory:",
+                &a,
+                &mut mem
+            ),
             Some(StubOutcome::Return(1))
         );
         assert_eq!(mem.read_bytes(0x1000, 4).unwrap(), [0x51, 0, 0x52, 0x53]);
         assert_eq!(
             instance_message(
-                &g,
+                &mut g,
                 manager,
                 "fileExistsAtPath:isDirectory:",
                 &args(manager, p, 0),
@@ -325,7 +366,7 @@ mod tests {
         );
         assert_eq!(
             instance_message(
-                &g,
+                &mut g,
                 manager,
                 "fileExistsAtPath:isDirectory:",
                 &args(manager, p, 0xffff),
@@ -337,7 +378,7 @@ mod tests {
         g.strings.insert(p, "/etc/passwd".into());
         assert_eq!(
             instance_message(
-                &g,
+                &mut g,
                 manager,
                 "fileExistsAtPath:",
                 &args(manager, p, 0),
@@ -347,12 +388,18 @@ mod tests {
         );
         mem.write_bytes(0x1001, &[0x49]).unwrap();
         assert_eq!(
-            instance_message(&g, manager, "fileExistsAtPath:isDirectory:", &a, &mut mem),
+            instance_message(
+                &mut g,
+                manager,
+                "fileExistsAtPath:isDirectory:",
+                &a,
+                &mut mem
+            ),
             Some(StubOutcome::Return(0))
         );
         assert_eq!(mem.read_bytes(0x1000, 4).unwrap(), [0x51, 0x49, 0x52, 0x53]);
         assert_eq!(
-            instance_message(&g, p, "fileExistsAtPath:", &a, &mut mem),
+            instance_message(&mut g, p, "fileExistsAtPath:", &a, &mut mem),
             None
         );
     }
@@ -371,7 +418,7 @@ mod tests {
         mem.write_u64(0x1118, data.len() as u64).unwrap();
         let mut a = args(manager, 0x1100, 0);
         assert_eq!(
-            instance_message(&g, manager, "fileExistsAtPath:", &a, &mut mem),
+            instance_message(&mut g, manager, "fileExistsAtPath:", &a, &mut mem),
             Some(StubOutcome::Return(0))
         );
         a.addr_names = Arc::new(HashMap::from([(
@@ -379,12 +426,12 @@ mod tests {
             "___CFConstantStringClassReference".into(),
         )]));
         assert_eq!(
-            instance_message(&g, manager, "fileExistsAtPath:", &a, &mut mem),
+            instance_message(&mut g, manager, "fileExistsAtPath:", &a, &mut mem),
             Some(StubOutcome::Return(1))
         );
         mem.write_u64(0x1118, u64::MAX).unwrap();
         assert_eq!(
-            instance_message(&g, manager, "fileExistsAtPath:", &a, &mut mem),
+            instance_message(&mut g, manager, "fileExistsAtPath:", &a, &mut mem),
             Some(StubOutcome::Return(0))
         );
     }

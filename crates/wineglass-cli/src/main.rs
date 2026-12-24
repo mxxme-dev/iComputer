@@ -306,6 +306,12 @@ fn service_main_queue(
             eprintln!("[compatibility] main queue callback: {e}");
         }
     }
+    let connections = state.lock().unwrap().take_connection_work();
+    for (imp, args) in connections {
+        if let Err(e) = machine.call_guest_callback(imp, &args, &[], 12_000_000) {
+            eprintln!("[compatibility] offline connection failure callback: {e}");
+        }
+    }
     let storekit = state.lock().unwrap().take_storekit_work();
     for (imp, args) in storekit {
         if let Err(e) = machine.call_guest_callback(imp, &args, &[], 12_000_000) {
@@ -383,7 +389,7 @@ fn find_button_by_title(
 
 fn print_help() {
     println!(
-        "iComputer (Wineglass) — clean-room iOS app translation layer (phase 1)\n\
+        "iComputer (Wineglass) â€” clean-room iOS app translation layer (phase 1)\n\
 \n\
 USAGE:\n\
   icomputer [App.ipa|App.app]             open picker or launch a bundle\n\
@@ -648,10 +654,10 @@ fn run_cmd(args: &[String]) -> ExitCode {
             eprintln!("run: --demo-calculator needs a window (drop --headless)");
             return ExitCode::from(2);
         }
-        eprintln!("[wineglass] opening calculator preview shell (native shell, not guest code)…");
+        eprintln!("[wineglass] opening calculator preview shell (native shell, not guest code)â€¦");
         return match wineglass_graphics::run_shell(wineglass_graphics::ShellConfig {
             title: "StandardCalculator (preview)".to_string(),
-            subtitle: "Compatibility Target 001 · shell preview".to_string(),
+            subtitle: "Compatibility Target 001 Â· shell preview".to_string(),
             mode: wineglass_graphics::ShellMode::CalculatorPreview,
         }) {
             Ok(()) => ExitCode::SUCCESS,
@@ -913,11 +919,22 @@ fn run_cmd(args: &[String]) -> ExitCode {
     if crossy_bundle {
         wineglass_frameworks::install_warmup_scan(&mut machine);
     }
-    let glk_rect = if glk_startup {
+    wineglass_frameworks::install_record_sort(&mut machine);
+    // Diagnostic headless runs may need several billion guest instructions in
+    // a single GLKit startup callback (e.g. loading the initial UI graph).
+    // Keep the normal interactive watchdog unchanged and cap the override.
+    let glk_headless_steps = if headless {
+        std::env::var("WINEGLASS_HEADLESS_GLK_STEPS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| (2_000_000_000..=12_000_000_000).contains(&v))
+            .unwrap_or(2_000_000_000)
+    } else {
+        2_000_000_000
+    };
+    let glk_rect = {
         let (w, h) = fw_state.lock().unwrap().screen();
         vec![0., 0., w as f64, h as f64]
-    } else {
-        vec![]
     };
     if glk_startup {
         machine.enable_addressable_workers();
@@ -1004,6 +1021,39 @@ fn run_cmd(args: &[String]) -> ExitCode {
             }
         }
     }
+    // Explicit non-interactive compatibility probe: model a foreground
+    // transition only after the actual didFinish BOOL and key-window checks.
+    // Ordinary headless tests and real window focus handling remain unchanged.
+    let headless_activate = headless
+        && std::env::var_os("WINEGLASS_HEADLESS_ACTIVATE").as_deref() == Some(OsStr::new("1"));
+    if headless_activate {
+        let activation = activation_window.and_then(|window| {
+            fw_state
+                .lock()
+                .unwrap()
+                .prepare_application_did_become_active(window, true)
+        });
+        if let Some(call) = activation {
+            match machine.call_guest_callback_with_budget(
+                call.imp,
+                &call.args,
+                &[],
+                startup_budget.limit,
+                None,
+            ) {
+                Ok(_) => eprintln!(
+                    "[wineglass:uikit] headless test applicationDidBecomeActive: returned"
+                ),
+                Err(error) => {
+                    eprintln!("[compatibility] headless test foreground activation: {error}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            eprintln!("[wineglass:uikit] headless test no foreground delegate callback (launch/window/method prerequisites)");
+        }
+    }
+
     // Drive a bounded slice of the registered guest display callbacks before
     // choosing a shell. Only a focused, presented native window later signals
     // the separate transition to UIApplicationStateActive.
@@ -1040,11 +1090,16 @@ fn run_cmd(args: &[String]) -> ExitCode {
     let idle_rounds = std::env::var("WINEGLASS_IDLE_WORKER_ROUNDS")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(if crossy_bundle { 512 } else { 0 })
+        .unwrap_or(if crossy_bundle || headless_activate {
+            512
+        } else {
+            0
+        })
         .min(512);
     let mut display_time = 0.0;
     let mut audio_service = audio.enabled();
-    if outcome.is_ok() && fw_state.lock().unwrap().has_active_display_links() {
+    if outcome.is_ok() && (headless_activate || fw_state.lock().unwrap().has_active_display_links())
+    {
         // Sample multiple frames in headless mode, but bound the compatibility run.
         let visible_warmup = std::env::var("WINEGLASS_VISIBLE_WARMUP_TICKS")
             .ok()
@@ -1079,8 +1134,16 @@ fn run_cmd(args: &[String]) -> ExitCode {
         }
         let mut last_reported_batches = 0;
         let mut last_tick = start;
+        let mut paced_tick = start;
         let mut last_steps = machine.steps;
         for tick in 1..=ticks {
+            if headless_activate {
+                let deadline = paced_tick + std::time::Duration::from_secs_f64(1.0 / 60.0);
+                if let Some(wait) = deadline.checked_duration_since(std::time::Instant::now()) {
+                    std::thread::sleep(wait);
+                }
+                paced_tick = std::time::Instant::now();
+            }
             if measure {
                 let now = std::time::Instant::now();
                 eprintln!(
@@ -1090,6 +1153,15 @@ fn run_cmd(args: &[String]) -> ExitCode {
                 );
                 last_tick = now;
                 last_steps = machine.steps;
+            }
+            if headless
+                && tick % 300 == 0
+                && std::env::var_os("WINEGLASS_THREAD_STATE_TRACE").is_some()
+            {
+                eprintln!(
+                    "[wineglass:workers] tick={tick} {}",
+                    machine.guest_thread_summary()
+                );
             }
             if headless && (tick % 60 == 0 || tick == ticks) {
                 eprintln!(
@@ -1113,18 +1185,30 @@ fn run_cmd(args: &[String]) -> ExitCode {
                 machine.begin_display_callback_profile();
                 std::time::Instant::now()
             });
+            let bins_start = (headless
+                && std::env::var_os("WINEGLASS_CALLBACK_PC_BINS").as_deref()
+                    == Some(OsStr::new("1"))
+                && !callbacks.is_empty())
+            .then(|| {
+                machine.begin_callback_pc_bins();
+                std::time::Instant::now()
+            });
             let resource_start = (trace_resource_phases && !callbacks.is_empty()).then(|| {
                 fw_state.lock().unwrap().begin_resource_phase_profile(true);
                 std::time::Instant::now()
             });
             for callback in callbacks {
                 let args = [callback.target, callback.selector, callback.sender];
+                let glk_draw = fw_state.lock().unwrap().is_glk_draw(callback.selector);
                 if let Err(error) = machine.call_guest_callback(
                     callback.imp,
                     &args,
-                    &glk_rect,
-                    if glk_startup {
-                        2_000_000_000
+                    if glk_draw { &glk_rect } else { &[] },
+                    if glk_draw
+                        || glk_startup
+                        || fw_state.lock().unwrap().is_glk_controller(callback.target)
+                    {
+                        glk_headless_steps
                     } else if unity_startup {
                         4_000_000_000
                     } else if headless || visible_warmup.is_some() {
@@ -1150,7 +1234,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
                     }
                     return ExitCode::FAILURE;
                 }
-                if glk_startup {
+                if glk_draw {
                     fw_state.lock().unwrap().present_glk_view();
                 }
             }
@@ -1161,6 +1245,11 @@ fn run_cmd(args: &[String]) -> ExitCode {
                     u64::from(tick),
                     started.elapsed(),
                 );
+            }
+            if let Some(started) = bins_start {
+                if let Some(line) = machine.finish_callback_pc_bins(started.elapsed()) {
+                    eprintln!("[wineglass:callback-pc-bins] headless_tick={tick} {line}");
+                }
             }
             if let Some(started) = profile_start {
                 if let Some(profile) = machine.end_display_callback_profile(started.elapsed()) {
@@ -1206,19 +1295,24 @@ fn run_cmd(args: &[String]) -> ExitCode {
                 headless_tap = queued_taps.pop_front();
                 capture_guest_frame_with_option(&fw_state, "WINEGLASS_CAPTURE_BEFORE_TAP");
                 if hold > 0 {
-                    if tick.saturating_add(hold) > ticks
-                        || !matches!(
-                            tap.deliver(
-                                &fw_state,
-                                &mut machine,
-                                wineglass_frameworks::GuestTouchPhase::Began,
-                                time
-                            ),
-                            Ok(true)
-                        )
-                    {
-                        eprintln!("[wineglass:touch] headless press failed or beyond tick range");
+                    if tick.saturating_add(hold) > ticks {
+                        eprintln!("[wineglass:touch] headless press beyond tick range");
                         return ExitCode::FAILURE;
+                    }
+                    match tap.deliver(
+                        &fw_state,
+                        &mut machine,
+                        wineglass_frameworks::GuestTouchPhase::Began,
+                        time,
+                    ) {
+                        Ok(true) => {}
+                        other => {
+                            eprintln!(
+                                "[wineglass:touch] headless press failed at tick {tick}: {other:?}"
+                            );
+                            capture_guest_frame_if_requested(&fw_state);
+                            return ExitCode::FAILURE;
+                        }
                     }
                     held = Some(tap);
                     eprintln!("[wineglass:touch] pressed at tick {tick}");
@@ -1322,7 +1416,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
                 };
                 // Metal may produce its first drawable only after applicationDidBecomeActive.
                 let frames = (last_draws.is_some()
-                    || (unity_startup && fw_state.lock().unwrap().has_active_display_links()))
+                    || fw_state.lock().unwrap().has_active_display_links())
                 .then(wineglass_graphics::FrameMailbox::default);
                 let worker_frames = frames.clone();
                 let shutdown = Arc::new(guest_shutdown::ShutdownSignal::default());
@@ -1436,19 +1530,27 @@ fn run_cmd(args: &[String]) -> ExitCode {
                             for callback in callbacks {
                                 attempted += 1;
                                 let args = [callback.target, callback.selector, callback.sender];
+                                let glk_draw =
+                                    fw_worker.lock().unwrap().is_glk_draw(callback.selector);
                                 let result = if let Some(timeout) = display_timeout {
                                     machine.call_guest_callback_with_timeout(
                                         callback.imp,
                                         &args,
-                                        &glk_rect,
+                                        if glk_draw { &glk_rect } else { &[] },
                                         timeout,
                                     )
                                 } else {
                                     machine.call_guest_callback(
                                         callback.imp,
                                         &args,
-                                        &glk_rect,
-                                        if glk_startup {
+                                        if glk_draw { &glk_rect } else { &[] },
+                                        if glk_draw
+                                            || glk_startup
+                                            || fw_worker
+                                                .lock()
+                                                .unwrap()
+                                                .is_glk_controller(callback.target)
+                                        {
                                             2_000_000_000
                                         } else if unity_startup {
                                             4_000_000_000
@@ -1463,7 +1565,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
                                     display_faulted = true;
                                     break;
                                 }
-                                if glk_startup {
+                                if glk_draw {
                                     fw_worker.lock().unwrap().present_glk_view();
                                 }
                             }
@@ -1741,9 +1843,9 @@ fn run_cmd(args: &[String]) -> ExitCode {
                                     '0'..='9' => Some(ch.to_string()),
                                     '.' => Some(".".into()),
                                     '+' => Some("+".into()),
-                                    '-' => Some("−".into()),
-                                    '*' | 'x' | 'X' => Some("×".into()),
-                                    '/' => Some("÷".into()),
+                                    '-' => Some("âˆ’".into()),
+                                    '*' | 'x' | 'X' => Some("Ã—".into()),
+                                    '/' => Some("Ã·".into()),
                                     '%' => Some("%".into()),
                                     '=' => Some("=".into()),
                                     'c' | 'C' => Some("AC".into()),
@@ -1952,7 +2054,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
 }
 
 fn doctor() -> ExitCode {
-    println!("iComputer (Wineglass) doctor — phase 1\n");
+    println!("iComputer (Wineglass) doctor â€” phase 1\n");
     // OS / arch / compiler
     println!("os: {}", std::env::consts::OS);
     println!("arch: {}", std::env::consts::ARCH);
@@ -2059,7 +2161,7 @@ fn doctor() -> ExitCode {
         println!("\ndisplay session: {session} wayland={wayland} x11_display={x11}");
         if !wayland && !x11 {
             println!(
-                "  WARNING: no WAYLAND_DISPLAY/DISPLAY — graphical `run` will fail; use --headless"
+                "  WARNING: no WAYLAND_DISPLAY/DISPLAY â€” graphical `run` will fail; use --headless"
             );
         }
     }
@@ -2113,7 +2215,7 @@ mod startup_budget_tests {
             "+1",
             "1e8",
             "100_000_000",
-            "１２",
+            "ï¼‘ï¼’",
         ] {
             assert!(
                 initial_guest_step_budget(true, false, false, None, Some(OsStr::new(value)))

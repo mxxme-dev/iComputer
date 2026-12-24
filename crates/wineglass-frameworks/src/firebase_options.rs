@@ -1,7 +1,7 @@
 //! Offline options lookup and in-process default configuration for Firebase C++.
 //! No backend services, network transport, analytics, login, or tokens.
 mod local_app;
-pub(super) use local_app::{class_message, instance_message};
+pub(super) use local_app::{auth_message, class_message, instance_message, remote_message};
 
 use super::FrameworkState;
 use std::io::Cursor;

@@ -8,10 +8,16 @@
 //!
 //! `FrameworkState::to_scene()` compiles the live UIKit view hierarchy into a
 //! retained `wineglass_graphics::SceneNode` tree that the Vulkan shell renders
-//! directly — and button taps invoke the guest's REAL ARM64 `IMP` callback!
+//! directly â€” and button taps invoke the guest's REAL ARM64 `IMP` callback!
 
 mod application_lifecycle;
+mod connection_offline;
+mod guest_cache;
+mod keychain_local;
+mod record_sort;
+mod storyboard;
 pub use application_lifecycle::{UIKitActivationCall, UIKitApplicationState, UIKitLaunchReturn};
+pub use record_sort::install as install_record_sort;
 mod audio_bridge;
 mod audio_file_api;
 mod audio_file_mp3;
@@ -226,6 +232,7 @@ pub struct FrameworkState {
     pub display_density: u8,
     eagl_layers: std::collections::HashSet<u64>,
     pub container: Option<AppContainer>,
+    guest_cache: guest_cache::Cache,
     pub main_executable_path: Option<String>,
     bundle_file_manager: bundle_file_manager::BundleFileManager,
     firebase_options: firebase_options::State,
@@ -242,6 +249,7 @@ pub struct FrameworkState {
     pub launched_with_args: Vec<u64>,
     pub last_nslog: Option<String>,
     pub strings: HashMap<u64, String>,
+    uuids: HashMap<u64, [u8; 16]>,
     pub colors: HashMap<u64, ColorRgba>,
     pub fonts: HashMap<u64, f32>,
     /// `UIImage` object id -> SF Symbol name or fallback glyph string.
@@ -291,6 +299,9 @@ pub struct FrameworkState {
     pending_texture: Option<String>,
     pending_sound: Option<String>,
     scene_list: Option<u64>,
+    storyboards: storyboard::State,
+    connection_offline: connection_offline::State,
+    keychain_local: keychain_local::State,
     pub storyboard_init: Option<ButtonAction>,
     pub storyboard_load: Option<ButtonAction>,
     pub key_window: Option<u64>,
@@ -500,7 +511,10 @@ impl FrameworkState {
     }
 
     pub(crate) fn window_drawable_metrics(&self) -> Option<([f32; 2], f64)> {
-        let view = *self.vc_views.get(&self.root_view_controller?)?;
+        let view = *self.vc_views.get(&storyboard::active_controller(
+            self,
+            self.root_view_controller?,
+        ))?;
         if self.key_window.is_none()
             || !self
                 .layers
@@ -1004,6 +1018,12 @@ impl FrameworkState {
         StubOutcome::MissingMessage
     }
 
+    pub fn is_glk_controller(&self, obj: u64) -> bool {
+        storyboard::is_glk_controller(self, obj)
+    }
+    pub fn is_glk_draw(&self, selector: u64) -> bool {
+        self.objc.selector_name(selector) == Some("glkView:drawInRect:")
+    }
     pub fn present_glk_view(&mut self) {
         let screen = self.screen();
         if let Some(ctx) = self.gl.get_mut(&self.current_context) {
@@ -1172,11 +1192,13 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
     registry.register("close", close.clone());
     registry.register("close$NOCANCEL", close);
     posix_bundle_io::temporary::install(registry);
+    guest_cache::install(registry, state.clone());
     bitmap::install(registry, state.clone());
     system_reachability::install(registry, state.clone());
     volume_attributes::install(registry, &state);
     gles::install(registry, state.clone());
     security_random::install(registry);
+    keychain_local::install(registry, &state);
     registry.register(
         "arc4random_buf",
         stub_handler(|a, mem, _| {
@@ -1373,7 +1395,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
             "UIApplicationMain",
             stub_handler(move |a, mem, _out| {
                 eprintln!(
-                    "[wineglass:framework] UIApplicationMain(argc={}, argv=0x{:x}, principal=0x{:x}, delegate=0x{:x}) — launching live UIKit scene loop",
+                    "[wineglass:framework] UIApplicationMain(argc={}, argv=0x{:x}, principal=0x{:x}, delegate=0x{:x}) â€” launching live UIKit scene loop",
                     a.args[0], a.args[1], a.args[2], a.args[3]
                 );
                 let mut g = st.lock().unwrap();
@@ -1911,8 +1933,24 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     if let Some(value) = storekit_offline::class_message(&g, &cls_name, &sel_name) {
                         return StubOutcome::Return(value);
                     }
-                    if let Some(result) = foundation_json::class_message(&mut g, &cls_name, &sel_name, a) {
+                    if let Some(result) = foundation_json::class_message(&mut g, &cls_name, &sel_name, a,mem) {
                         return result;
+                    }
+                    // The offline emulator has no advertising-tracking service
+                    // and cannot ask the host for Apple ATT permissions. Return
+                    // the genuine restricted status, never an authorization.
+                    if cls_name=="ATTrackingManager" && g.offline {
+                        if sel_name=="trackingAuthorizationStatus"{return StubOutcome::Return(1);}
+                        if sel_name=="requestTrackingAuthorizationWithCompletionHandler:"{
+                            if g.pending_main.len()<256{
+                                if let Some((imp,bytes))=metal::copy_callback(mem,a.args[2]){
+                                    // Block ABI: x0 block, x1 restricted status.
+                                    g.pending_main.push_back((std::time::Instant::now(),ButtonAction{sender:0,target:0,selector:1,imp},Some(bytes)));
+                                    eprintln!("[wineglass:privacy] offline tracking unavailable; queued Restricted completion");
+                                }
+                            }
+                            return StubOutcome::Return(0);
+                        }
                     }
                     if cls_name == "NSUserDefaults" && sel_name == "standardUserDefaults" {
                         return StubOutcome::Return(user_defaults::standard(&mut g));
@@ -1934,6 +1972,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     if let Some(result) = audio_session::class_message(&mut g, &cls_name, &sel_name, a, mem) {
                         return result;
                     }
+                    if let Some(result) = storyboard::class_message(&mut g, &cls_name, &sel_name, a, mem) { return result; }
                     if let Some(result) = display_link::class_message(&mut g, &cls_name, &sel_name, a, mem) {
                         return result;
                     }
@@ -1951,6 +1990,21 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                             return StubOutcome::Return(obj);
                         }
 
+                        "setWithCapacity:" if cls_name=="NSMutableSet"=>{
+                            if a.args[2]>65536{return StubOutcome::Return(0)}
+                            let id=g.objc.alloc_object("NSMutableSet");g.arrays.insert(id,Vec::new());return StubOutcome::Return(id);
+                        }
+                        "UUID" if cls_name=="NSUUID"=>{
+                            if g.uuids.len()>=4096{return StubOutcome::Return(0)}
+                            let mut bytes=[0u8;16];
+                            if getrandom::fill(&mut bytes).is_err(){return StubOutcome::Return(0)}
+                            bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;
+                            let id=g.objc.alloc_object("NSUUID");g.uuids.insert(id,bytes);
+                            return StubOutcome::Return(id);
+                        }
+                        "data" if cls_name=="NSMutableData"||cls_name=="NSData"=>{
+                            let id=g.objc.alloc_object(&cls_name);g.data_blobs.insert(id,vec![]);return StubOutcome::Return(id);
+                        }
                         "stringWithFormat:" if cls_name == "NSString" => {
                             return foundation_format::string_with_format(&mut g, a, mem);
                         }
@@ -2206,6 +2260,8 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     }
                 }
 
+                if let Some(result)=connection_offline::message(&mut g,receiver,&sel_name,a){return result;}
+                if let Some(result) = storyboard::instance_message(&mut g, receiver, &sel_name, a, mem) { return result; }
                 if let Some(value) = g.firebase_options.property(receiver, &sel_name) {
                     return StubOutcome::Return(value);
                 }
@@ -2216,6 +2272,12 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     return result;
                 }
                 if let Some(result) = user_defaults::message(&mut g, receiver, &sel_name, a, mem) {
+                    return result;
+                }
+                if let Some(result) = firebase_options::remote_message(&mut g, &st, receiver, &sel_name, a, mem) {
+                    return result;
+                }
+                if let Some(result) = firebase_options::auth_message(&mut g, &st, receiver, &sel_name, a, mem) {
                     return result;
                 }
                 if let Some(value) = firebase_options::instance_message(&mut g, receiver, &sel_name, a, mem) {
@@ -2241,6 +2303,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     if sel_name == "applicationState" {
                         return StubOutcome::Return(state as u64);
                     }
+                    if sel_name == "keyWindow" {return StubOutcome::Return(g.key_window.unwrap_or(0));}
                     if sel_name == "delegate" {
                         return StubOutcome::Return(g.uikit_application_delegate(receiver).unwrap_or(0));
                     }
@@ -2248,7 +2311,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                 if let Some(result) = volume_attributes::message(&mut g, receiver, &sel_name, a, mem) {
                     return result;
                 }
-                if let Some(result) = bundle_file_manager::instance_message(&g, receiver, &sel_name, a, mem) {
+                if let Some(result) = bundle_file_manager::instance_message(&mut g, receiver, &sel_name, a, mem) {
                     return result;
                 }
                 match sel_name.as_str() {
@@ -2321,7 +2384,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     "renderbufferStorage:fromDrawable:" if receiver==g.current_context=>{
                         let target=a.args[2] as u32;
                         let layer=a.args[3];
-                        let root=g.root_view_controller.and_then(|id|g.vc_views.get(&id).copied());
+                        let root=g.root_view_controller.and_then(|id|g.vc_views.get(&storyboard::active_controller(&g,id)).copied());
                         let metrics=g.window_drawable_metrics();
                         let accepted=if let (Some(view),Some((logical,scale)))=(root,metrics) {
                             if !g.eagl_layers.contains(&layer) || g.layers.get(&layer)!=Some(&view) {
@@ -2382,6 +2445,28 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                         let component=g.resolve_string_arg(a.args[2],mem);
                         let path=format!("{}/{}",g.strings[&receiver].trim_end_matches('/'),component.trim_start_matches('/'));
                         StubOutcome::Return(g.ns_string(path))
+                    }
+                    "UUIDString" if g.uuids.contains_key(&receiver)=>{
+                        let b=g.uuids[&receiver];
+                        StubOutcome::Return(g.ns_string(format!("{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15])))
+                    }
+                    "lowercaseString"|"uppercaseString"=>{
+                        let text=bundle_file_manager::path_string(&g,a,mem,receiver).map(|s|s.into_owned()).or_else(||foundation_data::constant_cfstring(a,mem,receiver));
+                        StubOutcome::Return(text.map_or(0,|s|g.ns_string(if sel_name=="lowercaseString"{s.to_lowercase()}else{s.to_uppercase()})))
+                    }
+                    "isEqualToString:" => {
+                        let lhs=bundle_file_manager::path_string(&g,a,mem,receiver).or_else(||foundation_data::constant_cfstring(a,mem,receiver).map(std::borrow::Cow::Owned));
+                        let rhs=bundle_file_manager::path_string(&g,a,mem,a.args[2]).or_else(||foundation_data::constant_cfstring(a,mem,a.args[2]).map(std::borrow::Cow::Owned));
+                        StubOutcome::Return(u64::from(lhs.zip(rhs).is_some_and(|(l,r)|l==r)))
+                    }
+                    "systemVersion" if g.objc.object_class(receiver)==Some("UIDevice") => StubOutcome::Return(g.ns_string("16.0".into())),
+                    "model" if g.objc.object_class(receiver)==Some("UIDevice") => StubOutcome::Return(g.ns_string("iPhone".into())),
+                    "userInterfaceIdiom" if g.objc.object_class(receiver)==Some("UIDevice")=>StubOutcome::Return(0),
+                    "infoDictionary"|"objectForInfoDictionaryKey:" if g.objc.object_class(receiver)==Some("NSBundle")=>{
+                        let key=bundle_file_manager::path_string(&g,a,mem,a.args[2]).map(|s|s.into_owned());
+                        let data=g.container.as_ref().and_then(|c|c.files.get("Info.plist")).and_then(|d|plist::Value::from_reader(std::io::Cursor::new(d.as_slice())).ok());
+                        let value=data.and_then(|v|if sel_name=="infoDictionary"{Some(v)}else{v.as_dictionary()?.get(&key?).cloned()});
+                        StubOutcome::Return(value.map_or(0,|v|g.plist_object(&v)))
                     }
                     "bundleIdentifier" => {
                         let id=g.container.as_ref().map(|c|c.id.clone());
@@ -2996,6 +3081,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                                 }
                             }
                         }
+                        if storyboard::is_scene(&g,vc) {return if g.key_window==Some(receiver) {storyboard::root_loaded(&mut g,vc).unwrap_or(StubOutcome::Return(0))} else {StubOutcome::Return(0)};}
                         // Drive the root VC's guest viewDidLoad (UIKit loads
                         // the view when the VC becomes root).
                         let vc_class = g.objc.object_class(vc).map(|s| s.to_string());
@@ -3018,6 +3104,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
                     "gestureRecognizers" if g.views.contains_key(&receiver) => StubOutcome::Return(0),
                     "makeKeyAndVisible" => {
                         g.key_window = Some(receiver);
+                        if let Some(vc)=g.root_view_controller {if let Some(result)=storyboard::root_loaded(&mut g,vc){return result;}}
                         StubOutcome::Return(0)
                     }
                     "length" => {
@@ -3357,6 +3444,52 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
     }
 
     registry.register(
+        "sysctlbyname",
+        stub_handler(|a, mem, _| {
+            let [name, oldp, oldlenp, newp, newlen, ..] = a.args;
+            let err = |errno| StubOutcome::ReturnWithErrno {
+                value: u64::MAX,
+                errno,
+            };
+            if newp != 0 || newlen != 0 {
+                return err(1);
+            }
+            let Ok(name) = mem.read_cstring(name, 256) else {
+                return err(14);
+            };
+            let bytes: &[u8] = match name.as_str() {
+                "hw.machine" => b"iPhone12,1\0",
+                "kern.ostype" => b"Darwin\0",
+                "kern.osrelease" => b"22.0.0\0",
+                _ => return err(2),
+            };
+            if oldlenp == 0 {
+                return err(14);
+            }
+            if oldp == 0 {
+                return if mem.write_u64(oldlenp, bytes.len() as u64).is_ok() {
+                    StubOutcome::Return(0)
+                } else {
+                    err(14)
+                };
+            }
+            let Ok(size) = mem.read_u64(oldlenp) else {
+                return err(14);
+            };
+            let n = size.min(bytes.len() as u64) as usize;
+            if mem.write_bytes(oldp, &bytes[..n]).is_err()
+                || mem.write_u64(oldlenp, n as u64).is_err()
+            {
+                return err(14);
+            }
+            if n != bytes.len() {
+                err(12)
+            } else {
+                StubOutcome::Return(0)
+            }
+        }),
+    );
+    registry.register(
         "uname",
         stub_handler(|a, mem, _| {
             let mut info = [0u8; 256 * 5];
@@ -3605,7 +3738,7 @@ pub fn install_framework_stubs(registry: &mut StubRegistry, state: Arc<Mutex<Fra
         registry.register(
             "$sSa10FoundationE19_bridgeToObjectiveCSo7NSArrayCyF",
             stub_handler(move |a, mem, _o| {
-                // Storage box layout: [metadata, refcount, count, _, elems…]
+                // Storage box layout: [metadata, refcount, count, _, elemsâ€¦]
                 let mut elems = Vec::new();
                 let buf = mem.read_u64(a.args[0]).unwrap_or(0);
                 let cnt = mem.read_u64(a.args[0] + 16).unwrap_or(0);
@@ -4366,9 +4499,9 @@ fn guest_objc_class_name(mem: &GuestMemory, class_addr: u64) -> (String, u64) {
 /// proprietary SF Symbol font assets are not present.
 pub fn sf_symbol_fallback_glyph(name: &str) -> &str {
     match name {
-        "list.bullet" => "≡",
-        "delete.left" => "⌫",
-        "calculator" => "▦",
+        "list.bullet" => "â‰¡",
+        "delete.left" => "âŒ«",
+        "calculator" => "â–¦",
         other => other,
     }
 }
@@ -4695,8 +4828,8 @@ mod tests {
             let limit = wineglass_runtime::HEAP_BASE + 0x10_0000 - 8;
             s.guest_instance_bump = limit;
             (
-                s.ns_string("é-animation".into()),
-                s.ns_string("é-animation".into()),
+                s.ns_string("Ã©-animation".into()),
+                s.ns_string("Ã©-animation".into()),
                 s.objc.intern_selector("UTF8String"),
                 limit,
             )
@@ -4714,7 +4847,7 @@ mod tests {
         };
         let ptr = get(&mut reg, &mut mem, first);
         assert_ne!(ptr, 0);
-        assert_eq!(mem.read_cstring(ptr, 40).unwrap(), "é-animation");
+        assert_eq!(mem.read_cstring(ptr, 40).unwrap(), "Ã©-animation");
         assert_eq!(get(&mut reg, &mut mem, first), ptr);
         assert_eq!(get(&mut reg, &mut mem, second), ptr);
         assert_eq!(state.lock().unwrap().guest_instance_bump, limit);
@@ -5080,8 +5213,8 @@ mod tests {
         assert!((st.views[&btns[0]].frame.width - 82.0).abs() < 0.01);
         assert!((st.views[&btns[1]].frame.x - 92.0).abs() < 0.01);
         assert!((st.views[&btns[3]].frame.x - 276.0).abs() < 0.01);
-        assert_eq!(sf_symbol_fallback_glyph("delete.left"), "⌫");
-        assert_eq!(sf_symbol_fallback_glyph("list.bullet"), "≡");
+        assert_eq!(sf_symbol_fallback_glyph("delete.left"), "âŒ«");
+        assert_eq!(sf_symbol_fallback_glyph("list.bullet"), "â‰¡");
     }
 
     #[test]

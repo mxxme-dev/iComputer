@@ -1,0 +1,9 @@
+[package]
+name = "wineglass-pvrtc-decode"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+description = "Bounded Rust wrapper for the official PowerVR PVRTC1 decoder"
+
+[build-dependencies]
+cc = "1"

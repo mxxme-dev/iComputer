@@ -22,6 +22,11 @@ impl PositionLayout {
 pub(super) enum MeshColor {
     White,
     Attribute(usize),
+    AttributeTint {
+        slot: usize,
+        divisor: f32,
+        tint: String,
+    },
     Uniform(String),
 }
 
@@ -38,6 +43,8 @@ pub(super) struct MeshPlan {
     pub(super) color: MeshColor,
     pub(super) texture: Option<MeshTexture>,
     pub(super) matrix: Option<String>,
+    pub(super) matrix_tail: Vec<String>,
+    pub(super) locations: HashMap<String, usize>,
 }
 fn active_es100(mut s: &str) -> Option<String> {
     if !s.is_ascii() {
@@ -76,6 +83,20 @@ fn active_es100(mut s: &str) -> Option<String> {
                     }
                     branches.push((live, yes, false));
                     live &= yes;
+                }
+                _ if words.starts_with("ifdefined(") && words.ends_with(')') => {
+                    let name = &words[10..words.len() - 1];
+                    // No user macros can be defined in this bounded subset.
+                    // Do not guess reserved implementation macros.
+                    if name.is_empty()
+                        || name.starts_with("GL_")
+                        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        || branches.len() >= 16
+                    {
+                        return None;
+                    }
+                    branches.push((live, false, false));
+                    live = false;
                 }
                 "else" => {
                     let (parent, yes, seen) = branches.last_mut()?;
@@ -171,6 +192,7 @@ fn parse<'a>(mut t: &[&'a str]) -> Option<Stage<'a>> {
 #[derive(Clone, Copy)]
 enum VaryingInput<'a> {
     Attribute(&'a str),
+    AttributeTint(&'a str, f32, &'a str),
     Uniform(&'a str),
 }
 
@@ -219,7 +241,34 @@ pub(super) fn lower(
         .assignments
         .get("gl_Position")
         .ok_or("vertex shader has no gl_Position assignment")?;
+    let mut matrix_tail = Vec::new();
     let (matrix, position_expr) = match position_expr.as_slice() {
+        ["(", rest @ ..] => {
+            let close = rest
+                .iter()
+                .position(|v| *v == ")")
+                .ok_or("unclosed matrix expression")?;
+            let chain = &rest[..close];
+            let rhs = rest
+                .get(close + 1..)
+                .and_then(|r| r.strip_prefix(&["*"]))
+                .ok_or("unsupported matrix expression")?;
+            if chain.is_empty()
+                || chain.len() % 2 != 1
+                || chain.len() > 15
+                || !chain.iter().enumerate().all(|(i, v)| {
+                    if i % 2 == 0 {
+                        vs.uniforms.get(v) == Some(&"mat4")
+                    } else {
+                        *v == "*"
+                    }
+                })
+            {
+                return Err("unsupported matrix chain");
+            }
+            matrix_tail.extend(chain.iter().skip(2).step_by(2).map(|s| s.to_string()));
+            (Some(chain[0].to_owned()), rhs)
+        }
         [matrix, "*", rhs @ ..] if vs.uniforms.get(matrix) == Some(&"mat4") => {
             (Some((*matrix).into()), rhs)
         }
@@ -246,19 +295,66 @@ pub(super) fn lower(
     // Validate all extra vertex outputs even when the fragment stage doesn't
     // read them. A uniform copied to each vertex remains uniform after interpolation.
     let varying_input = |name: &str, ty: &str| {
-        let [input] = vs.assignments.get(name)?.as_slice() else {
-            return None;
-        };
+        let rhs = vs.assignments.get(name)?.as_slice();
         if vs.vary.get(name).copied() != Some(ty) {
             return None;
         }
-        if vs.attrs.get(*input).copied() == Some(ty) {
-            Some(VaryingInput::Attribute(input))
-        } else if vs.uniforms.get(*input).copied() == Some(ty) {
-            Some(VaryingInput::Uniform(input))
-        } else {
-            None
+        match rhs {
+            [input] | ["(", input, ")"] => {
+                if vs.attrs.get(*input).copied() == Some(ty) {
+                    Some(VaryingInput::Attribute(input))
+                } else if vs.uniforms.get(*input).copied() == Some(ty) {
+                    Some(VaryingInput::Uniform(input))
+                } else {
+                    None
+                }
+            }
+            ["(", attr, "/", div, ")", "*", "(", tint, ")"]
+                if ty == "vec4"
+                    && vs.attrs.get(attr) == Some(&"vec4")
+                    && vs.uniforms.get(tint) == Some(&"vec4") =>
+            {
+                let d = finite(div)?;
+                (d > 0.).then_some(VaryingInput::AttributeTint(attr, d, tint))
+            }
+            _ => None,
         }
+    };
+    let uv4_input = |name: &str| {
+        if vs.vary.get(name) != Some(&"vec4") {
+            return None;
+        }
+        let Some(rhs) = vs.assignments.get(name) else {
+            // Equivalent component-wise construction used by sprite shaders.
+            let xy = format!("{name}.xy");
+            let z = format!("{name}.z");
+            let w = format!("{name}.w");
+            let [attr] = vs.assignments.get(xy.as_str())?.as_slice() else {
+                return None;
+            };
+            let [a] = vs.assignments.get(z.as_str())?.as_slice() else {
+                return None;
+            };
+            let [b] = vs.assignments.get(w.as_str())?.as_slice() else {
+                return None;
+            };
+            return (vs.attrs.get(attr) == Some(&"vec2")
+                && finite(a) == Some(0.)
+                && finite(b) == Some(0.))
+            .then_some(*attr);
+        };
+        let ["vec4", "(", x, ",", y, ",", z, ",", w, ")"] = rhs.as_slice() else {
+            return None;
+        };
+        let attr = x.strip_suffix(".x")?;
+        if y.strip_suffix(".y") != Some(attr)
+            || vs.attrs.get(attr) != Some(&"vec2")
+            || finite(z) != Some(0.)
+            || finite(w) != Some(0.)
+        {
+            return None;
+        }
+        Some(attr)
     };
     for (&name, rhs) in &vs.assignments {
         match name {
@@ -273,6 +369,12 @@ pub(super) fn lower(
                 .vary
                 .get(name)
                 .is_some_and(|ty| varying_input(name, ty).is_some()) => {}
+            _ if uv4_input(name).is_some() => {}
+            _ if name.rsplit_once('.').is_some_and(|(base, suffix)| {
+                matches!(suffix, "xy" | "z" | "w")
+                    && !vs.assignments.contains_key(base)
+                    && uv4_input(base).is_some()
+            }) => {}
             _ => return Err("unsupported vertex varying assignment"),
         }
     }
@@ -300,7 +402,14 @@ pub(super) fn lower(
         if fs.uniforms.get(sampler).copied() != Some("sampler2D") {
             return Err("texture source is not a sampler2D uniform");
         }
-        let Some(VaryingInput::Attribute(uv)) = linked_input(coord, "vec2") else {
+        let uv = if let Some(base) = coord.strip_suffix(".xy") {
+            if fs.vary.get(base) != Some(&"vec4") {
+                return Err("texture coordinate swizzle has no linked vec4 varying");
+            }
+            uv4_input(base).ok_or("unsupported vec4 texture coordinate")?
+        } else if let Some(VaryingInput::Attribute(uv)) = linked_input(coord, "vec2") {
+            uv
+        } else {
             return Err("texture coordinate has no linked vec2 attribute");
         };
         Some((uv, sampler))
@@ -315,7 +424,7 @@ pub(super) fn lower(
         }
     };
     let color_attr = match color {
-        Some(VaryingInput::Attribute(name)) => Some(name),
+        Some(VaryingInput::Attribute(name) | VaryingInput::AttributeTint(name, _, _)) => Some(name),
         _ => None,
     };
     let locations = attribute_locations(
@@ -340,6 +449,11 @@ pub(super) fn lower(
     let color = match color {
         None => MeshColor::White,
         Some(VaryingInput::Attribute(name)) => MeshColor::Attribute(location(name)?),
+        Some(VaryingInput::AttributeTint(name, divisor, tint)) => MeshColor::AttributeTint {
+            slot: location(name)?,
+            divisor,
+            tint: tint.into(),
+        },
         Some(VaryingInput::Uniform(name)) => MeshColor::Uniform(name.into()),
     };
     Ok(MeshPlan {
@@ -348,6 +462,11 @@ pub(super) fn lower(
         color,
         texture,
         matrix,
+        matrix_tail,
+        locations: locations
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect(),
     })
 }
 #[cfg(test)]
@@ -361,6 +480,24 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn lower_accepts_matrix_chain_tinted_attribute_and_vec4_uv() {
+        let vs="attribute vec4 p; attribute vec2 t; attribute vec4 c; uniform mat4 projection; uniform mat4 view; uniform mat4 world; uniform vec4 tint; varying vec4 uv; varying vec4 colour; void main(){ uv=vec4(t.x,t.y,0.0,0.0); colour=(c/255.0)*(tint); gl_Position=(projection*view*world)*p; }";
+        let fs="varying vec4 uv; varying vec4 colour; uniform sampler2D tex; void main(){gl_FragColor=texture2D(tex,uv.xy)*colour;\n#if defined(OPTIONAL_OVERDRAW)\ngl_FragColor=vec4(0.0,0.0,0.0,1.0);\n#endif\n}";
+        let mesh = lower(vs, fs, &HashMap::new()).unwrap();
+        assert_eq!(mesh.matrix.as_deref(), Some("projection"));
+        assert_eq!(mesh.matrix_tail, ["view", "world"]);
+        assert_eq!(mesh.locations["c"], 2);
+        assert!(matches!(
+            mesh.color,
+            MeshColor::AttributeTint {
+                slot: 2,
+                divisor: 255.,
+                ..
+            }
+        ));
+        assert_eq!(mesh.texture.unwrap().uv, 1);
+    }
     #[test]
     fn lower_accepts_affine_solid_uniform_color() {
         lower(

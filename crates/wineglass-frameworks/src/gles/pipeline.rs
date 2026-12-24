@@ -391,6 +391,8 @@ impl Pipeline {
                     .unwrap_or(mesh_shader::MeshColor::White),
                 texture,
                 matrix: Some("uMvpMatrix".into()),
+                matrix_tail: vec![],
+                locations: HashMap::new(),
             };
             &combined
         } else if let Some(neutral) = &program.neutral_mesh {
@@ -462,13 +464,54 @@ impl Pipeline {
             if !lanes.into_iter().all(f32::is_finite) {
                 return Err("mat4 transform uniform is not finite");
             }
-            Some(lanes)
+            let mut product = lanes;
+            for name in &plan.matrix_tail {
+                let Some(UniformValue::Floats(rhs)) = value(name) else {
+                    return Err("matrix chain uniform was not uploaded");
+                };
+                let rhs: [f32; 16] = rhs
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| "matrix chain uniform is not 16 floats")?;
+                if !rhs.iter().all(|v| v.is_finite()) {
+                    return Err("matrix chain is not finite");
+                }
+                product = std::array::from_fn(|i| {
+                    let row = i % 4;
+                    let col = i / 4;
+                    (0..4)
+                        .map(|k| product[k * 4 + row] * rhs[col * 4 + k])
+                        .sum()
+                });
+            }
+            if !product.iter().all(|v| v.is_finite()) {
+                return Err("matrix chain result is not finite");
+            }
+            Some(product)
         } else {
             None
         };
         let color = match &plan.color {
             mesh_shader::MeshColor::White => DrawColor::Solid([1.; 4]),
             mesh_shader::MeshColor::Attribute(slot) => DrawColor::Attribute(*slot),
+            mesh_shader::MeshColor::AttributeTint {
+                slot,
+                divisor,
+                tint: name,
+            } => {
+                let v: [f32; 4] = match value(name) {
+                    None => [0.; 4],
+                    Some(UniformValue::Floats(v)) => {
+                        v.as_slice().try_into().map_err(|_| "tint is not vec4")?
+                    }
+                    _ => return Err("tint is not float"),
+                };
+                if !v.iter().all(|v| v.is_finite()) {
+                    return Err("tint is not finite");
+                }
+                tint = std::array::from_fn(|i| tint[i] * v[i] / divisor);
+                DrawColor::Attribute(*slot)
+            }
             mesh_shader::MeshColor::Uniform(name) => {
                 let lanes = match value(name) {
                     None => [0.; 4], // ES numeric uniforms start at zero on link.
@@ -692,6 +735,7 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
                                 "gl_FragColor"
                             };
                             let text = shader.source_text();
+                            if std::env::var_os("WINEGLASS_GLES_TRACE_SOURCE").as_deref()==Some(std::ffi::OsStr::new("1")) && text.len()<=16384 && key<=64 {eprintln!("[gles:source] shader={key} stage={:#x}\n{text}\n[gles:source-end]",shader.kind);}
                             // Fragment programs may deliberately omit color in a depth pass.
                             let depth_pass=shader.kind==0x8b30 && text.split_once("#ifdef FRAGMENT").or_else(||text.rsplit_once("#if 1")).is_some_and(|(_,body)| {
                                 let compact:String=body.chars().filter(|c| !c.is_whitespace()).collect();
@@ -781,6 +825,18 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
                                 Err(reason) => {
                                     prog.mesh = None;
                                     prog.mesh_error = Some(reason);
+                                    if std::env::var_os("WINEGLASS_GLES_SHADER_SOURCE_TRACE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                                        use std::sync::atomic::{AtomicU32,Ordering};
+                                        static LOGGED:AtomicU32=AtomicU32::new(0);
+                                        if LOGGED.fetch_add(1,Ordering::Relaxed) < 8 {
+                                            for sid in &prog.shaders {
+                                                if let Some(shader)=p.shaders.get(sid) {
+                                                    let src=shader.source_text();
+                                                    if src.len()<=4096 {eprintln!("[gles:unsupported-source] program={key} stage={:#x} source={src:?}",shader.kind);}
+                                                }
+                                            }
+                                        }
+                                    }
                                     if prog.linked && prog.textured && prog.shaders.len() == 2 {
                                         let stage = |kind| {
                                             prog.shaders.iter().find_map(|sid| {
@@ -823,6 +879,8 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
                         };
                         if name.is_empty() || !prog.linked || !prog.source.contains(&name) {
                             u32::MAX
+                        } else if let Some(mesh)=&prog.mesh {
+                            mesh.locations.get(&name).copied().map_or(u32::MAX,|i|i as u32)
                         } else if let Some((&idx, _)) = prog.attrs.iter().find(|(_, n)| **n == name) {
                             idx
                         } else if let Some(idx) = (0..16).find(|i| !prog.attrs.contains_key(i)) {

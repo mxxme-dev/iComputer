@@ -367,6 +367,10 @@ pub(super) fn message(
     }
     let (key_arg, kind) = match sel {
         "valueForKey:" | "objectForKey:" => (2, "get"),
+        "integerForKey:" => (2, "get_int"),
+        "boolForKey:" => (2, "get_bool"),
+        "floatForKey:" => (2, "get_float"),
+        "doubleForKey:" => (2, "get_double"),
         "setObject:forKey:" => (3, "obj"),
         "setInteger:forKey:" => (3, "int"),
         "setBool:forKey:" => (3, "bool"),
@@ -384,6 +388,21 @@ pub(super) fn message(
     };
     if kind == "get" {
         return Some(Return(object(g, &key)));
+    }
+    if kind.starts_with("get_") {
+        let n = g
+            .user_defaults
+            .domain
+            .as_ref()?
+            .values
+            .get(&key)
+            .and_then(Number::from);
+        return Some(match kind {
+            "get_int" => Return(n.map_or(0, |v| v.integer()) as u64),
+            "get_bool" => Return(u64::from(n.is_some_and(|v| v.real() != 0.))),
+            "get_float" => ReturnFloat((n.map_or(0., |v| v.real()) as f32).to_bits() as u64),
+            _ => ReturnFloat(n.map_or(0., |v| v.real()).to_bits()),
+        });
     }
     let v = match kind {
         "obj" if a.args[2] == 0 => None,

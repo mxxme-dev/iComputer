@@ -195,3 +195,21 @@ fn contiguous_rgba_avoids_per_row_copies_but_keeps_separately_mapped_rows_valid(
         .unwrap();
     assert_eq!(result, [0, 0, 0, 255].repeat(6));
 }
+
+#[test]
+fn pvrtc_upload_decodes_real_pixels_and_rejects_bad_size_transactionally() {
+    let mut ctx = Context::default();
+    let mut mem = GuestMemory::new();
+    mem.map_region(0x1000, 0x1000);
+    mem.write_bytes(0x1000, &[0, 0, 0, 0, 0, 0xfc, 0, 0xfc].repeat(4))
+        .unwrap();
+    let args = [0xde1, 0, 0x8c02, 8, 8, 0, 32, 0x1000];
+    assert_eq!(ctx.upload_compressed(args, &mem), Some([32, 256]));
+    let before = ctx.texture(0).unwrap();
+    assert!(before.rgba.chunks_exact(4).all(|p| p == [255, 0, 0, 255]));
+    let mut bad = args;
+    bad[6] = 31;
+    assert_eq!(ctx.upload_compressed(bad, &mem), None);
+    assert_eq!(ctx.error, 0x501);
+    assert!(Arc::ptr_eq(&before, &ctx.texture(0).unwrap()));
+}

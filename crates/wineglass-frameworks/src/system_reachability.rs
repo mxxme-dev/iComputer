@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const REACHABLE: u32 = 1 << 1;
-const DEFAULT_MODE: u32 = 0x5300_0000;
-const COMMON_MODES: u32 = 0x5300_0008;
-const FIRST_REFERENCE: u64 = 0x5301_0000;
+const DEFAULT_MODE: u32 = 0x7300_0000;
+const COMMON_MODES: u32 = 0x7300_0008;
+const FIRST_REFERENCE: u64 = 0x7301_0000;
 const MAX_TARGETS: usize = 64;
 const MAX_NOTIFIERS: usize = 8;
 const OS_STATUS_TTL: Duration = Duration::from_secs(1);
@@ -165,7 +165,7 @@ impl Default for Reachability {
 
 impl Reachability {
     fn create(&mut self, target: Target) -> Option<u64> {
-        if self.entries.len() >= MAX_TARGETS || self.next >= 0x5400_0000 {
+        if self.entries.len() >= MAX_TARGETS || self.next >= 0x7400_0000 {
             return None;
         }
         let id = self.next;

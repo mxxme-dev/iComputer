@@ -27,7 +27,7 @@ const MAX_READ_CALLS: usize = 63; // One of the engine's 64 calls is GetSize.
 const SCRATCH_DATA: u64 = 8;
 const MAX_PACKET_OUTPUT: u32 = 4096;
 const MAX_PACKET_BYTES: u32 = 8 * 1024 * 1024;
-const FIRST_HANDLE: u64 = 0x5200_0000;
+const FIRST_HANDLE: u64 = 0x7200_0000; // opaque handle, outside guest heap and scratch
 
 fn w0(status: i32) -> u64 {
     u64::from(status as u32)

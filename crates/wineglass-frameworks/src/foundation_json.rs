@@ -42,7 +42,7 @@ fn nodes(v: &Value, depth: u8, left: &mut usize) -> bool {
     }
 }
 
-fn object(g: &mut FrameworkState, v: Value) -> u64 {
+pub(super) fn object(g: &mut FrameworkState, v: Value) -> u64 {
     match v {
         Value::Null => {
             if let Some(o) = g.foundation_json.null {
@@ -159,6 +159,94 @@ pub(super) fn message(
     if let Some(result) = local_collection_message(g, r, sel, a) {
         return Some(result);
     }
+    if g.objc.object_class(r) == Some("NSMutableSet") && g.arrays.contains_key(&r) {
+        let obj = a.args[2];
+        let text = bundle_file_manager::path_string(g, a, m, obj).map(|s| s.into_owned());
+        let index = g.arrays[&r].iter().position(|&id| {
+            id == obj || text.as_deref().is_some_and(|s| g.get_string(id) == Some(s))
+        });
+        match sel {
+            "addObject:" if obj != 0 => {
+                if index.is_none() && g.arrays[&r].len() < MAX_COLLECTION {
+                    let stored = text.map_or(obj, |s| g.ns_string(s));
+                    g.arrays.get_mut(&r)?.push(stored);
+                }
+                return Some(Return(0));
+            }
+            "removeObject:" => {
+                if let Some(i) = index {
+                    g.arrays.get_mut(&r)?.remove(i);
+                }
+                return Some(Return(0));
+            }
+            "unionSet:" | "minusSet:" => {
+                let other = g.arrays.get(&obj)?.clone();
+                if sel == "minusSet:" {
+                    g.arrays.get_mut(&r)?.retain(|item| !other.contains(item));
+                } else {
+                    let set = g.arrays.get_mut(&r)?;
+                    for item in other {
+                        if item != 0 && !set.contains(&item) && set.len() < MAX_COLLECTION {
+                            set.push(item);
+                        }
+                    }
+                }
+                return Some(Return(0));
+            }
+            "removeAllObjects" => {
+                g.arrays.get_mut(&r)?.clear();
+                return Some(Return(0));
+            }
+            "count" => return Some(Return(g.arrays[&r].len() as u64)),
+            "containsObject:" => return Some(Return(u64::from(index.is_some()))),
+            "anyObject" => return Some(Return(g.arrays[&r].first().copied().unwrap_or(0))),
+            "allObjects" => {
+                let id = g.objc.alloc_object("NSArray");
+                g.arrays.insert(id, g.arrays[&r].clone());
+                return Some(Return(id));
+            }
+            _ => {}
+        }
+    }
+    if g.objc.object_class(r) == Some("NSMutableDictionary") && g.dictionaries.contains_key(&r) {
+        match sel {
+            "setObject:forKey:" | "removeObjectForKey:" => {
+                let key_arg = if sel == "setObject:forKey:" {
+                    a.args[3]
+                } else {
+                    a.args[2]
+                };
+                let Some(key) = bundle_file_manager::path_string(g, a, m, key_arg)
+                    .map(|s| s.into_owned())
+                    .filter(|s| s.len() <= 4096)
+                else {
+                    return Some(Return(0));
+                };
+                let index = g.dictionaries[&r]
+                    .iter()
+                    .position(|(id, _)| g.get_string(*id) == Some(&key));
+                if sel == "removeObjectForKey:" {
+                    if let Some(i) = index {
+                        g.dictionaries.get_mut(&r)?.remove(i);
+                    }
+                } else if a.args[2] != 0 {
+                    if let Some(i) = index {
+                        g.dictionaries.get_mut(&r)?[i].1 = a.args[2];
+                    } else if g.dictionaries[&r].len() < MAX_COLLECTION {
+                        let id = g.ns_string(key);
+                        g.dictionaries.get_mut(&r)?.push((id, a.args[2]));
+                    }
+                }
+                return Some(Return(0));
+            }
+            "removeAllObjects" => {
+                g.dictionaries.get_mut(&r)?.clear();
+                return Some(Return(0));
+            }
+            "count" => return Some(Return(g.dictionaries[&r].len() as u64)),
+            _ => {}
+        }
+    }
     // Keep this path off every other message in the hot framework dispatcher.
     match sel {
         "objectForKey:" | "objectForKeyedSubscript:" if g.foundation_json.dicts.contains(&r) => {
@@ -244,6 +332,17 @@ pub(super) fn message(
 
 // Read only the value-equality string set bridge's actually stored keys.
 pub(super) fn set_values(g: &FrameworkState, r: u64) -> Option<Vec<String>> {
+    if g.objc.object_class(r) == Some("NSMutableSet") {
+        if let Some(items) = g.arrays.get(&r) {
+            let mut v = items
+                .iter()
+                .map(|&id| g.get_string(id).map(str::to_owned))
+                .collect::<Option<Vec<_>>>()?;
+            v.sort();
+            return Some(v);
+        }
+    }
+
     match g.foundation_json.sets.get(&r) {
         Some(Some(values)) => {
             let mut out: Vec<_> = values.iter().cloned().collect();
@@ -358,9 +457,56 @@ pub(super) fn class_message(
     cls: &str,
     sel: &str,
     a: &StubArgs,
+    m: &GuestMemory,
 ) -> Option<StubOutcome> {
     use StubOutcome::Return;
     match (cls, sel) {
+        ("NSDictionary" | "NSMutableDictionary", "dictionary" | "dictionaryWithCapacity:") => {
+            if sel == "dictionaryWithCapacity:" && a.args[2] > MAX_COLLECTION as u64 {
+                return Some(Return(0));
+            }
+            let id = g.objc.alloc_object(cls);
+            g.dictionaries.insert(id, vec![]);
+            g.foundation_json.dicts.insert(id);
+            Some(Return(id))
+        }
+        ("NSDictionary" | "NSMutableDictionary", "dictionaryWithObjectsAndKeys:") => {
+            // Darwin ARM64 variadic arguments are on the stack, after x2's
+            // named first value. Walk complete pairs through the nil sentinel.
+            let mut value = a.args[2];
+            let mut pairs: Vec<(String, u64)> = Vec::new();
+            for i in 0..=256u64 {
+                if value == 0 {
+                    let entries = pairs
+                        .into_iter()
+                        .map(|(key, value)| (g.ns_string(key), value))
+                        .collect();
+                    let id = g.objc.alloc_object(cls);
+                    g.dictionaries.insert(id, entries);
+                    g.foundation_json.dicts.insert(id);
+                    return Some(Return(id));
+                }
+                let Some(at) = a.sp.checked_add(i * 16) else {
+                    return Some(Return(0));
+                };
+                let (Ok(key), Ok(next)) = (m.read_u64(at), m.read_u64(at + 8)) else {
+                    return Some(Return(0));
+                };
+                let Some(key) = bundle_file_manager::path_string(g, a, m, key)
+                    .map(|s| s.into_owned())
+                    .filter(|s| s.len() <= 4096)
+                else {
+                    return Some(Return(0));
+                };
+                if let Some(entry) = pairs.iter_mut().find(|e| e.0 == key) {
+                    entry.1 = value;
+                } else {
+                    pairs.push((key, value))
+                }
+                value = next;
+            }
+            Some(Return(0))
+        }
         ("NSMutableArray", "arrayWithCapacity:") => {
             if a.args[2] > MAX_COLLECTION as u64 {
                 return Some(Return(0));

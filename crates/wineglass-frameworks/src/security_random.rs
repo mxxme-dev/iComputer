@@ -32,6 +32,25 @@ fn copy_with(
 }
 
 pub(super) fn install(reg: &mut StubRegistry) {
+    // No OS keychain is exposed to the guest. Report the unavailable service
+    // explicitly, and never return success or a fabricated credential.
+    for name in ["SecItemCopyMatching", "SecItemAdd"] {
+        reg.register(
+            name,
+            stub_handler(|a, m, _| {
+                if a.args[1] != 0 && m.write_u64(a.args[1], 0).is_err() {
+                    return StubOutcome::Return(PARAM as u32 as u64);
+                }
+                StubOutcome::Return(UNAVAILABLE as u32 as u64)
+            }),
+        );
+    }
+    for name in ["SecItemUpdate", "SecItemDelete"] {
+        reg.register(
+            name,
+            stub_handler(|_, _, _| StubOutcome::Return(UNAVAILABLE as u32 as u64)),
+        );
+    }
     // The exported constant is data containing NULL, not a callable import.
     reg.register_data_word_u32("kSecRandomDefault", 0);
     reg.register(

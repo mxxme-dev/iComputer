@@ -64,6 +64,7 @@ struct Handles {
 struct Gesture {
     window: u64,
     view: u64,
+    responder: u64,
     view_origin: (f64, f64),
     phase: GuestTouchPhase,
     current: (f64, f64),
@@ -134,18 +135,30 @@ fn hit_target(
             }
         }
     }
-    let class = g.objc.object_class(view)?;
-    [
-        GuestTouchPhase::Began,
-        GuestTouchPhase::Moved,
-        GuestTouchPhase::Ended,
-        GuestTouchPhase::Cancelled,
-    ]
-    .into_iter()
-    .any(|phase| g.objc.lookup_guest_imp(class, phase.selector()).is_some())
-    .then_some((view, origin))
+    responder_for_view(g, view).map(|_| (view, origin))
 }
 
+fn responder_for_view(g: &FrameworkState, view: u64) -> Option<u64> {
+    let handles = |object| {
+        g.objc.object_class(object).is_some_and(|class| {
+            [
+                GuestTouchPhase::Began,
+                GuestTouchPhase::Moved,
+                GuestTouchPhase::Ended,
+                GuestTouchPhase::Cancelled,
+            ]
+            .into_iter()
+            .any(|phase| g.objc.lookup_guest_imp(class, phase.selector()).is_some())
+        })
+    };
+    if handles(view) {
+        return Some(view);
+    }
+    // UIKit forwards unhandled view touches to its owning view controller.
+    // Keep UITouch.view as the real view; only the responder changes.
+    let vc = super::storyboard::active_controller(g, g.root_view_controller?);
+    (g.vc_views.get(&vc) == Some(&view) && handles(vc)).then_some(vc)
+}
 impl FrameworkState {
     /// Update the active gesture and resolve the real guest implementation.
     /// Drop the FrameworkState lock before entering the guest. Always follow
@@ -178,6 +191,7 @@ impl FrameworkState {
             self.touch.active = Some(Gesture {
                 window,
                 view,
+                responder: responder_for_view(self, view)?,
                 view_origin,
                 phase: input.phase,
                 current: point,
@@ -204,14 +218,14 @@ impl FrameworkState {
         }
         let gesture = self.touch.active?;
         let handles = self.touch.handles?;
-        let class = self.objc.object_class(gesture.view)?;
+        let class = self.objc.object_class(gesture.responder)?;
         let imp = self
             .objc
             .lookup_guest_imp(class, gesture.phase.selector())?;
         let selector = self.objc.intern_selector(gesture.phase.selector());
         Some(GuestTouchCall {
             imp,
-            args: [gesture.view, selector, handles.set, handles.event],
+            args: [gesture.responder, selector, handles.set, handles.event],
         })
     }
 

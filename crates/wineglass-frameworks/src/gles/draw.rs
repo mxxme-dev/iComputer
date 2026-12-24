@@ -1054,6 +1054,7 @@ fn draw(
                 tex.as_ref().map(|(_, p)| p),
                 sampler,
                 blend,
+                blend.and(ctx.blend_alpha),
                 ctx.scissor_rect(),
                 !line && ctx.caps.contains(&0x0b44),
             )
@@ -1341,6 +1342,10 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
             let metrics=g.window_drawable_metrics();
             let ctx=g.gl.entry(id).or_default();
             ctx.set_window_drawable_metrics(metrics);
+            if texture_state_trace(ctx.next) {
+                let binding = ctx.pipeline.mesh_for_draw().ok().and_then(|m| m.texture).map(|(_,unit)| (unit,ctx.texture_units.get(&unit).copied().unwrap_or(0)));
+                eprintln!("[gles:state] draw next={} program={} fbo={} sampler={binding:?} count={} RGB={:?} alpha={:?} caller={:#x}", ctx.next,ctx.pipeline.program_for_draw(),ctx.bound_framebuffer(),if op=="glDrawElements" {a.args[1]} else {a.args[2]},ctx.blend,ctx.blend_alpha,a.call_site);
+            }
             if let Err(DrawFailure { code, reason }) = draw(ctx, op, a.args, screen, mem) {
                 ctx.fail(code);
                 if !ctx.draw_diagnostic_logged || std::env::var_os("WINEGLASS_DRAW_TRACE").is_some() {

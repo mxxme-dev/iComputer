@@ -5,6 +5,7 @@ struct File {
     bytes: Arc<Vec<u8>>,
     pos: usize,
     eof: bool,
+    charged: usize,
 }
 
 #[derive(Default)]
@@ -15,17 +16,29 @@ struct OpenFiles {
 
 impl OpenFiles {
     fn insert(&mut self, id: u64, bytes: Arc<Vec<u8>>) -> bool {
-        if self.entries.len() >= 256 || bytes.len() > 128 * 1024 * 1024 - self.logical_bytes {
+        let charged = bytes.len();
+        self.insert_charged(id, bytes, charged)
+    }
+    // Bundle files are already held in the validated app container. Opening
+    // them only adds an Arc and a cursor, never a second asset allocation.
+    fn insert_bundle(&mut self, id: u64, bytes: Arc<Vec<u8>>) -> bool {
+        self.insert_charged(id, bytes, 0)
+    }
+    fn insert_charged(&mut self, id: u64, bytes: Arc<Vec<u8>>, charged: usize) -> bool {
+        if self.entries.len() >= 256
+            || charged > 128 * 1024 * 1024 - self.logical_bytes
+            || self.entries.contains_key(&id)
+        {
             return false;
         }
-        // Keep the existing logical quota even when two handles share bytes.
-        self.logical_bytes += bytes.len();
+        self.logical_bytes += charged;
         self.entries.insert(
             id,
             File {
                 bytes,
                 pos: 0,
                 eof: false,
+                charged,
             },
         );
         true
@@ -35,7 +48,7 @@ impl OpenFiles {
         let Some(file) = self.entries.remove(&id) else {
             return false;
         };
-        self.logical_bytes -= file.bytes.len();
+        self.logical_bytes -= file.charged;
         true
     }
 }
@@ -43,7 +56,7 @@ impl OpenFiles {
 pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
     let files = Arc::new(Mutex::new(OpenFiles::default()));
     let open = files.clone();
-    let mut next = 0x50000000u64;
+    let mut next = 0x7000_0000u64; // opaque handles outside heap and scratch
     let trace_paths = std::env::var_os("WINEGLASS_STDIO_TRACE").is_some_and(|value| value == "1");
     reg.register(
         "fopen",
@@ -92,8 +105,15 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                     .map(str::to_owned);
             }
             let len = bytes.as_ref().map_or(0, |bytes| bytes.len());
-            let handle = if bytes.is_some_and(|bytes| open.lock().unwrap().insert(next + 16, bytes))
-            {
+            let handle = if next < 0x7100_0000 - 16
+                && bytes.is_some_and(|bytes| {
+                    let mut f = open.lock().unwrap();
+                    if from_home {
+                        f.insert(next + 16, bytes)
+                    } else {
+                        f.insert_bundle(next + 16, bytes)
+                    }
+                }) {
                 next += 16;
                 next
             } else {
@@ -113,7 +133,7 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
     );
     for name in [
         "fread", "fseek", "fseeko", "ftell", "ftello", "rewind", "fclose", "feof", "ferror",
-        "fgets",
+        "fgets", "clearerr",
     ] {
         let table = files.clone();
         reg.register(
@@ -137,6 +157,10 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                     "ftell" | "ftello" => f.pos as u64,
                     "feof" => f.eof as u64,
                     "ferror" => 0,
+                    "clearerr" => {
+                        f.eof = false;
+                        0
+                    }
                     "rewind" => {
                         f.pos = 0;
                         f.eof = false;
@@ -267,7 +291,20 @@ mod tests {
     }
 
     #[test]
-    fn shared_bundle_handles_preserve_both_quotas_and_release_budget() {
+    fn resident_bundle_handles_do_not_charge_asset_bytes() {
+        let bytes = Arc::new(vec![0; 1024 * 1024]);
+        let mut files = OpenFiles::default();
+        for id in 0..256 {
+            assert!(files.insert_bundle(id, Arc::clone(&bytes)));
+        }
+        assert_eq!(files.logical_bytes, 0);
+        assert!(!files.insert_bundle(256, Arc::clone(&bytes)));
+        assert!(files.close(0));
+        assert!(files.insert_bundle(256, Arc::clone(&bytes)));
+        assert_eq!(files.logical_bytes, 0);
+    }
+    #[test]
+    fn owned_file_handles_preserve_both_quotas_and_release_budget() {
         let bytes = Arc::new(vec![0; 1024 * 1024]);
         let empty = Arc::new(Vec::new());
         let mut files = OpenFiles::default();
