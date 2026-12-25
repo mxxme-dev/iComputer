@@ -1,7 +1,7 @@
 //! Read-only Darwin POSIX descriptors backed by AppContainer.files and virtual entropy devices.
 //! No host path is opened, canonicalized, or used to resolve guest input.
-pub(super) mod temporary;
 pub(super) mod persistent_home;
+pub(super) mod temporary;
 use super::{AppContainer, FrameworkState};
 use std::sync::{Arc, Mutex};
 use wineglass_runtime::stubs::{stub_handler, StubHandler, StubOutcome, StubRegistry};

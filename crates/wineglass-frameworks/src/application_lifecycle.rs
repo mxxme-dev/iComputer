@@ -63,14 +63,26 @@ struct ConnectedScene {
 
 fn manifest_delegate(data: &[u8]) -> Option<String> {
     let value = plist::Value::from_reader(std::io::Cursor::new(data)).ok()?;
-    let configurations = value.as_dictionary()?
-        .get("UIApplicationSceneManifest")?.as_dictionary()?
-        .get("UISceneConfigurations")?.as_dictionary()?
-        .get("UIWindowSceneSessionRoleApplication")?.as_array()?;
+    let configurations = value
+        .as_dictionary()?
+        .get("UIApplicationSceneManifest")?
+        .as_dictionary()?
+        .get("UISceneConfigurations")?
+        .as_dictionary()?
+        .get("UIWindowSceneSessionRoleApplication")?
+        .as_array()?;
     // Support the application role's single default configuration.
     // Multiple alternatives require the app's configuration selection callback.
-    if configurations.len()!=1 {return None;}
-    Some(configurations[0].as_dictionary()?.get("UISceneDelegateClassName")?.as_string()?.to_owned())
+    if configurations.len() != 1 {
+        return None;
+    }
+    Some(
+        configurations[0]
+            .as_dictionary()?
+            .get("UISceneDelegateClassName")?
+            .as_string()?
+            .to_owned(),
+    )
 }
 
 #[derive(Clone, Debug, Default)]
@@ -155,91 +167,189 @@ impl FrameworkState {
         true
     }
 
-    pub(super) fn has_declared_scene_manifest(&self)->bool {
-        self.container.as_ref().and_then(|c|c.files.get("Info.plist"))
-            .and_then(|p|manifest_delegate(p.as_slice())).is_some()
+    pub(super) fn has_declared_scene_manifest(&self) -> bool {
+        self.container
+            .as_ref()
+            .and_then(|c| c.files.get("Info.plist"))
+            .and_then(|p| manifest_delegate(p.as_slice()))
+            .is_some()
     }
 
     /// Connect a scene only when the app actually declares one and the
     /// UIApplicationDelegate completed launch successfully.
-    pub fn prepare_scene_connection(&mut self, mem: &mut wineglass_runtime::GuestMemory) -> Option<UIKitSceneConnection> {
-        if !matches!(self.application_lifecycle.stage,Stage::Finished{..}) || self.application_lifecycle.scene.is_some() {
+    pub fn prepare_scene_connection(
+        &mut self,
+        mem: &mut wineglass_runtime::GuestMemory,
+    ) -> Option<UIKitSceneConnection> {
+        if !matches!(self.application_lifecycle.stage, Stage::Finished { .. })
+            || self.application_lifecycle.scene.is_some()
+        {
             return None;
         }
-        let raw=self.container.as_ref()?.files.get("Info.plist")?;
-        let name=manifest_delegate(raw.as_slice()).or_else(|| {eprintln!("[wineglass:uikit] no supported scene manifest");None})?;
-        eprintln!("[wineglass:uikit] scene manifest delegate {name}, indexed={}",self.guest_classes.contains_key(&name));
-        if !self.guest_classes.contains_key(&name) {return None;}
-        let delegate=super::allocate_objc_instance(self,mem,&std::collections::HashMap::new(),&name).or_else(||{eprintln!("[wineglass:uikit] scene delegate allocation failed");None})?;
-        let selector="scene:willConnectToSession:options:";
-        let imp=self.objc.lookup_guest_imp(&name,selector).or_else(||{eprintln!("[wineglass:uikit] scene delegate has no {selector} IMP");None})?;
-        let sid=self.objc.intern_selector(selector);
-        let init=self.objc.lookup_guest_imp(&name,"init").map(|imp|UIKitActivationCall{imp,args:[delegate,self.objc.intern_selector("init"),0]});
-        let scene=self.objc.alloc_object("UIWindowScene");
-        let session=self.objc.alloc_object("UISceneSession");
-        let options=self.objc.alloc_object("UISceneConnectionOptions");
-        let list=self.objc.alloc_object("NSArray");
-        self.arrays.insert(list,vec![scene]);
-        self.scene_list=Some(list);
-        self.application_lifecycle.scene=Some(ConnectedScene{scene,delegate,session,options,connected:false});
-        Some(UIKitSceneConnection{init,imp,args:[delegate,sid,scene,session,options]})
+        let raw = self.container.as_ref()?.files.get("Info.plist")?;
+        let name = manifest_delegate(raw.as_slice()).or_else(|| {
+            eprintln!("[wineglass:uikit] no supported scene manifest");
+            None
+        })?;
+        eprintln!(
+            "[wineglass:uikit] scene manifest delegate {name}, indexed={}",
+            self.guest_classes.contains_key(&name)
+        );
+        if !self.guest_classes.contains_key(&name) {
+            return None;
+        }
+        let delegate =
+            super::allocate_objc_instance(self, mem, &std::collections::HashMap::new(), &name)
+                .or_else(|| {
+                    eprintln!("[wineglass:uikit] scene delegate allocation failed");
+                    None
+                })?;
+        let selector = "scene:willConnectToSession:options:";
+        let imp = self.objc.lookup_guest_imp(&name, selector).or_else(|| {
+            eprintln!("[wineglass:uikit] scene delegate has no {selector} IMP");
+            None
+        })?;
+        let sid = self.objc.intern_selector(selector);
+        let init = self
+            .objc
+            .lookup_guest_imp(&name, "init")
+            .map(|imp| UIKitActivationCall {
+                imp,
+                args: [delegate, self.objc.intern_selector("init"), 0],
+            });
+        let scene = self.objc.alloc_object("UIWindowScene");
+        let session = self.objc.alloc_object("UISceneSession");
+        let options = self.objc.alloc_object("UISceneConnectionOptions");
+        let list = self.objc.alloc_object("NSArray");
+        self.arrays.insert(list, vec![scene]);
+        self.scene_list = Some(list);
+        self.application_lifecycle.scene = Some(ConnectedScene {
+            scene,
+            delegate,
+            session,
+            options,
+            connected: false,
+        });
+        Some(UIKitSceneConnection {
+            init,
+            imp,
+            args: [delegate, sid, scene, session, options],
+        })
     }
 
     pub fn complete_scene_connection(&mut self) -> Option<UIKitActivationCall> {
-        let scene=self.application_lifecycle.scene.as_mut()?;
-        if scene.connected {return None;}
-        scene.connected=true;
-        self.application_lifecycle.stage=Stage::Finished{
-            key_window:self.key_window.filter(|&w|self.is_uikit_kind(w,"UIWindow"))
+        let scene = self.application_lifecycle.scene.as_mut()?;
+        if scene.connected {
+            return None;
+        }
+        scene.connected = true;
+        self.application_lifecycle.stage = Stage::Finished {
+            key_window: self
+                .key_window
+                .filter(|&w| self.is_uikit_kind(w, "UIWindow")),
         };
         self.scene_delegate_call("sceneWillEnterForeground:")
     }
 
     /// Scene activation is defined by the connected foreground scene, not by
     /// a preexisting UIWindow. A scene delegate can create its window here.
-    pub fn prepare_scene_initial_activation(&mut self, foreground:bool)->Option<UIKitActivationCall>{
-        if !foreground || !matches!(self.application_lifecycle.stage,Stage::Finished{..})
-            || !self.application_lifecycle.scene.is_some_and(|s|s.connected){return None;}
-        self.application_lifecycle.stage=Stage::Active;
+    pub fn prepare_scene_initial_activation(
+        &mut self,
+        foreground: bool,
+    ) -> Option<UIKitActivationCall> {
+        if !foreground
+            || !matches!(self.application_lifecycle.stage, Stage::Finished { .. })
+            || !self
+                .application_lifecycle
+                .scene
+                .is_some_and(|s| s.connected)
+        {
+            return None;
+        }
+        self.application_lifecycle.stage = Stage::Active;
         self.scene_delegate_call("sceneDidBecomeActive:")
     }
 
     pub fn refresh_scene_key_window(&mut self) {
-        if self.application_lifecycle.scene.is_some_and(|s|s.connected)
-            && matches!(self.application_lifecycle.stage,Stage::Finished{..}) {
-            self.application_lifecycle.stage=Stage::Finished{key_window:self.key_window.filter(|&w|self.is_uikit_kind(w,"UIWindow"))};
+        if self
+            .application_lifecycle
+            .scene
+            .is_some_and(|s| s.connected)
+            && matches!(self.application_lifecycle.stage, Stage::Finished { .. })
+        {
+            self.application_lifecycle.stage = Stage::Finished {
+                key_window: self
+                    .key_window
+                    .filter(|&w| self.is_uikit_kind(w, "UIWindow")),
+            };
         }
     }
 
-    fn scene_delegate_call(&mut self, selector:&str)->Option<UIKitActivationCall>{
-        let scene=self.application_lifecycle.scene.filter(|s|s.connected)?;
-        let class=self.objc.object_class(scene.delegate)?;
-        let imp=self.objc.lookup_guest_imp(class,selector)?;
-        Some(UIKitActivationCall{imp,args:[scene.delegate,self.objc.intern_selector(selector),scene.scene]})
+    fn scene_delegate_call(&mut self, selector: &str) -> Option<UIKitActivationCall> {
+        let scene = self.application_lifecycle.scene.filter(|s| s.connected)?;
+        let class = self.objc.object_class(scene.delegate)?;
+        let imp = self.objc.lookup_guest_imp(class, selector)?;
+        Some(UIKitActivationCall {
+            imp,
+            args: [
+                scene.delegate,
+                self.objc.intern_selector(selector),
+                scene.scene,
+            ],
+        })
     }
 
-    pub(super) fn is_scene_property(&self, receiver:u64, selector:&str)->bool{
-        self.application_lifecycle.scene.is_some_and(|s|
-            (receiver==s.scene && matches!(selector,"delegate"|"session"|"activationState"|"windows")) ||
-            (receiver==s.options && matches!(selector,"URLContexts"|"userActivities"|"shortcutItem"|"notificationResponse")))
+    pub(super) fn is_scene_property(&self, receiver: u64, selector: &str) -> bool {
+        self.application_lifecycle.scene.is_some_and(|s| {
+            (receiver == s.scene
+                && matches!(
+                    selector,
+                    "delegate" | "session" | "activationState" | "windows"
+                ))
+                || (receiver == s.options
+                    && matches!(
+                        selector,
+                        "URLContexts" | "userActivities" | "shortcutItem" | "notificationResponse"
+                    ))
+        })
     }
-    pub(super) fn scene_property(&mut self, receiver:u64, selector:&str)->Option<u64>{
-        let s=self.application_lifecycle.scene?;
-        if receiver==s.scene {
+    pub(super) fn scene_property(&mut self, receiver: u64, selector: &str) -> Option<u64> {
+        let s = self.application_lifecycle.scene?;
+        if receiver == s.scene {
             match selector {
-                "delegate"=>Some(s.delegate), "session"=>Some(s.session),
-                "activationState"=>Some(match self.application_lifecycle.stage {
-                    Stage::Active=>0,Stage::ClosingBackground=>2,_=>1,
+                "delegate" => Some(s.delegate),
+                "session" => Some(s.session),
+                "activationState" => Some(match self.application_lifecycle.stage {
+                    Stage::Active => 0,
+                    Stage::ClosingBackground => 2,
+                    _ => 1,
                 }),
-                "windows"=>{let list=self.objc.alloc_object("NSArray");self.arrays.insert(list,self.scene_windows.iter().filter_map(|(&w,&scene)|(scene==s.scene).then_some(w)).collect());Some(list)},
-                _=>None,
+                "windows" => {
+                    let list = self.objc.alloc_object("NSArray");
+                    self.arrays.insert(
+                        list,
+                        self.scene_windows
+                            .iter()
+                            .filter_map(|(&w, &scene)| (scene == s.scene).then_some(w))
+                            .collect(),
+                    );
+                    Some(list)
+                }
+                _ => None,
             }
-        } else if receiver==s.options {
+        } else if receiver == s.options {
             match selector {
-                "URLContexts"|"userActivities"=>{let list=self.objc.alloc_object("NSSet");self.arrays.insert(list,vec![]);Some(list)},
-                "shortcutItem"|"notificationResponse"=>Some(0),_=>None,
+                "URLContexts" | "userActivities" => {
+                    let list = self.objc.alloc_object("NSSet");
+                    self.arrays.insert(list, vec![]);
+                    Some(list)
+                }
+                "shortcutItem" | "notificationResponse" => Some(0),
+                _ => None,
             }
-        } else {None}
+        } else {
+            None
+        }
     }
 
     /// Transition one successfully launched, foreground app to Active. The
@@ -268,8 +378,12 @@ impl FrameworkState {
         {
             return None;
         }
-        if self.application_lifecycle.scene.is_some_and(|s|s.connected) {
-            self.application_lifecycle.stage=Stage::Active;
+        if self
+            .application_lifecycle
+            .scene
+            .is_some_and(|s| s.connected)
+        {
+            self.application_lifecycle.stage = Stage::Active;
             return self.scene_delegate_call("sceneDidBecomeActive:");
         }
         let app = self.application_lifecycle.application?;
@@ -294,7 +408,13 @@ impl FrameworkState {
             return None;
         }
         self.application_lifecycle.stage = Stage::ClosingInactive;
-        if self.application_lifecycle.scene.is_some_and(|s|s.connected) {return self.scene_delegate_call("sceneWillResignActive:");}
+        if self
+            .application_lifecycle
+            .scene
+            .is_some_and(|s| s.connected)
+        {
+            return self.scene_delegate_call("sceneWillResignActive:");
+        }
         self.prepare_close_delegate_call(WILL_RESIGN_ACTIVE)
     }
 
@@ -305,7 +425,13 @@ impl FrameworkState {
             return None;
         }
         self.application_lifecycle.stage = Stage::ClosingBackground;
-        if self.application_lifecycle.scene.is_some_and(|s|s.connected) {return self.scene_delegate_call("sceneDidEnterBackground:");}
+        if self
+            .application_lifecycle
+            .scene
+            .is_some_and(|s| s.connected)
+        {
+            return self.scene_delegate_call("sceneDidEnterBackground:");
+        }
         self.prepare_close_delegate_call(DID_ENTER_BACKGROUND)
     }
 

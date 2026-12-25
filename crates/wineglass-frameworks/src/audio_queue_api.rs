@@ -381,7 +381,9 @@ pub(super) fn install(r: &mut StubRegistry) {
                 match drive(shared.clone(), operation, Arc::new(lease), mem) {
                     GuestCallbackResult::Return(code) => StubOutcome::Return(code),
                     GuestCallbackResult::Call(callback) => StubOutcome::GuestCallback(callback),
-                    GuestCallbackResult::Fail(_) | GuestCallbackResult::Return2(_, _) => StubOutcome::Return(word(INVALID_CODEC_ACCESS)),
+                    GuestCallbackResult::Fail(_) | GuestCallbackResult::Return2(_, _) => {
+                        StubOutcome::Return(word(INVALID_CODEC_ACCESS))
+                    }
                 }
             }),
         );

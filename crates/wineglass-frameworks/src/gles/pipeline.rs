@@ -543,17 +543,37 @@ impl Pipeline {
         };
         let scalar = |name: &str| match value(name) {
             None => Ok(0.),
-            Some(UniformValue::Floats(v)) if v.len()==1 && v[0].is_finite()=>Ok(v[0]),
-            _=>Err("invalid deformation uniform"),
+            Some(UniformValue::Floats(v)) if v.len() == 1 && v[0].is_finite() => Ok(v[0]),
+            _ => Err("invalid deformation uniform"),
         };
         let deform = match &plan.deform {
-            Some(mesh_shader::DeformPlan::Extrude{bottom,upper,shade}) => Some(mesh_shader::DeformDraw::Extrude{bottom:scalar(bottom)?,upper:*upper,shade:*shade}),
-            Some(mesh_shader::DeformPlan::Ribbon{height,scale,width,black}) => {
-                let scale=scalar(scale)?;
-                if scale==0. {return Err("zero ribbon texture scale");}
-                Some(mesh_shader::DeformDraw::Ribbon{height:scalar(height)?,scale,width:scalar(width)?,black:*black})
+            Some(mesh_shader::DeformPlan::Extrude {
+                bottom,
+                upper,
+                shade,
+            }) => Some(mesh_shader::DeformDraw::Extrude {
+                bottom: scalar(bottom)?,
+                upper: *upper,
+                shade: *shade,
+            }),
+            Some(mesh_shader::DeformPlan::Ribbon {
+                height,
+                scale,
+                width,
+                black,
+            }) => {
+                let scale = scalar(scale)?;
+                if scale == 0. {
+                    return Err("zero ribbon texture scale");
+                }
+                Some(mesh_shader::DeformDraw::Ribbon {
+                    height: scalar(height)?,
+                    scale,
+                    width: scalar(width)?,
+                    black: *black,
+                })
             }
-            None=>None,
+            None => None,
         };
         Ok(MeshForDraw {
             deform,

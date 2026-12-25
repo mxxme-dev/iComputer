@@ -206,7 +206,9 @@ fn imported_string_protocol(a: &StubArgs) -> bool {
 }
 
 pub(super) fn lookup(a: &StubArgs, mem: &GuestMemory) -> StubOutcome {
-    if let Some(table) = super::swift_network_offline::status_equatable(a,mem,a.args[0],a.args[1]) {
+    if let Some(table) =
+        super::swift_network_offline::status_equatable(a, mem, a.args[0], a.args[1])
+    {
         return StubOutcome::Return(table);
     }
     if let Some(table) = static_witness(mem, a) {

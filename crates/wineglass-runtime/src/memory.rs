@@ -23,8 +23,8 @@ pub(crate) const SCRATCH_HIGH_END: u64 = 0xd000_0000;
 // low heap, stack, stub or opaque-handle regions. This 2 GiB VA window also
 // stays within the sparse direct page index's 8 GiB limit. Image mappings at
 // arbitrary addresses are still checked by the common first-fit search.
-pub(crate) const MMAP_ARENA_START:u64=0x1_8000_0000;
-pub(crate) const MMAP_ARENA_END:u64=0x2_0000_0000;
+pub(crate) const MMAP_ARENA_START: u64 = 0x1_8000_0000;
+pub(crate) const MMAP_ARENA_END: u64 = 0x2_0000_0000;
 
 // Below the measured lookup crossover a short linear scan needs no index.
 const REGION_INDEX_FROM: usize = 16;
@@ -81,7 +81,8 @@ impl GuestMemory {
             fast_string_paths: std::env::var_os("WINEGLASS_FAST_STRING_PATHS").as_deref()
                 == Some(std::ffi::OsStr::new("1")),
             scratch_sites: (std::env::var_os("WINEGLASS_TRACE_SCRATCH_PRESSURE").as_deref()
-                == Some(std::ffi::OsStr::new("1"))).then(HashMap::new),
+                == Some(std::ffi::OsStr::new("1")))
+            .then(HashMap::new),
             ..Self::default()
         }
     }
@@ -105,45 +106,72 @@ impl GuestMemory {
     pub fn mark_image_executable(&mut self, start: u64, size: u64) {
         if size != 0 && self.is_mapped(start, size) {
             if let Some(end) = start.checked_add(size) {
-                self.image_executable.push((start,end));
+                self.image_executable.push((start, end));
             }
         }
     }
 
     pub fn is_image_executable(&self, addr: u64) -> bool {
-        addr % 4 == 0 && addr.checked_add(4).is_some_and(|end|
-            self.image_executable.iter().any(|&(lo,hi)| addr >= lo && end <= hi))
-            && self.is_mapped(addr,4)
+        addr % 4 == 0
+            && addr.checked_add(4).is_some_and(|end| {
+                self.image_executable
+                    .iter()
+                    .any(|&(lo, hi)| addr >= lo && end <= hi)
+            })
+            && self.is_mapped(addr, 4)
     }
 
     /// Install loader-certified conformance addresses from file-backed image
     /// __swift5_proto sections. Callers must still validate descriptor contents.
-    pub fn set_swift_conformance_descriptors(&mut self,mut descriptors:Vec<u64>) {
-        descriptors.retain(|&p|p%4==0&&self.is_mapped(p,16));
-        descriptors.sort_unstable();descriptors.dedup();self.swift_conformance_descriptors=descriptors;
+    pub fn set_swift_conformance_descriptors(&mut self, mut descriptors: Vec<u64>) {
+        descriptors.retain(|&p| p % 4 == 0 && self.is_mapped(p, 16));
+        descriptors.sort_unstable();
+        descriptors.dedup();
+        self.swift_conformance_descriptors = descriptors;
     }
-    pub fn swift_conformance_descriptors(&self)->&[u64] {&self.swift_conformance_descriptors}
+    pub fn swift_conformance_descriptors(&self) -> &[u64] {
+        &self.swift_conformance_descriptors
+    }
     /// The loader certifies the actual zero-element Tuple metadata address point.
-    pub fn mark_empty_tuple_metadata(&mut self, metadata:u64) {
-        self.empty_tuple_metadata=Some(metadata);
+    pub fn mark_empty_tuple_metadata(&mut self, metadata: u64) {
+        self.empty_tuple_metadata = Some(metadata);
     }
-    pub fn is_empty_tuple_metadata(&self, metadata:u64)->bool {
-        let Some(base)=metadata.checked_sub(0x100)else{return false;};
-        let vwt=base+0x200;
-        self.empty_tuple_metadata==Some(metadata)&&self.is_scratch_base(base)&&self.is_mapped(base,4096)
-            &&self.read_u64(metadata-8).ok()==Some(vwt)&&self.read_u64(metadata).ok()==Some(0x301)
-            &&self.read_u64(metadata+8).ok()==Some(0)&&self.read_u64(metadata+16).ok()==Some(0)
-            &&self.read_u64(vwt+64).ok()==Some(0)&&self.read_u64(vwt+72).ok()==Some(1)
-            &&self.read_u32(vwt+80).ok()==Some(0)&&self.read_u32(vwt+84).ok()==Some(0)
-            &&[base+0x300,base+0x300,base+0x300,base+0x300,base+0x300,base+0x300,base+0x320,base+0x360]
-                .iter().enumerate().all(|(i,&p)|self.read_u64(vwt+8*i as u64).ok()==Some(p))
-            &&self.read_u32(base+0x300).ok()==Some(0xd65f03c0)
+    pub fn is_empty_tuple_metadata(&self, metadata: u64) -> bool {
+        let Some(base) = metadata.checked_sub(0x100) else {
+            return false;
+        };
+        let vwt = base + 0x200;
+        self.empty_tuple_metadata == Some(metadata)
+            && self.is_scratch_base(base)
+            && self.is_mapped(base, 4096)
+            && self.read_u64(metadata - 8).ok() == Some(vwt)
+            && self.read_u64(metadata).ok() == Some(0x301)
+            && self.read_u64(metadata + 8).ok() == Some(0)
+            && self.read_u64(metadata + 16).ok() == Some(0)
+            && self.read_u64(vwt + 64).ok() == Some(0)
+            && self.read_u64(vwt + 72).ok() == Some(1)
+            && self.read_u32(vwt + 80).ok() == Some(0)
+            && self.read_u32(vwt + 84).ok() == Some(0)
+            && [
+                base + 0x300,
+                base + 0x300,
+                base + 0x300,
+                base + 0x300,
+                base + 0x300,
+                base + 0x300,
+                base + 0x320,
+                base + 0x360,
+            ]
+            .iter()
+            .enumerate()
+            .all(|(i, &p)| self.read_u64(vwt + 8 * i as u64).ok() == Some(p))
+            && self.read_u32(base + 0x300).ok() == Some(0xd65f03c0)
     }
     /// Only the shared runtime generator certifies these metadata identities.
-    pub(crate) fn mark_inline_swift_existential(&mut self, metadata:u64, protocol:Option<u64>) {
-        self.inline_swift_existentials.insert(metadata,protocol);
+    pub(crate) fn mark_inline_swift_existential(&mut self, metadata: u64, protocol: Option<u64>) {
+        self.inline_swift_existentials.insert(metadata, protocol);
     }
-    pub(crate) fn inline_swift_existential_protocol(&self, metadata:u64)->Option<Option<u64>> {
+    pub(crate) fn inline_swift_existential_protocol(&self, metadata: u64) -> Option<Option<u64>> {
         self.inline_swift_existentials.get(&metadata).copied()
     }
     /// The loader can attest to the actual bound Builtin.NativeObject witness table.
@@ -186,47 +214,56 @@ impl GuestMemory {
     /// Allocate sparse, temporary guest storage disjoint from ordinary mappings.
     #[track_caller]
     pub fn allocate_scratch(&mut self, len: u64) -> Option<u64> {
-        let out = if let Some(p) = self.allocate_owned_region(len, SCRATCH_LOW_START, SCRATCH_LOW_END) {
-            Some(p)
-        } else {
-            let p = self.allocate_owned_region(len, SCRATCH_HIGH_START, SCRATCH_HIGH_END);
-            if p.is_some() && !self.scratch_overflow_reported {
-                self.scratch_overflow_reported = true;
-                self.report_scratch_pressure("overflow", len);
-            } else if p.is_none() && !self.scratch_oom_reported {
-                self.scratch_oom_reported = true;
-                self.report_scratch_pressure("exhausted", len);
-            }
-            p
-        };
-        if let (Some(p),Some(sites))=(out,self.scratch_sites.as_mut()) {
-            let loc=std::panic::Location::caller();
-            sites.insert(p,(loc.file(),loc.line()));
+        let out =
+            if let Some(p) = self.allocate_owned_region(len, SCRATCH_LOW_START, SCRATCH_LOW_END) {
+                Some(p)
+            } else {
+                let p = self.allocate_owned_region(len, SCRATCH_HIGH_START, SCRATCH_HIGH_END);
+                if p.is_some() && !self.scratch_overflow_reported {
+                    self.scratch_overflow_reported = true;
+                    self.report_scratch_pressure("overflow", len);
+                } else if p.is_none() && !self.scratch_oom_reported {
+                    self.scratch_oom_reported = true;
+                    self.report_scratch_pressure("exhausted", len);
+                }
+                p
+            };
+        if let (Some(p), Some(sites)) = (out, self.scratch_sites.as_mut()) {
+            let loc = std::panic::Location::caller();
+            sites.insert(p, (loc.file(), loc.line()));
         }
         out
     }
 
     fn report_scratch_pressure(&self, event: &str, requested: u64) {
-        let mut low=(0u64,0usize);
-        let mut high=(0u64,0usize);
-        for (&lo,&hi) in &self.scratch {
-            let bucket=if (SCRATCH_LOW_START..SCRATCH_LOW_END).contains(&lo) {&mut low}
-                else if (SCRATCH_HIGH_START..SCRATCH_HIGH_END).contains(&lo) {&mut high}
-                else {continue};
-            bucket.0+=hi-lo; bucket.1+=1;
+        let mut low = (0u64, 0usize);
+        let mut high = (0u64, 0usize);
+        for (&lo, &hi) in &self.scratch {
+            let bucket = if (SCRATCH_LOW_START..SCRATCH_LOW_END).contains(&lo) {
+                &mut low
+            } else if (SCRATCH_HIGH_START..SCRATCH_HIGH_END).contains(&lo) {
+                &mut high
+            } else {
+                continue;
+            };
+            bucket.0 += hi - lo;
+            bucket.1 += 1;
         }
         eprintln!("[wineglass:vm] scratch {event} request={requested} low_reserved={} low_allocations={} high_reserved={} high_allocations={} mmap_reserved={}",low.0,low.1,high.0,high.1,self.mmap_reserved_bytes());
-        if let Some(sites)=&self.scratch_sites {
-            let mut retained=HashMap::<(&str,u32),(u64,usize)>::new();
-            for (&base,&site) in sites {
-                if let Some(&end)=self.scratch.get(&base) {
-                    let entry=retained.entry(site).or_default();
-                    entry.0+=end-base;entry.1+=1;
+        if let Some(sites) = &self.scratch_sites {
+            let mut retained = HashMap::<(&str, u32), (u64, usize)>::new();
+            for (&base, &site) in sites {
+                if let Some(&end) = self.scratch.get(&base) {
+                    let entry = retained.entry(site).or_default();
+                    entry.0 += end - base;
+                    entry.1 += 1;
                 }
             }
-            let mut retained=retained.into_iter().collect::<Vec<_>>();
-            retained.sort_unstable_by_key(|(site,(bytes,count))|(std::cmp::Reverse(*bytes),std::cmp::Reverse(*count),*site));
-            for ((file,line),(bytes,count)) in retained.into_iter().take(8) {
+            let mut retained = retained.into_iter().collect::<Vec<_>>();
+            retained.sort_unstable_by_key(|(site, (bytes, count))| {
+                (std::cmp::Reverse(*bytes), std::cmp::Reverse(*count), *site)
+            });
+            for ((file, line), (bytes, count)) in retained.into_iter().take(8) {
                 eprintln!("[wineglass:vm] scratch source={file}:{line} reserved={bytes} allocations={count}");
             }
         }
@@ -236,19 +273,23 @@ impl GuestMemory {
     /// arena used for metadata, callbacks and transient runtime buffers. Only
     /// actual page writes allocate backing storage. Keep the same ownership
     /// records and munmap splitting/revocation rules as existing mappings.
-    pub(crate) fn allocate_mmap(&mut self, len:u64)->Option<u64> {
-        if len==0{return None;}
-        self.allocate_owned_region(len,MMAP_ARENA_START,MMAP_ARENA_END)
+    pub(crate) fn allocate_mmap(&mut self, len: u64) -> Option<u64> {
+        if len == 0 {
+            return None;
+        }
+        self.allocate_owned_region(len, MMAP_ARENA_START, MMAP_ARENA_END)
     }
 
-    fn allocate_owned_region(&mut self,len:u64,arena_start:u64,arena_end:u64)->Option<u64>{
+    fn allocate_owned_region(&mut self, len: u64, arena_start: u64, arena_end: u64) -> Option<u64> {
         let round = |value: u64| {
             value
                 .checked_add(PAGE_SIZE - 1)
                 .map(|v| v & !(PAGE_SIZE - 1))
         };
         let size = round(len.max(1))?;
-        if size > arena_end.checked_sub(arena_start)? {return None;}
+        if size > arena_end.checked_sub(arena_start)? {
+            return None;
+        }
         let mut start = arena_start;
         for &(lo, hi) in &self.mapped {
             if hi <= start {
@@ -279,10 +320,13 @@ impl GuestMemory {
     pub(crate) fn scratch_reserved_bytes(&self) -> u64 {
         self.scratch.iter().map(|(&lo, &hi)| hi - lo).sum()
     }
-    pub(crate) fn mmap_reserved_bytes(&self)->u64 {
-        self.scratch.iter().filter(|(lo,_)| **lo>=MMAP_ARENA_START && **lo<MMAP_ARENA_END).map(|(&lo,&hi)|hi-lo).sum()
+    pub(crate) fn mmap_reserved_bytes(&self) -> u64 {
+        self.scratch
+            .iter()
+            .filter(|(lo, _)| **lo >= MMAP_ARENA_START && **lo < MMAP_ARENA_END)
+            .map(|(&lo, &hi)| hi - lo)
+            .sum()
     }
-
 
     /// Revoke only storage allocated by allocate_scratch.
     pub fn release_scratch(&mut self, start: u64) {
@@ -303,13 +347,23 @@ impl GuestMemory {
             .mapped
             .binary_search(&(owner, owner_end))
             .expect("live scratch region");
-        self.inline_swift_existentials.retain(|&meta,_| meta < start || meta >= end);
-        if self.empty_tuple_metadata.is_some_and(|meta|meta>=start&&meta<end){self.empty_tuple_metadata=None;}
+        self.inline_swift_existentials
+            .retain(|&meta, _| meta < start || meta >= end);
+        if self
+            .empty_tuple_metadata
+            .is_some_and(|meta| meta >= start && meta < end)
+        {
+            self.empty_tuple_metadata = None;
+        }
         self.scratch.remove(&owner);
-        if let Some(sites)=self.scratch_sites.as_mut() {
-            if let Some(site)=sites.remove(&owner) {
-                if owner<start { sites.insert(owner,site); }
-                if end<owner_end { sites.insert(end,site); }
+        if let Some(sites) = self.scratch_sites.as_mut() {
+            if let Some(site) = sites.remove(&owner) {
+                if owner < start {
+                    sites.insert(owner, site);
+                }
+                if end < owner_end {
+                    sites.insert(end, site);
+                }
             }
         }
         self.mapped.remove(idx);
@@ -1212,42 +1266,49 @@ fn code_cache_cross_page_writes_do_not_evict_distinct_alias_tags() {
 
 #[test]
 fn scratch_overflow_preserves_disjoint_owned_sparse_regions_and_reuses_low() {
-    let mut m=GuestMemory::new();
-    m.scratch_sites=Some(HashMap::new());
-    let low_len=SCRATCH_LOW_END-SCRATCH_LOW_START;
-    let low=m.allocate_scratch(low_len).unwrap();
-    assert_eq!(low,SCRATCH_LOW_START);
-    let legacy_gap=SCRATCH_LOW_END;
-    m.map_region(SCRATCH_HIGH_START,PAGE_SIZE); // ordinary image wins
-    m.write_u64(SCRATCH_HIGH_START,0x1234).unwrap();
-    let high=m.allocate_scratch(4).unwrap();
-    assert_eq!(high,SCRATCH_HIGH_START+PAGE_SIZE);
+    let mut m = GuestMemory::new();
+    m.scratch_sites = Some(HashMap::new());
+    let low_len = SCRATCH_LOW_END - SCRATCH_LOW_START;
+    let low = m.allocate_scratch(low_len).unwrap();
+    assert_eq!(low, SCRATCH_LOW_START);
+    let legacy_gap = SCRATCH_LOW_END;
+    m.map_region(SCRATCH_HIGH_START, PAGE_SIZE); // ordinary image wins
+    m.write_u64(SCRATCH_HIGH_START, 0x1234).unwrap();
+    let high = m.allocate_scratch(4).unwrap();
+    assert_eq!(high, SCRATCH_HIGH_START + PAGE_SIZE);
     assert!(m.scratch_overflow_reported);
-    assert!(!m.is_mapped(legacy_gap,4));
-    assert_eq!(m.read_u64(SCRATCH_HIGH_START).unwrap(),0x1234);
-    m.write_u32(high,71).unwrap();
-    assert_eq!(m.scratch_sites.as_ref().unwrap().len(),2);
+    assert!(!m.is_mapped(legacy_gap, 4));
+    assert_eq!(m.read_u64(SCRATCH_HIGH_START).unwrap(), 0x1234);
+    m.write_u32(high, 71).unwrap();
+    assert_eq!(m.scratch_sites.as_ref().unwrap().len(), 2);
     m.release_scratch(high);
-    assert!(!m.is_mapped(high,4));
-    assert_eq!(m.scratch_sites.as_ref().unwrap().len(),1);
-    let high2=m.allocate_scratch(2*PAGE_SIZE).unwrap();
-    assert_eq!(high2,high);
-    assert_eq!(m.read_u32(high2).unwrap(),0);
-    m.release_scratch_pages(high2,high2,high2+PAGE_SIZE);
-    assert!(!m.is_mapped(high2,4));
-    assert!(m.is_mapped(high2+PAGE_SIZE,4));
-    assert!(m.scratch_sites.as_ref().unwrap().contains_key(&(high2+PAGE_SIZE)));
-    m.release_scratch(high2+PAGE_SIZE);
+    assert!(!m.is_mapped(high, 4));
+    assert_eq!(m.scratch_sites.as_ref().unwrap().len(), 1);
+    let high2 = m.allocate_scratch(2 * PAGE_SIZE).unwrap();
+    assert_eq!(high2, high);
+    assert_eq!(m.read_u32(high2).unwrap(), 0);
+    m.release_scratch_pages(high2, high2, high2 + PAGE_SIZE);
+    assert!(!m.is_mapped(high2, 4));
+    assert!(m.is_mapped(high2 + PAGE_SIZE, 4));
+    assert!(m
+        .scratch_sites
+        .as_ref()
+        .unwrap()
+        .contains_key(&(high2 + PAGE_SIZE)));
+    m.release_scratch(high2 + PAGE_SIZE);
     m.release_scratch(low);
-    assert_eq!(m.allocate_scratch(4),Some(SCRATCH_LOW_START));
-    assert!(!m.is_mapped(high2,4));
+    assert_eq!(m.allocate_scratch(4), Some(SCRATCH_LOW_START));
+    assert!(!m.is_mapped(high2, 4));
     // Bound the overflow, never map into the image/anonymous mmap arena.
-    m.map_region(SCRATCH_LOW_START+PAGE_SIZE,low_len-PAGE_SIZE);
-    m.map_region(SCRATCH_HIGH_START+PAGE_SIZE,SCRATCH_HIGH_END-SCRATCH_HIGH_START-PAGE_SIZE);
-    assert_eq!(m.allocate_scratch(4),None);
+    m.map_region(SCRATCH_LOW_START + PAGE_SIZE, low_len - PAGE_SIZE);
+    m.map_region(
+        SCRATCH_HIGH_START + PAGE_SIZE,
+        SCRATCH_HIGH_END - SCRATCH_HIGH_START - PAGE_SIZE,
+    );
+    assert_eq!(m.allocate_scratch(4), None);
     assert!(m.scratch_oom_reported);
-    assert_eq!(m.allocate_mmap(PAGE_SIZE),Some(MMAP_ARENA_START));
-    assert_eq!(m.read_u64(SCRATCH_HIGH_START).unwrap(),0x1234);
+    assert_eq!(m.allocate_mmap(PAGE_SIZE), Some(MMAP_ARENA_START));
+    assert_eq!(m.read_u64(SCRATCH_HIGH_START).unwrap(), 0x1234);
 }
 
 #[test]

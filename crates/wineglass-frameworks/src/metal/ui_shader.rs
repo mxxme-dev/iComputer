@@ -86,7 +86,7 @@ pub(super) struct Vertex {
     pub mask: [f32; 4],
     pub field: [f32; 4],
     pub aux: [f32; 6], // TMP underlay COLOR1 and TEXCOORD4, zero for other stages.
-    pub extra: f32, // the independent third SH lane for SimpleLit
+    pub extra: f32,    // the independent third SH lane for SimpleLit
 }
 #[derive(Clone, Copy, Debug)]
 pub(super) struct VertexUniforms {

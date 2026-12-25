@@ -77,13 +77,17 @@ fn scalar_get(size: u32) -> Vec<u32> {
     vec![
         cbz(0, 13, 1),
         limit_cmp(size, 1),
-        if size <= 2 { branch_cond(2, 15, 8) } else { NOP }, // hi
+        if size <= 2 {
+            branch_cond(2, 15, 8)
+        } else {
+            NOP
+        }, // hi
         0x39400008 | (size << 10), // ldrb w8,[x0,#size]
         cbz(4, 13, 8),
         cmp_imm(8, 1),
         branch_cond(6, 15, 1), // ne
         load(size.min(4), 0, 8),
-        0x31000500, // adds w0,w8,#1
+        0x31000500,            // adds w0,w8,#1
         branch_cond(9, 15, 2), // cs: wrapped index
         cmp_reg(0, 1),
         branch_cond(11, 15, 8),
@@ -99,11 +103,15 @@ fn scalar_store(size: u32) -> Vec<u32> {
         branch_cond(1, 11, 8),
         cbz(2, 10, 2),
         limit_cmp(size, 2),
-        if size <= 2 { branch_cond(4, 11, 8) } else { NOP },
+        if size <= 2 {
+            branch_cond(4, 11, 8)
+        } else {
+            NOP
+        },
         cbz(5, 9, 1),
-        0x51000428, // sub w8,w1,#1
-        store(size, 0, 8), // w8 writes zero extended to x8
-        0x52800021, // mov w1,#1 (nonzero external tag)
+        0x51000428,                // sub w8,w1,#1
+        store(size, 0, 8),         // w8 writes zero extended to x8
+        0x52800021,                // mov w1,#1 (nonzero external tag)
         0x39000001 | (size << 10), // strb w1,[x0,#size]
         RET,
         BRK,
@@ -119,7 +127,7 @@ fn bool_get() -> Vec<u32> {
         load(1, 0, 8),
         cmp_imm(8, 1),
         branch_cond(4, 9, 9), // ls: false/true payload
-        0x51000500, // sub w0,w8,#1
+        0x51000500,           // sub w0,w8,#1
         cmp_reg(0, 1),
         branch_cond(7, 11, 8),
         RET,
@@ -150,7 +158,9 @@ fn emit(mem: &mut GuestMemory, addr: u64, words: &[u32]) -> Result<()> {
 /// Returns a distinct, permanent metadata address point for each requested
 /// scalar. The loader calls once per unique symbol and binds data directly.
 pub(super) fn bind(mem: &mut GuestMemory, name: &str) -> Result<Option<u64>> {
-    let Some(l) = layout(name) else { return Ok(None); };
+    let Some(l) = layout(name) else {
+        return Ok(None);
+    };
     let base = mem.allocate_scratch(4096).ok_or(LoaderError::Data(
         "no space for Swift primitive POD metadata",
     ))?;
@@ -162,13 +172,29 @@ pub(super) fn bind(mem: &mut GuestMemory, name: &str) -> Result<Option<u64>> {
     let set = base + 0x400;
     emit(mem, copy, &[load(l.size, 1, 8), store(l.size, 0, 8), RET])?;
     emit(mem, destroy, &[RET])?;
-    emit(mem, get, &if l.bool_ { bool_get() } else { scalar_get(l.size) })?;
-    emit(mem, set, &if l.bool_ { bool_store() } else { scalar_store(l.size) })?;
+    emit(
+        mem,
+        get,
+        &if l.bool_ {
+            bool_get()
+        } else {
+            scalar_get(l.size)
+        },
+    )?;
+    emit(
+        mem,
+        set,
+        &if l.bool_ {
+            bool_store()
+        } else {
+            scalar_store(l.size)
+        },
+    )?;
     mem.write_u64(metadata - 8, vwt)?;
     mem.write_u64(metadata, 0x200)?; // Swift struct metadata
     mem.write_u64(metadata + 8, 0)?; // unsupported reflection descriptor
-    // Swift 5 ABI, required function order then size, stride, flags and XI.
-    // Scalars are copyable, POD, inline and bitwise-takable.
+                                     // Swift 5 ABI, required function order then size, stride, flags and XI.
+                                     // Scalars are copyable, POD, inline and bitwise-takable.
     for off in [0u64, 0x10, 0x18, 0x20, 0x28] {
         mem.write_u64(vwt + off, copy)?;
     }
@@ -185,29 +211,33 @@ pub(super) fn bind(mem: &mut GuestMemory, name: &str) -> Result<Option<u64>> {
 /// UUID is sixteen UInt8 fields in a fixed byte tuple (Swift 5 Foundation).
 /// Its inline POD layout is 16 bytes, alignment 1, with no extra inhabitants.
 pub(super) fn uuid_vwt(mem: &mut GuestMemory) -> Result<u64> {
-    let base=mem.allocate_scratch(4096).ok_or(LoaderError::Data("no UUID value witness space"))?;
-    let vwt=base+0x100;
-    let copy=base+0x200;
-    let destroy=base+0x220;
-    let get=base+0x240;
-    let set=base+0x300;
-    emit(mem,copy,&[0xa9402428,0xa9002408,RET])?; // ldp x8,x9,[x1]; stp x8,x9,[x0]
-    emit(mem,destroy,&[RET])?;
-    emit(mem,get,&scalar_get(16))?;
+    let base = mem
+        .allocate_scratch(4096)
+        .ok_or(LoaderError::Data("no UUID value witness space"))?;
+    let vwt = base + 0x100;
+    let copy = base + 0x200;
+    let destroy = base + 0x220;
+    let get = base + 0x240;
+    let set = base + 0x300;
+    emit(mem, copy, &[0xa9402428, 0xa9002408, RET])?; // ldp x8,x9,[x1]; stp x8,x9,[x0]
+    emit(mem, destroy, &[RET])?;
+    emit(mem, get, &scalar_get(16))?;
     // External enum tag, same as the scalar algorithm; empty case index
     // occupies the first four payload bytes, remaining bytes are unspecified.
-    let mut store_words=scalar_store(8);
-    store_words[7]=store(4,0,8);
-    store_words[9]=0x39000001 | (16<<10);
-    emit(mem,set,&store_words)?;
-    for off in [0u64,0x10,0x18,0x20,0x28] { mem.write_u64(vwt+off,copy)?; }
-    mem.write_u64(vwt+8,destroy)?;
-    mem.write_u64(vwt+0x30,get)?;
-    mem.write_u64(vwt+0x38,set)?;
-    mem.write_u64(vwt+0x40,16)?;
-    mem.write_u64(vwt+0x48,16)?;
-    mem.write_u32(vwt+0x50,0)?;
-    mem.write_u32(vwt+0x54,0)?;
+    let mut store_words = scalar_store(8);
+    store_words[7] = store(4, 0, 8);
+    store_words[9] = 0x39000001 | (16 << 10);
+    emit(mem, set, &store_words)?;
+    for off in [0u64, 0x10, 0x18, 0x20, 0x28] {
+        mem.write_u64(vwt + off, copy)?;
+    }
+    mem.write_u64(vwt + 8, destroy)?;
+    mem.write_u64(vwt + 0x30, get)?;
+    mem.write_u64(vwt + 0x38, set)?;
+    mem.write_u64(vwt + 0x40, 16)?;
+    mem.write_u64(vwt + 0x48, 16)?;
+    mem.write_u32(vwt + 0x50, 0)?;
+    mem.write_u32(vwt + 0x54, 0)?;
     Ok(vwt)
 }
 
@@ -220,74 +250,115 @@ mod tests {
         let mut mem = GuestMemory::new();
         let mut addresses = std::collections::HashSet::new();
         for (name, size, xi) in [
-            ("_$sSbN",1,254),("_$sSiN",8,0),("_$sSuN",8,0),
-            ("_$sSdN",8,0),("_$sSfN",4,0),("_$ss4Int8VN",1,0),
-            ("_$ss5Int16VN",2,0),("_$ss5Int32VN",4,0),("_$ss5Int64VN",8,0),
-            ("_$ss5UInt8VN",1,0),("_$ss6UInt16VN",2,0),
-            ("_$ss6UInt32VN",4,0),("_$ss6UInt64VN",8,0),
+            ("_$sSbN", 1, 254),
+            ("_$sSiN", 8, 0),
+            ("_$sSuN", 8, 0),
+            ("_$sSdN", 8, 0),
+            ("_$sSfN", 4, 0),
+            ("_$ss4Int8VN", 1, 0),
+            ("_$ss5Int16VN", 2, 0),
+            ("_$ss5Int32VN", 4, 0),
+            ("_$ss5Int64VN", 8, 0),
+            ("_$ss5UInt8VN", 1, 0),
+            ("_$ss6UInt16VN", 2, 0),
+            ("_$ss6UInt32VN", 4, 0),
+            ("_$ss6UInt64VN", 8, 0),
         ] {
-            assert!(supports(name,Some("/usr/lib/swift/libswiftCore.dylib")));
-            let meta=bind(&mut mem,name).unwrap().unwrap();
+            assert!(supports(name, Some("/usr/lib/swift/libswiftCore.dylib")));
+            let meta = bind(&mut mem, name).unwrap().unwrap();
             assert!(addresses.insert(meta));
-            let w=mem.read_u64(meta-8).unwrap();
+            let w = mem.read_u64(meta - 8).unwrap();
             assert!(addresses.insert(w));
-            assert_eq!(mem.read_u64(meta).unwrap(),0x200);
-            assert_eq!(mem.read_u64(meta+8).unwrap(),0);
-            assert_eq!(mem.read_u64(w+0x40).unwrap(),size as u64);
-            assert_eq!(mem.read_u64(w+0x48).unwrap(),size as u64);
-            assert_eq!(mem.read_u32(w+0x50).unwrap(),size-1);
-            assert_eq!(mem.read_u32(w+0x54).unwrap(),xi);
+            assert_eq!(mem.read_u64(meta).unwrap(), 0x200);
+            assert_eq!(mem.read_u64(meta + 8).unwrap(), 0);
+            assert_eq!(mem.read_u64(w + 0x40).unwrap(), size as u64);
+            assert_eq!(mem.read_u64(w + 0x48).unwrap(), size as u64);
+            assert_eq!(mem.read_u32(w + 0x50).unwrap(), size - 1);
+            assert_eq!(mem.read_u32(w + 0x54).unwrap(), xi);
         }
-        assert!(!supports("_$sSiN",Some("/other/libFake.dylib")));
-        assert!(bind(&mut mem,"_$sSSN").unwrap().is_none());
+        assert!(!supports("_$sSiN", Some("/other/libFake.dylib")));
+        assert!(bind(&mut mem, "_$sSSN").unwrap().is_none());
     }
     #[test]
     fn guest_witnesses_copy_exact_width_and_encode_single_payload_enum() {
-        let mut mem=GuestMemory::new();
-        mem.map_region(0x10000,0x1000);
-        mem.map_region(0x20000,0x1000);
-        let mut tables=Vec::new();
-        for (name,size) in [("_$sSbN",1usize),("_$ss5UInt8VN",1),("_$ss5Int16VN",2),
-                            ("_$sSfN",4),("_$sSiN",8)] {
-            let meta=bind(&mut mem,name).unwrap().unwrap();
-            tables.push((name,size,meta,mem.read_u64(meta-8).unwrap()));
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x10000, 0x1000);
+        mem.map_region(0x20000, 0x1000);
+        let mut tables = Vec::new();
+        for (name, size) in [
+            ("_$sSbN", 1usize),
+            ("_$ss5UInt8VN", 1),
+            ("_$ss5Int16VN", 2),
+            ("_$sSfN", 4),
+            ("_$sSiN", 8),
+        ] {
+            let meta = bind(&mut mem, name).unwrap().unwrap();
+            tables.push((name, size, meta, mem.read_u64(meta - 8).unwrap()));
         }
-        let mut m=Machine::new(CpuState::new(0,0x20ff0),mem,StubRegistry::new(),vec![]);
-        let src=0x10020u64;
-        let dst=0x10100u64;
-        for (name,size,meta,w) in tables {
-            let source=[1,0x23,0x45,0x67,0x89,0xab,0xcd,0xef];
-            m.memory.write_bytes(src,&source).unwrap();
-            for off in [0u64,0x10,0x18,0x20,0x28] {
-                m.memory.write_bytes(dst,&[0x5a;16]).unwrap();
-                let f=m.memory.read_u64(w+off).unwrap();
-                assert_eq!(m.call_guest(f,&[dst,src,meta],&[],64).unwrap().exit_code as u64,dst);
-                assert_eq!(m.memory.read_bytes(dst,size).unwrap(),source[..size]);
-                assert_eq!(m.memory.read_bytes(dst+size as u64,16-size).unwrap(),vec![0x5a;16-size]);
+        let mut m = Machine::new(CpuState::new(0, 0x20ff0), mem, StubRegistry::new(), vec![]);
+        let src = 0x10020u64;
+        let dst = 0x10100u64;
+        for (name, size, meta, w) in tables {
+            let source = [1, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
+            m.memory.write_bytes(src, &source).unwrap();
+            for off in [0u64, 0x10, 0x18, 0x20, 0x28] {
+                m.memory.write_bytes(dst, &[0x5a; 16]).unwrap();
+                let f = m.memory.read_u64(w + off).unwrap();
+                assert_eq!(
+                    m.call_guest(f, &[dst, src, meta], &[], 64)
+                        .unwrap()
+                        .exit_code as u64,
+                    dst
+                );
+                assert_eq!(m.memory.read_bytes(dst, size).unwrap(), source[..size]);
+                assert_eq!(
+                    m.memory.read_bytes(dst + size as u64, 16 - size).unwrap(),
+                    vec![0x5a; 16 - size]
+                );
             }
-            let destroy=m.memory.read_u64(w+8).unwrap();
-            m.call_guest(destroy,&[dst,meta],&[],64).unwrap();
-            assert_eq!(m.memory.read_bytes(dst,size).unwrap(),source[..size]);
-            let get=m.memory.read_u64(w+0x30).unwrap();
-            let set=m.memory.read_u64(w+0x38).unwrap();
-            let is_bool=name=="_$sSbN";
-            m.call_guest(set,&[dst,0,1,meta],&[],64).unwrap();
-            assert_eq!(m.call_guest(get,&[dst,1,meta],&[],64).unwrap().exit_code,0);
-            assert_eq!(m.memory.read_bytes(dst,size).unwrap(),source[..size]);
-            m.call_guest(set,&[dst,1,1,meta],&[],64).unwrap();
-            assert_eq!(m.call_guest(get,&[dst,1,meta],&[],64).unwrap().exit_code,1);
+            let destroy = m.memory.read_u64(w + 8).unwrap();
+            m.call_guest(destroy, &[dst, meta], &[], 64).unwrap();
+            assert_eq!(m.memory.read_bytes(dst, size).unwrap(), source[..size]);
+            let get = m.memory.read_u64(w + 0x30).unwrap();
+            let set = m.memory.read_u64(w + 0x38).unwrap();
+            let is_bool = name == "_$sSbN";
+            m.call_guest(set, &[dst, 0, 1, meta], &[], 64).unwrap();
+            assert_eq!(
+                m.call_guest(get, &[dst, 1, meta], &[], 64)
+                    .unwrap()
+                    .exit_code,
+                0
+            );
+            assert_eq!(m.memory.read_bytes(dst, size).unwrap(), source[..size]);
+            m.call_guest(set, &[dst, 1, 1, meta], &[], 64).unwrap();
+            assert_eq!(
+                m.call_guest(get, &[dst, 1, meta], &[], 64)
+                    .unwrap()
+                    .exit_code,
+                1
+            );
             if is_bool {
-                assert_eq!(m.memory.read_bytes(dst,1).unwrap(),vec![2]);
-                assert_eq!(m.memory.read_bytes(dst+1,1).unwrap(),vec![0x5a]);
-                m.call_guest(set,&[dst,254,254,meta],&[],64).unwrap();
-                assert_eq!(m.memory.read_bytes(dst,1).unwrap(),vec![255]);
-                assert_eq!(m.call_guest(get,&[dst,254,meta],&[],64).unwrap().exit_code,254);
+                assert_eq!(m.memory.read_bytes(dst, 1).unwrap(), vec![2]);
+                assert_eq!(m.memory.read_bytes(dst + 1, 1).unwrap(), vec![0x5a]);
+                m.call_guest(set, &[dst, 254, 254, meta], &[], 64).unwrap();
+                assert_eq!(m.memory.read_bytes(dst, 1).unwrap(), vec![255]);
+                assert_eq!(
+                    m.call_guest(get, &[dst, 254, meta], &[], 64)
+                        .unwrap()
+                        .exit_code,
+                    254
+                );
             } else {
-                assert_eq!(m.memory.read_bytes(dst,size).unwrap(),vec![0;size]);
-                assert_eq!(m.memory.read_bytes(dst+size as u64,1).unwrap(),vec![1]);
-                m.call_guest(set,&[dst,255,255,meta],&[],64).unwrap();
-                assert_eq!(m.call_guest(get,&[dst,255,meta],&[],64).unwrap().exit_code,255);
-                assert_eq!(m.memory.read_bytes(dst,1).unwrap(),vec![254]);
+                assert_eq!(m.memory.read_bytes(dst, size).unwrap(), vec![0; size]);
+                assert_eq!(m.memory.read_bytes(dst + size as u64, 1).unwrap(), vec![1]);
+                m.call_guest(set, &[dst, 255, 255, meta], &[], 64).unwrap();
+                assert_eq!(
+                    m.call_guest(get, &[dst, 255, meta], &[], 64)
+                        .unwrap()
+                        .exit_code,
+                    255
+                );
+                assert_eq!(m.memory.read_bytes(dst, 1).unwrap(), vec![254]);
             }
         }
     }

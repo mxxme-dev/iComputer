@@ -1,8 +1,5 @@
 //! Backing layer class selection and geometry only. This does not create GPU drawables.
-use super::{
-    resolve_class_name_from_value,
-    FrameworkState, GuestMemory, ObjcRuntime, StubOutcome,
-};
+use super::{resolve_class_name_from_value, FrameworkState, GuestMemory, ObjcRuntime, StubOutcome};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use wineglass_runtime::stubs::{GuestCallback, GuestCallbackResult, StubArgs};

@@ -113,22 +113,31 @@ fn shape(mem: &GuestMemory, descriptor: u64, imports: &HashMap<u64, String>) -> 
             || data & 7 != 1
             || mem.read_u32(parent).ok()? != 0x42
             || mem.read_u32(module).ok()? != 0
-            || mem.read_cstring(relative(mem, module + 8)?, 128).ok()?.as_str() != "IronSource"
-            || mem.read_cstring(relative(mem, descriptor + 8)?, 128).ok()?.as_str() != "SDKPrivateSwiftLogger"
+            || mem
+                .read_cstring(relative(mem, module + 8)?, 128)
+                .ok()?
+                .as_str()
+                != "IronSource"
+            || mem
+                .read_cstring(relative(mem, descriptor + 8)?, 128)
+                .ok()?
+                .as_str()
+                != "SDKPrivateSwiftLogger"
             || mem.read_u32(rodata).ok()? != 0x80
             || !matches!(mem.read_u32(rodata + 8).ok()?, 16 | 24)
         {
             return None;
         }
-        let ro_name = mem.read_cstring(mem.read_u64(rodata + 24).ok()?, 128).ok()?;
-        let private_hash = ro_name.strip_prefix("_TtC10IronSourceP33_")?
+        let ro_name = mem
+            .read_cstring(mem.read_u64(rodata + 24).ok()?, 128)
+            .ok()?;
+        let private_hash = ro_name
+            .strip_prefix("_TtC10IronSourceP33_")?
             .strip_suffix("21SDKPrivateSwiftLogger")?;
         if private_hash.len() != 32 || !private_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-    } else if imports.get(&super_ptr)?.trim_start_matches('_') != NATIVE_ROOT
-        || data & 7 != 2
-    {
+    } else if imports.get(&super_ptr)?.trim_start_matches('_') != NATIVE_ROOT || data & 7 != 2 {
         return None;
     }
     let ivars = mem.read_u64(rodata + 48).ok()?;
@@ -150,7 +159,13 @@ fn shape(mem: &GuestMemory, descriptor: u64, imports: &HashMap<u64, String>) -> 
         let entry = ivars + 8;
         let name = mem.read_u64(entry + 8).ok()?;
         if mem.read_cstring(name, 128).ok()?.as_str() != "logger"
-            || !matches!((mem.read_u32(entry + 24).ok()?, mem.read_u32(entry + 28).ok()?), (0, 0) | (3, 8))
+            || !matches!(
+                (
+                    mem.read_u32(entry + 24).ok()?,
+                    mem.read_u32(entry + 28).ok()?
+                ),
+                (0, 0) | (3, 8)
+            )
         {
             return None;
         }
@@ -352,28 +367,35 @@ fn finished(mem: &GuestMemory, s: Shape) -> bool {
 // values from the guest object or arbitrary guest strings. This makes a new
 // layout rejection diagnosable without another full startup trace.
 fn diagnose_private_logger_shape(mem: &GuestMemory, desc: u64) {
-    let Some(name) = relative(mem, desc.saturating_add(8)) else { return };
+    let Some(name) = relative(mem, desc.saturating_add(8)) else {
+        return;
+    };
     if mem.read_cstring(name, 128).ok().as_deref() != Some("SDKPrivateSwiftLogger") {
         return;
     }
-    let fields = [0u64, 20, 24, 28, 32, 36, 40, 56, 60].map(|off|
-        desc.checked_add(off).and_then(|p| mem.read_u32(p).ok()));
+    let fields = [0u64, 20, 24, 28, 32, 36, 40, 56, 60]
+        .map(|off| desc.checked_add(off).and_then(|p| mem.read_u32(p).ok()));
     let parent = relative(mem, desc + 4);
     let module = parent.and_then(|p| relative(mem, p + 4));
-    let module_matches = module.and_then(|p| relative(mem, p + 8))
-        .and_then(|p| mem.read_cstring(p, 128).ok()).as_deref() == Some("IronSource");
+    let module_matches = module
+        .and_then(|p| relative(mem, p + 8))
+        .and_then(|p| mem.read_cstring(p, 128).ok())
+        .as_deref()
+        == Some("IronSource");
     let metadata = relative(mem, desc + 48);
     let super_ptr = metadata.and_then(|p| mem.read_u64(p + 8).ok());
     let data = metadata.and_then(|p| mem.read_u64(p + 32).ok());
-    let meta_fields = [40u64, 44, 48, 56, 60].map(|off|
-        metadata.and_then(|p| mem.read_u32(p + off).ok()));
+    let meta_fields =
+        [40u64, 44, 48, 56, 60].map(|off| metadata.and_then(|p| mem.read_u32(p + off).ok()));
     let ro = data.map(|p| p & !7);
     let ro_fields = [0u64, 4, 8].map(|off| ro.and_then(|p| mem.read_u32(p + off).ok()));
     let ivars = ro.and_then(|p| mem.read_u64(p + 48).ok());
-    let ivar_fields = [0u64, 4, 32, 36].map(|off|
-        ivars.and_then(|p| mem.read_u32(p + off).ok()));
-    let ivar_name_matches = ivars.and_then(|p| mem.read_u64(p + 16).ok())
-        .and_then(|p| mem.read_cstring(p, 128).ok()).as_deref() == Some("logger");
+    let ivar_fields = [0u64, 4, 32, 36].map(|off| ivars.and_then(|p| mem.read_u32(p + off).ok()));
+    let ivar_name_matches = ivars
+        .and_then(|p| mem.read_u64(p + 16).ok())
+        .and_then(|p| mem.read_cstring(p, 128).ok())
+        .as_deref()
+        == Some("logger");
     eprintln!("[Swift] private Logger class shape rejected: descriptor_fields={fields:?} parent_flag={:?} module_matches={module_matches} super={super_ptr:?} data_tag={:?} metadata_fields={meta_fields:?} ro_fields={ro_fields:?} ivar_fields={ivar_fields:?} ivar_name_matches={ivar_name_matches}", parent.and_then(|p| mem.read_u32(p).ok()), data.map(|p|p&7));
 }
 
@@ -582,25 +604,45 @@ mod tests {
         let mut m = GuestMemory::new();
         m.map_region(0x10000, 0x4000);
         let (desc, cache, meta, completion, ro, ivars, global, types, layout) = (
-            0x10100u64, 0x10200u64, 0x10300u64, 0x10400u64, 0x10500u64,
-            0x10600u64, 0x10700u64, 0x10800u64, 0x10900u64,
+            0x10100u64, 0x10200u64, 0x10300u64, 0x10400u64, 0x10500u64, 0x10600u64, 0x10700u64,
+            0x10800u64, 0x10900u64,
         );
         let (parent, module, module_name, desc_name, ro_name, field_name) = (
             0x10a00u64, 0x10a20u64, 0x10b00u64, 0x10b40u64, 0x10b80u64, 0x10c00u64,
         );
-        for (off, val) in [(0, DESCRIPTOR_FLAGS), (24, 3), (28, 13), (32, 3),
-            (36, 1), (40, 10), (56, 11), (60, 2)] {
+        for (off, val) in [
+            (0, DESCRIPTOR_FLAGS),
+            (24, 3),
+            (28, 13),
+            (32, 3),
+            (36, 1),
+            (40, 10),
+            (56, 11),
+            (60, 2),
+        ] {
             m.write_u32(desc + off, val).unwrap();
         }
-        for (field, target) in [(desc + 4, parent), (desc + 8, desc_name),
-            (desc + 44, cache), (desc + 48, meta), (desc + 52, completion),
-            (parent + 4, module), (module + 8, module_name)] {
-            m.write_u32(field, (target as i64 - field as i64) as u32).unwrap();
+        for (field, target) in [
+            (desc + 4, parent),
+            (desc + 8, desc_name),
+            (desc + 44, cache),
+            (desc + 48, meta),
+            (desc + 52, completion),
+            (parent + 4, module),
+            (module + 8, module_name),
+        ] {
+            m.write_u32(field, (target as i64 - field as i64) as u32)
+                .unwrap();
         }
         m.write_u32(parent, 0x42).unwrap();
         m.write_bytes(module_name, b"IronSource\0").unwrap();
-        m.write_bytes(desc_name, b"SDKPrivateSwiftLogger\0").unwrap();
-        m.write_bytes(ro_name, b"_TtC10IronSourceP33_0123456789ABCDEF0123456789ABCDEF21SDKPrivateSwiftLogger\0").unwrap();
+        m.write_bytes(desc_name, b"SDKPrivateSwiftLogger\0")
+            .unwrap();
+        m.write_bytes(
+            ro_name,
+            b"_TtC10IronSourceP33_0123456789ABCDEF0123456789ABCDEF21SDKPrivateSwiftLogger\0",
+        )
+        .unwrap();
         m.write_bytes(field_name, b"logger\0").unwrap();
         m.write_u64(meta + 32, ro | 1).unwrap();
         m.write_u32(meta + 40, 2).unwrap();
@@ -633,17 +675,50 @@ mod tests {
         assert_eq!(m.read_u64(global).unwrap(), 0);
         let mut registry = StubRegistry::with_builtins();
         let Some(StubOutcome::GuestCallback(callback)) = registry.dispatch(
-            "_swift_getSingletonMetadata", [0, desc, 0, 0, 0, 0, 0, 0],
-            0, 0, 0, &mut m,
-        ) else { panic!("expected native completion callback") };
+            "_swift_getSingletonMetadata",
+            [0, desc, 0, 0, 0, 0, 0, 0],
+            0,
+            0,
+            0,
+            &mut m,
+        ) else {
+            panic!("expected native completion callback")
+        };
         assert_eq!(callback.addr, completion);
         assert_eq!(callback.args[0], meta);
-        assert_eq!(registry.dispatch("_swift_initClassMetadata2",
-            [meta, CLASS_LAYOUT_STATIC_VTABLE, 1, types, meta + 80, 0, 0, 0],
-            0, 0, 0, &mut m), Some(StubOutcome::Return2(0, 0)));
-        assert_eq!((callback.resume)(super::super::GuestCallbackReturn{x:[0;8],fp:[0;8]}, &mut m),
-            GuestCallbackResult::Return2(meta, 0));
-        for scratch in callback.scratch { m.release_scratch(scratch); }
+        assert_eq!(
+            registry.dispatch(
+                "_swift_initClassMetadata2",
+                [
+                    meta,
+                    CLASS_LAYOUT_STATIC_VTABLE,
+                    1,
+                    types,
+                    meta + 80,
+                    0,
+                    0,
+                    0
+                ],
+                0,
+                0,
+                0,
+                &mut m
+            ),
+            Some(StubOutcome::Return2(0, 0))
+        );
+        assert_eq!(
+            (callback.resume)(
+                super::super::GuestCallbackReturn {
+                    x: [0; 8],
+                    fp: [0; 8]
+                },
+                &mut m
+            ),
+            GuestCallbackResult::Return2(meta, 0)
+        );
+        for scratch in callback.scratch {
+            m.release_scratch(scratch);
+        }
         assert_eq!(m.read_u64(global).unwrap(), 16);
         assert_eq!(m.read_u64(meta + 80).unwrap(), 16);
         assert_eq!(m.read_u32(meta + 48).unwrap(), 24);
@@ -654,8 +729,17 @@ mod tests {
         assert_eq!(m.read_u32(actual_ivars + 32).unwrap(), 3);
         assert_eq!(m.read_u32(actual_ivars + 36).unwrap(), 8);
         assert!(finished(&m, shape(&m, desc, &imports).unwrap()));
-        assert_eq!(registry.dispatch("_swift_getSingletonMetadata", [0, desc, 0, 0, 0, 0, 0, 0],
-            0, 0, 0, &mut m), Some(StubOutcome::Return2(meta, 0)));
+        assert_eq!(
+            registry.dispatch(
+                "_swift_getSingletonMetadata",
+                [0, desc, 0, 0, 0, 0, 0, 0],
+                0,
+                0,
+                0,
+                &mut m
+            ),
+            Some(StubOutcome::Return2(meta, 0))
+        );
         m.write_u32(layout + 16, 7).unwrap();
         assert!(class_fields(&m, s, types).is_none());
         m.write_bytes(field_name, b"other!\0").unwrap();

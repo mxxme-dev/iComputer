@@ -176,8 +176,12 @@ impl Uniforms {
 
     /// Map the captured TMP varyings to independent raster lanes.
     pub(super) fn shade_raster_vertex(
-        &self, p: [f32; 4], normal: [f32; 3], color: [f32; 4],
-        uv: [f32; 2], style: [f32; 2],
+        &self,
+        p: [f32; 4],
+        normal: [f32; 3],
+        color: [f32; 4],
+        uv: [f32; 2],
+        style: [f32; 2],
     ) -> Option<crate::metal::ui_shader::Vertex> {
         if self.variant == Variant::FaceOutline {
             return self.shade_face_vertex(p, normal, color, uv, style);
@@ -185,32 +189,65 @@ impl Uniforms {
         let o = self.shade(p, normal, color, uv, style);
         let underlay = o.underlay?;
         let v = crate::metal::ui_shader::Vertex {
-            pos: o.position, color: o.color0,
+            pos: o.position,
+            color: o.color0,
             uv: [o.texcoord0[0], o.texcoord0[1]],
             uv2: [underlay.texcoord3[0], underlay.texcoord3[1]],
-            field: o.texcoord1, mask: o.texcoord2, extra: underlay.texcoord3[2],
-            aux: [o.color1[0], o.color1[1], o.color1[2], o.color1[3],
-                  underlay.texcoord4[0], underlay.texcoord4[1]],
+            field: o.texcoord1,
+            mask: o.texcoord2,
+            extra: underlay.texcoord3[2],
+            aux: [
+                o.color1[0],
+                o.color1[1],
+                o.color1[2],
+                o.color1[3],
+                underlay.texcoord4[0],
+                underlay.texcoord4[1],
+            ],
         };
-        v.pos.iter().chain(&v.color).chain(&v.uv).chain(&v.uv2)
-            .chain(&v.field).chain(&v.mask).chain(&v.aux).chain(std::iter::once(&v.extra))
-            .all(|x| x.is_finite()).then_some(v)
+        v.pos
+            .iter()
+            .chain(&v.color)
+            .chain(&v.uv)
+            .chain(&v.uv2)
+            .chain(&v.field)
+            .chain(&v.mask)
+            .chain(&v.aux)
+            .chain(std::iter::once(&v.extra))
+            .all(|x| x.is_finite())
+            .then_some(v)
     }
 
     pub(super) fn shade_face_vertex(
-        &self, p: [f32; 4], normal: [f32; 3], color: [f32; 4],
-        uv: [f32; 2], style: [f32; 2],
+        &self,
+        p: [f32; 4],
+        normal: [f32; 3],
+        color: [f32; 4],
+        uv: [f32; 2],
+        style: [f32; 2],
     ) -> Option<crate::metal::ui_shader::Vertex> {
-        if self.variant != Variant::FaceOutline { return None; }
+        if self.variant != Variant::FaceOutline {
+            return None;
+        }
         let o = self.shade(p, normal, color, uv, style);
         let v = crate::metal::ui_shader::Vertex {
-            pos: o.position, color: o.color0,
-            uv: [o.texcoord0[0], o.texcoord0[1]], uv2: [0.; 2],
+            pos: o.position,
+            color: o.color0,
+            uv: [o.texcoord0[0], o.texcoord0[1]],
+            uv2: [0.; 2],
             aux: [0.; 6],
-            field: o.texcoord1, mask: o.texcoord2, extra: 0.,
+            field: o.texcoord1,
+            mask: o.texcoord2,
+            extra: 0.,
         };
-        v.pos.iter().chain(&v.color).chain(&v.uv).chain(&v.field).chain(&v.mask)
-            .all(|x| x.is_finite()).then_some(v)
+        v.pos
+            .iter()
+            .chain(&v.color)
+            .chain(&v.uv)
+            .chain(&v.field)
+            .chain(&v.mask)
+            .all(|x| x.is_finite())
+            .then_some(v)
     }
 
     pub(super) fn shade(
@@ -382,7 +419,11 @@ pub(super) fn classify_fragment(source: &str) -> Option<Fragment> {
         (2679, 0x9c2d16f478765716d6ab805f294bd59d) => (true, true, true),
         _ => return None,
     };
-    Some(Fragment { underlay, mask, cutout })
+    Some(Fragment {
+        underlay,
+        mask,
+        cutout,
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -407,23 +448,37 @@ impl Fragment {
 
     /// Reuse existing four-lane fragment uniforms for the face-only route.
     pub(super) fn face_clip(self, buf: &[u8]) -> Option<[f32; 4]> {
-        if self.underlay { return None; }
+        if self.underlay {
+            return None;
+        }
         Some(self.read(buf)?.clip.unwrap_or([0.; 4]))
     }
 
     /// The existing raster's packed lanes represent these face-only varyings
     /// exactly; the underlay stage must instead use a wider separate path.
     pub(in crate::metal) fn shade_face_packed(
-        self, color: [f32; 4], field: [f32; 4], mask: [f32; 4],
-        clip: [f32; 4], sampled_alpha: f32,
+        self,
+        color: [f32; 4],
+        field: [f32; 4],
+        mask: [f32; 4],
+        clip: [f32; 4],
+        sampled_alpha: f32,
     ) -> Option<[f32; 4]> {
-        if self.underlay { return None; }
+        if self.underlay {
+            return None;
+        }
         let input = Output {
-            position: [0.; 4], color0: color, color1: [0.; 4],
-            texcoord0: [0.; 4], texcoord1: field, texcoord2: mask, underlay: None,
+            position: [0.; 4],
+            color0: color,
+            color1: [0.; 4],
+            texcoord0: [0.; 4],
+            texcoord1: field,
+            texcoord2: mask,
+            underlay: None,
         };
         let uniforms = FragmentUniforms {
-            clip: self.mask.then_some(clip), underlay_color: None,
+            clip: self.mask.then_some(clip),
+            underlay_color: None,
         };
         self.shade(&input, &uniforms, sampled_alpha, None)
     }
@@ -432,19 +487,34 @@ impl Fragment {
     /// existing fragment uniform slots without changing other shaders.
     pub(super) fn raster_uniforms(self, buf: &[u8]) -> Option<([f32; 4], [f32; 4])> {
         let u = self.read(buf)?;
-        Some((u.underlay_color.unwrap_or([0.; 4]), u.clip.unwrap_or([0.; 4])))
+        Some((
+            u.underlay_color.unwrap_or([0.; 4]),
+            u.clip.unwrap_or([0.; 4]),
+        ))
     }
 
     pub(in crate::metal) fn shade_underlay_packed(
-        self, color: [f32; 4], field: [f32; 4], mask: [f32; 4],
-        aux: [f32; 6], vertex_alpha: f32, clip: [f32; 4], under_color: [f32; 4],
-        sampled_alpha: f32, sampled_underlay_alpha: f32,
+        self,
+        color: [f32; 4],
+        field: [f32; 4],
+        mask: [f32; 4],
+        aux: [f32; 6],
+        vertex_alpha: f32,
+        clip: [f32; 4],
+        under_color: [f32; 4],
+        sampled_alpha: f32,
+        sampled_underlay_alpha: f32,
     ) -> Option<[f32; 4]> {
-        if !self.underlay { return None; }
+        if !self.underlay {
+            return None;
+        }
         let input = Output {
-            position: [0.; 4], color0: color,
+            position: [0.; 4],
+            color0: color,
             color1: aux[..4].try_into().unwrap(),
-            texcoord0: [0.; 4], texcoord1: field, texcoord2: mask,
+            texcoord0: [0.; 4],
+            texcoord1: field,
+            texcoord2: mask,
             underlay: Some(UnderlayOutput {
                 // Both UVs were sampled by the raster; only vertex alpha is
                 // consumed after sampling. Never substitute one UV for another.
@@ -453,17 +523,33 @@ impl Fragment {
             }),
         };
         let uniforms = FragmentUniforms {
-            clip: self.mask.then_some(clip), underlay_color: Some(under_color),
+            clip: self.mask.then_some(clip),
+            underlay_color: Some(under_color),
         };
-        self.shade(&input, &uniforms, sampled_alpha, Some(sampled_underlay_alpha))
+        self.shade(
+            &input,
+            &uniforms,
+            sampled_alpha,
+            Some(sampled_underlay_alpha),
+        )
     }
 
     /// The no-mask/no-underlay fragment has no constant buffer at all.
     pub(super) fn read(self, buf: &[u8]) -> Option<FragmentUniforms> {
-        if buf.len() < self.buffer_size() { return None; }
+        if buf.len() < self.buffer_size() {
+            return None;
+        }
         Some(FragmentUniforms {
-            clip: if self.mask { Some(floats(buf, if self.underlay { 16 } else { 0 })?) } else { None },
-            underlay_color: if self.underlay { Some(half4(buf, 0)?) } else { None },
+            clip: if self.mask {
+                Some(floats(buf, if self.underlay { 16 } else { 0 })?)
+            } else {
+                None
+            },
+            underlay_color: if self.underlay {
+                Some(half4(buf, 0)?)
+            } else {
+                None
+            },
         })
     }
 
@@ -488,10 +574,14 @@ impl Fragment {
             let a = ((-rect[0] + rect[2] - t2[0].abs()) * t2[2]).clamp(0., 1.);
             let b = ((-rect[1] + rect[3] - t2[1].abs()) * t2[3]).clamp(0., 1.);
             half(b * a)
-        } else { 1. };
+        } else {
+            1.
+        };
 
         if !self.underlay {
-            if input.underlay.is_some() { return None; }
+            if input.underlay.is_some() {
+                return None;
+            }
             let coverage = half(main.mul_add(t1[0], -t1[3])).clamp(0., 1.);
             let mut out = color0.map(|x| half(coverage * x));
             if self.cutout {
@@ -500,9 +590,13 @@ impl Fragment {
                 } else {
                     half(color0[3].mul_add(coverage, half(THRESHOLD)))
                 };
-                if test < 0. { return None; }
+                if test < 0. {
+                    return None;
+                }
             }
-            if self.mask { out = out.map(|x| half(mask_factor * x)); }
+            if self.mask {
+                out = out.map(|x| half(mask_factor * x));
+            }
             return Some(out);
         }
 
@@ -521,12 +615,13 @@ impl Fragment {
         // z is the face/outline boundary and y the outside edge.
         let face_mix = half(main.mul_add(t1[0], -t1[2])).clamp(0., 1.);
         let fill = half(main.mul_add(t1[0], -t1[1])).clamp(0., 1.);
-        let face_outline: [f32; 4] = std::array::from_fn(|i|
-            half(face_mix.mul_add(half(color0[i] - color1[i]), color1[i])));
+        let face_outline: [f32; 4] =
+            std::array::from_fn(|i| half(face_mix.mul_add(half(color0[i] - color1[i]), color1[i])));
         let main_color = face_outline.map(|x| half(fill * x));
         let remaining = half((-face_outline[3]).mul_add(fill, 1.));
-        let mut out: [f32; 4] = std::array::from_fn(|i|
-            (under_coverage * premul_under[i]).mul_add(remaining, main_color[i]));
+        let mut out: [f32; 4] = std::array::from_fn(|i| {
+            (under_coverage * premul_under[i]).mul_add(remaining, main_color[i])
+        });
         if self.mask {
             out = out.map(|x| half(x * mask_factor));
         }
@@ -643,24 +738,47 @@ mod tests {
     #[test]
     fn face_fragment_uses_real_distance_and_optional_clip() {
         let v = fragment_input(false);
-        let plain = Fragment { underlay: false, mask: false, cutout: false };
+        let plain = Fragment {
+            underlay: false,
+            mask: false,
+            cutout: false,
+        };
         let empty = plain.read(&[]).unwrap();
-        assert_eq!(plain.shade(&v, &empty, 0.5, None), Some([0.25, 0., 0., 0.25]));
-        assert!(Fragment { cutout: true, ..plain }.shade(&v, &empty, 0., None).is_none());
-        let clipped = Fragment { mask: true, ..plain };
+        assert_eq!(
+            plain.shade(&v, &empty, 0.5, None),
+            Some([0.25, 0., 0., 0.25])
+        );
+        assert!(Fragment {
+            cutout: true,
+            ..plain
+        }
+        .shade(&v, &empty, 0., None)
+        .is_none());
+        let clipped = Fragment {
+            mask: true,
+            ..plain
+        };
         let mut b = [0; 16];
         put(&mut b, 0, &[0., 0., 2., 1.]);
-        assert_eq!(clipped.shade(&v, &clipped.read(&b).unwrap(), 0.5, None),
-            Some([0.0625, 0., 0., 0.0625]));
+        assert_eq!(
+            clipped.shade(&v, &clipped.read(&b).unwrap(), 0.5, None),
+            Some([0.0625, 0., 0., 0.0625])
+        );
         assert!(plain.compatible(Variant::FaceOutline));
         assert!(!plain.compatible(Variant::Underlay));
-        assert!(plain.shade(&fragment_input(true), &empty, 0.5, None).is_none());
+        assert!(plain
+            .shade(&fragment_input(true), &empty, 0.5, None)
+            .is_none());
     }
 
     #[test]
     fn underlay_fragment_samples_twice_and_composites_before_vertex_alpha() {
         let v = fragment_input(true);
-        let plain = Fragment { underlay: true, mask: false, cutout: false };
+        let plain = Fragment {
+            underlay: true,
+            mask: false,
+            cutout: false,
+        };
         let mut b = [0; 32];
         for (i, bits) in [0x0000u16, 0x0000, 0x3c00, 0x3c00].into_iter().enumerate() {
             b[i * 2..i * 2 + 2].copy_from_slice(&bits.to_le_bytes());
@@ -668,59 +786,103 @@ mod tests {
         // Main alpha .5 -> full green outline, remaining .5. Underlay
         // alpha .5 -> coverage .5 blue, composited .25 then vertex alpha .5.
         let u = plain.read(&b[..8]).unwrap();
-        assert_eq!(plain.shade(&v, &u, 0.5, Some(0.5)), Some([0., 0.25, 0.125, 0.375]));
+        assert_eq!(
+            plain.shade(&v, &u, 0.5, Some(0.5)),
+            Some([0., 0.25, 0.125, 0.375])
+        );
         assert!(plain.shade(&v, &u, 0.5, None).is_none());
-        assert!(plain.shade(&fragment_input(false), &u, 0.5, Some(0.5)).is_none());
+        assert!(plain
+            .shade(&fragment_input(false), &u, 0.5, Some(0.5))
+            .is_none());
         assert!(plain.compatible(Variant::Underlay));
         assert!(!plain.compatible(Variant::FaceOutline));
-        let clipped = Fragment { mask: true, ..plain };
+        let clipped = Fragment {
+            mask: true,
+            ..plain
+        };
         put(&mut b, 16, &[0., 0., 2., 1.]);
         assert!(clipped.read(&b[..31]).is_none());
-        assert_eq!(clipped.shade(&v, &clipped.read(&b).unwrap(), 0.5, Some(0.5)),
-            Some([0., 0.0625, 0.03125, 0.09375]));
-        assert!(Fragment { cutout: true, ..plain }.shade(&v, &u, 0., Some(0.)).is_none());
+        assert_eq!(
+            clipped.shade(&v, &clipped.read(&b).unwrap(), 0.5, Some(0.5)),
+            Some([0., 0.0625, 0.03125, 0.09375])
+        );
+        assert!(Fragment {
+            cutout: true,
+            ..plain
+        }
+        .shade(&v, &u, 0., Some(0.))
+        .is_none());
     }
 
     #[test]
     fn face_raster_packing_matches_full_varyings_without_underlay_aliasing() {
         let b = uniform_data(Variant::FaceOutline);
         let u = Uniforms::read(Variant::FaceOutline, &b).unwrap();
-        let args = ([1., 2., 3., 1.], [0., 0., 1.], [0.5; 4], [0.25, 0.5], [0., 1.]);
-        let v = u.shade_face_vertex(args.0,args.1,args.2,args.3,args.4).unwrap();
-        let full = u.shade(args.0,args.1,args.2,args.3,args.4);
+        let args = (
+            [1., 2., 3., 1.],
+            [0., 0., 1.],
+            [0.5; 4],
+            [0.25, 0.5],
+            [0., 1.],
+        );
+        let v = u
+            .shade_face_vertex(args.0, args.1, args.2, args.3, args.4)
+            .unwrap();
+        let full = u.shade(args.0, args.1, args.2, args.3, args.4);
         assert_eq!(v.field, full.texcoord1);
         assert_eq!(v.mask, full.texcoord2);
-        let f = Fragment { underlay: false, mask: true, cutout: false };
-        let mut b = [0;16];
-        put(&mut b, 0, &[-10.,-10.,10.,10.]);
+        let f = Fragment {
+            underlay: false,
+            mask: true,
+            cutout: false,
+        };
+        let mut b = [0; 16];
+        put(&mut b, 0, &[-10., -10., 10., 10.]);
         let clip = f.face_clip(&b).unwrap();
         let a = f.shade(&full, &f.read(&b).unwrap(), 0.8, None);
         let p = f.shade_face_packed(v.color, v.field, v.mask, clip, 0.8);
         assert_eq!(a, p);
         let u = Uniforms::read(Variant::Underlay, &uniform_data(Variant::Underlay)).unwrap();
-        assert!(u.shade_face_vertex(args.0,args.1,args.2,args.3,args.4).is_none());
+        assert!(u
+            .shade_face_vertex(args.0, args.1, args.2, args.3, args.4)
+            .is_none());
     }
 
     #[test]
     fn underlay_raster_packing_matches_full_fragment_and_both_uvs() {
         let b = uniform_data(Variant::Underlay);
         let u = Uniforms::read(Variant::Underlay, &b).unwrap();
-        let args = ([1., 2., 3., 1.], [0., 0., 1.], [0.5; 4], [0.25, 0.5], [0., 1.]);
-        let v = u.shade_raster_vertex(args.0,args.1,args.2,args.3,args.4).unwrap();
-        let full = u.shade(args.0,args.1,args.2,args.3,args.4);
+        let args = (
+            [1., 2., 3., 1.],
+            [0., 0., 1.],
+            [0.5; 4],
+            [0.25, 0.5],
+            [0., 1.],
+        );
+        let v = u
+            .shade_raster_vertex(args.0, args.1, args.2, args.3, args.4)
+            .unwrap();
+        let full = u.shade(args.0, args.1, args.2, args.3, args.4);
         let uv3 = full.underlay.unwrap().texcoord3;
-        assert_eq!(v.uv2,[uv3[0],uv3[1]]);
-        assert_eq!(v.extra,uv3[2]);
+        assert_eq!(v.uv2, [uv3[0], uv3[1]]);
+        assert_eq!(v.extra, uv3[2]);
         assert_eq!(&v.aux[..4], &full.color1);
         assert_eq!(&v.aux[4..], &full.underlay.unwrap().texcoord4);
-        let f = Fragment { underlay: true, mask: true, cutout: false };
-        let mut b = [0;32];
-        for i in 0..4 { b[i*2..i*2+2].copy_from_slice(&0x3800u16.to_le_bytes()); }
-        put(&mut b,16,&[-10.,-10.,10.,10.]);
-        let (under,clip) = f.raster_uniforms(&b).unwrap();
-        let a = f.shade(&full,&f.read(&b).unwrap(),0.55,Some(0.7));
-        let p = f.shade_underlay_packed(v.color,v.field,v.mask,v.aux,v.extra,clip,under,0.55,0.7);
-        assert_eq!(a,p);
+        let f = Fragment {
+            underlay: true,
+            mask: true,
+            cutout: false,
+        };
+        let mut b = [0; 32];
+        for i in 0..4 {
+            b[i * 2..i * 2 + 2].copy_from_slice(&0x3800u16.to_le_bytes());
+        }
+        put(&mut b, 16, &[-10., -10., 10., 10.]);
+        let (under, clip) = f.raster_uniforms(&b).unwrap();
+        let a = f.shade(&full, &f.read(&b).unwrap(), 0.55, Some(0.7));
+        let p = f.shade_underlay_packed(
+            v.color, v.field, v.mask, v.aux, v.extra, clip, under, 0.55, 0.7,
+        );
+        assert_eq!(a, p);
     }
-
 }

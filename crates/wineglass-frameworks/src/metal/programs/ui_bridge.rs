@@ -2,8 +2,8 @@
 //! Inline bytes are captured at encoding; buffer contents and texture planes are
 //! read at execution, after prior blits in the same command buffer.
 use super::{
-    bitmap, canvas_merged, diffuse_2d, mesh, particles, sdf, sdf_merged, shadow, simple_lit, world_graph,
-    ColorState, Stage,
+    bitmap, canvas_merged, diffuse_2d, mesh, particles, sdf, sdf_merged, shadow, simple_lit,
+    world_graph, ColorState, Stage,
 };
 use crate::metal::ui_probe::execute::{Detail, Trace};
 use crate::metal::{
@@ -385,7 +385,7 @@ impl Draw {
             Bitmap(bitmap::Transform),
             Sdf(sdf::Transform),
             Distance(sdf::DistanceTransform),
-    MergedSdf(sdf_merged::Uniforms),
+            MergedSdf(sdf_merged::Uniforms),
             Underlay(sdf::UnderlayTransform),
             TextCore(sdf::TextCoreTransform),
             Canvas(sh::VertexUniforms),
@@ -649,16 +649,25 @@ impl Draw {
                 )
             }
             geo::FragmentOp::MergedSdf(f) => {
-                let variant = if f.underlay { sdf_merged::Variant::Underlay }
-                    else { sdf_merged::Variant::FaceOutline };
+                let variant = if f.underlay {
+                    sdf_merged::Variant::Underlay
+                } else {
+                    sdf_merged::Variant::FaceOutline
+                };
                 let v = sdf_merged::Uniforms::read(variant, &vs(0, variant.buffer_size())?)?;
-                let (add,clip) = if f.buffer_size() != 0 {
+                let (add, clip) = if f.buffer_size() != 0 {
                     f.raster_uniforms(&fr(0, 0, f.buffer_size())?)?
-                } else { f.raster_uniforms(&[])? };
+                } else {
+                    f.raster_uniforms(&[])?
+                };
                 (
                     BoundVertex::MergedSdf(v),
                     sh::FragUniforms {
-                        add, clip, outline: [0.; 4], lighting: None, sdf: None,
+                        add,
+                        clip,
+                        outline: [0.; 4],
+                        lighting: None,
+                        sdf: None,
                     },
                 )
             }
@@ -1134,8 +1143,11 @@ impl Draw {
                             let uv = read(attrs[3])?;
                             let style = read(attrs[4])?;
                             v.shade_raster_vertex(
-                                read(a0)?, [normal[0],normal[1],normal[2]], read(attrs[2])?,
-                                [uv[0],uv[1]], [style[0],style[1]],
+                                read(a0)?,
+                                [normal[0], normal[1], normal[2]],
+                                read(attrs[2])?,
+                                [uv[0], uv[1]],
+                                [style[0], style[1]],
                             )?
                         }
                         BoundVertex::Distance(v) => v.shade(
@@ -1628,7 +1640,10 @@ pub(super) fn send(
             (Stage::WorldGraphVertex | Stage::WorldGraphInstancedVertex(_), _)
             | (_, Stage::WorldGraphColor(_)) => return ret(0),
             (Stage::MergedSdfVertex(variant), Stage::MergedSdfFragment(f))
-                if f.compatible(variant) => geo::FragmentOp::MergedSdf(f),
+                if f.compatible(variant) =>
+            {
+                geo::FragmentOp::MergedSdf(f)
+            }
             (Stage::MergedSdfVertex(_), _) | (_, Stage::MergedSdfFragment(_)) => return ret(0),
             (Stage::TextCoreVertex, Stage::TextCoreFragment) => geo::FragmentOp::TextCore,
             (Stage::TextCoreVertex, _) | (_, Stage::TextCoreFragment) => return ret(0),
@@ -1769,7 +1784,10 @@ pub(super) fn send(
         } else {
             p.ui.props.attributes(
                 prop.vd,
-                if matches!(shader, geo::FragmentOp::Distance(_) | geo::FragmentOp::MergedSdf(_)) {
+                if matches!(
+                    shader,
+                    geo::FragmentOp::Distance(_) | geo::FragmentOp::MergedSdf(_)
+                ) {
                     5
                 } else if shader.two_textures()
                     || shader.world() && !matches!(shader, geo::FragmentOp::WorldSimpleLit(_))

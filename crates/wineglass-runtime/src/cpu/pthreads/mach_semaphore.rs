@@ -130,17 +130,25 @@ impl Machine {
         handle: u64,
     ) -> Result<u64, super::ExecError> {
         let valid = u32::try_from(handle).ok().is_some_and(|name| {
-            self.threads.semaphores.by_name.get(&name).is_some_and(|sem| sem.owners.is_some())
+            self.threads
+                .semaphores
+                .by_name
+                .get(&name)
+                .is_some_and(|sem| sem.owners.is_some())
         });
         if !valid {
-            return Err(super::ExecError::Pthread("invalid Swift Dispatch semaphore"));
+            return Err(super::ExecError::Pthread(
+                "invalid Swift Dispatch semaphore",
+            ));
         }
         if wait {
             // wait() has no deadline and no return value. The ordinary scheduler
             // preserves its parked CPU context and resumes with success.
             let status = self.dispatch_semaphore_call("dispatch_semaphore_wait", handle, u64::MAX);
             if status != 0 {
-                return Err(super::ExecError::Pthread("Swift Dispatch semaphore wait failed"));
+                return Err(super::ExecError::Pthread(
+                    "Swift Dispatch semaphore wait failed",
+                ));
             }
             Ok(0)
         } else {
@@ -377,10 +385,17 @@ mod tests {
         mem.map_region(PC, 0x1000);
         let stubs = StubRegistry::with_builtins();
         let imports = [(WAIT_SWIFT, WAIT), (SIGNAL_SWIFT, SIGNAL)]
-            .into_iter().map(|(name, stub_addr)| {
+            .into_iter()
+            .map(|(name, stub_addr)| {
                 assert!(stubs.has_handler(name));
-                ResolvedImport { name: name.into(), library: None, stub_addr, known: true }
-            }).collect();
+                ResolvedImport {
+                    name: name.into(),
+                    library: None,
+                    stub_addr,
+                    known: true,
+                }
+            })
+            .collect();
         let mut m = Machine::new(CpuState::new(PC, 0), mem, stubs, imports);
         let sem = m.dispatch_semaphore_call("dispatch_semaphore_create", 1, 0);
         let other = m.dispatch_semaphore_call("dispatch_semaphore_create", 0, 0);
@@ -388,29 +403,45 @@ mod tests {
         assert_eq!(call(&mut m, WAIT, [other, 123, 0, 0]), 0);
         assert!(!m.threads.main_waiting());
         // Both actual handles are empty: wait consumed only swiftself's permit.
-        assert_eq!(m.dispatch_semaphore_call("dispatch_semaphore_wait", sem, 0), 1);
-        assert_eq!(m.dispatch_semaphore_call("dispatch_semaphore_wait", other, 0), 1);
+        assert_eq!(
+            m.dispatch_semaphore_call("dispatch_semaphore_wait", sem, 0),
+            1
+        );
+        assert_eq!(
+            m.dispatch_semaphore_call("dispatch_semaphore_wait", other, 0),
+            1
+        );
         assert_eq!(call(&mut m, SIGNAL, [other, 0, 0, 0]), 0);
         assert_eq!(call(&mut m, WAIT, [other, 0, 0, 0]), 0);
         assert!(!m.threads.main_waiting());
         // Infinite wait parks the active guest thread, regardless of x1/deadline.
-        m.pthread_call(WAIT_SWIFT, [other, 0, 0, 0, 0, 0, 0, 0], PC).unwrap();
+        m.pthread_call(WAIT_SWIFT, [other, 0, 0, 0, 0, 0, 0, 0], PC)
+            .unwrap();
         assert!(m.threads.main_waiting());
         m.threads.expire_timed_semaphore_waiters_with(|_| true);
         assert!(m.threads.main_waiting());
         m.threads.active = 2;
-        m.pthread_call(SIGNAL_SWIFT, [other, 0, 0, 0, 0, 0, 0, 0], PC).unwrap();
+        m.pthread_call(SIGNAL_SWIFT, [other, 0, 0, 0, 0, 0, 0, 0], PC)
+            .unwrap();
         assert_eq!(m.cpu.x[0], 1); // Int: one actual waiter woken
         assert!(!m.threads.main_waiting());
         assert_eq!(m.threads.main_status.take(), Some(0));
-        assert_eq!(m.dispatch_semaphore_call("dispatch_semaphore_wait", sem, 0), 1);
-        assert_eq!(m.dispatch_semaphore_call("dispatch_semaphore_wait", other, 0), 1);
+        assert_eq!(
+            m.dispatch_semaphore_call("dispatch_semaphore_wait", sem, 0),
+            1
+        );
+        assert_eq!(
+            m.dispatch_semaphore_call("dispatch_semaphore_wait", other, 0),
+            1
+        );
         // Invalid swiftself cannot silently acquire or signal a valid x0 handle.
         m.threads.active = super::super::MAIN;
         m.cpu.x[20] = 0;
         for op in [WAIT_SWIFT, SIGNAL_SWIFT] {
-            assert!(matches!(m.pthread_call(op, [sem, 0, 0, 0, 0, 0, 0, 0], PC),
-                Err(ExecError::Pthread("invalid Swift Dispatch semaphore"))));
+            assert!(matches!(
+                m.pthread_call(op, [sem, 0, 0, 0, 0, 0, 0, 0], PC),
+                Err(ExecError::Pthread("invalid Swift Dispatch semaphore"))
+            ));
         }
         assert!(!m.threads.main_waiting());
     }

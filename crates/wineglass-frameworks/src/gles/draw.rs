@@ -706,9 +706,10 @@ fn draw(
             pipeline::DrawColor::Solid(value) => value,
         };
         if let Some(deform) = mesh.deform {
-            let (new_position,new_uv,modulation)=deform.vertex(position,uv);
-            position=new_position; uv=new_uv;
-            color=std::array::from_fn(|i| color[i]*modulation[i]);
+            let (new_position, new_uv, modulation) = deform.vertex(position, uv);
+            position = new_position;
+            uv = new_uv;
+            color = std::array::from_fn(|i| color[i] * modulation[i]);
         }
         let mut color = std::array::from_fn(|i| ((color[i] * mesh.tint[i]) * 255. + 0.5) as u8);
 

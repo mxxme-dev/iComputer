@@ -189,7 +189,9 @@ fn guest_metaclass_identity_and_dynamic_layer_class_replacement() {
     f.mem.write_u64(CHILD_META, BASE_META).unwrap();
     f.mem.write_u64(CHILD_META + 8, BASE_META).unwrap();
     f.mem.write_u64(CHILD_META + 32, CHILD_META + 0x40).unwrap();
-    f.mem.write_u64(CHILD_META + 0x40 + 24, CHILD + 0x90).unwrap();
+    f.mem
+        .write_u64(CHILD_META + 0x40 + 24, CHILD + 0x90)
+        .unwrap();
     for imp in [REPLACEMENT, CHILD_REPLACEMENT] {
         f.mem.write_u32(imp, 0xd65f03c0).unwrap();
     }
@@ -199,24 +201,67 @@ fn guest_metaclass_identity_and_dynamic_layer_class_replacement() {
     let selector = f.state.lock().unwrap().objc.intern_selector("layerClass");
     f.mem.write_bytes(0x11a00, b"layerClass\0").unwrap();
     fn invoke(f: &mut Fixture, symbol: &str, args: [u64; 8]) -> StubOutcome {
-        f.registry.dispatch(symbol, args, 0, 0, 0, &mut f.mem).unwrap()
+        f.registry
+            .dispatch(symbol, args, 0, 0, 0, &mut f.mem)
+            .unwrap()
     }
-    for (receiver, expected) in [(0, 0), (BASE, BASE_META), (CHILD, CHILD_META),
-        (CHILD_META, BASE_META), (instance, CHILD), (native, native_class)] {
-        assert_eq!(invoke(&mut f, "object_getClass", [receiver, 0, 0, 0, 0, 0, 0, 0]),
-            StubOutcome::Return(expected));
+    for (receiver, expected) in [
+        (0, 0),
+        (BASE, BASE_META),
+        (CHILD, CHILD_META),
+        (CHILD_META, BASE_META),
+        (instance, CHILD),
+        (native, native_class),
+    ] {
+        assert_eq!(
+            invoke(&mut f, "object_getClass", [receiver, 0, 0, 0, 0, 0, 0, 0]),
+            StubOutcome::Return(expected)
+        );
     }
-    assert_eq!(invoke(&mut f, "class_replaceMethod",
-        [BASE_META, selector, REPLACEMENT, 0, 0, 0, 0, 0]), StubOutcome::Return(OLD));
-    assert_eq!(f.send("objc_msgSend", CHILD, "layerClass", [0.; 4]), StubOutcome::CallGuest(REPLACEMENT));
-    assert_eq!(invoke(&mut f, "class_replaceMethod",
-        [CHILD_META, 0x11a00, CHILD_REPLACEMENT, 0, 0, 0, 0, 0]), StubOutcome::Return(0));
-    assert_eq!(f.send("objc_msgSend", CHILD, "layerClass", [0.; 4]), StubOutcome::CallGuest(CHILD_REPLACEMENT));
-    assert_eq!(f.send("objc_msgSend", BASE, "layerClass", [0.; 4]), StubOutcome::CallGuest(REPLACEMENT));
-    assert_eq!(invoke(&mut f, "class_replaceMethod",
-        [CHILD_META, selector, 0, 0, 0, 0, 0, 0]), StubOutcome::Return(0));
-    assert_eq!(invoke(&mut f, "class_replaceMethod",
-        [CHILD_META, selector, REPLACEMENT, 0, 0, 0, 0, 0]), StubOutcome::Return(CHILD_REPLACEMENT));
+    assert_eq!(
+        invoke(
+            &mut f,
+            "class_replaceMethod",
+            [BASE_META, selector, REPLACEMENT, 0, 0, 0, 0, 0]
+        ),
+        StubOutcome::Return(OLD)
+    );
+    assert_eq!(
+        f.send("objc_msgSend", CHILD, "layerClass", [0.; 4]),
+        StubOutcome::CallGuest(REPLACEMENT)
+    );
+    assert_eq!(
+        invoke(
+            &mut f,
+            "class_replaceMethod",
+            [CHILD_META, 0x11a00, CHILD_REPLACEMENT, 0, 0, 0, 0, 0]
+        ),
+        StubOutcome::Return(0)
+    );
+    assert_eq!(
+        f.send("objc_msgSend", CHILD, "layerClass", [0.; 4]),
+        StubOutcome::CallGuest(CHILD_REPLACEMENT)
+    );
+    assert_eq!(
+        f.send("objc_msgSend", BASE, "layerClass", [0.; 4]),
+        StubOutcome::CallGuest(REPLACEMENT)
+    );
+    assert_eq!(
+        invoke(
+            &mut f,
+            "class_replaceMethod",
+            [CHILD_META, selector, 0, 0, 0, 0, 0, 0]
+        ),
+        StubOutcome::Return(0)
+    );
+    assert_eq!(
+        invoke(
+            &mut f,
+            "class_replaceMethod",
+            [CHILD_META, selector, REPLACEMENT, 0, 0, 0, 0, 0]
+        ),
+        StubOutcome::Return(CHILD_REPLACEMENT)
+    );
 }
 
 #[test]
@@ -458,10 +503,7 @@ fn layer_class_can_delegate_to_the_default_uiview_class_method() {
         f.send("objc_msgSend", f.class("UIView"), "layerClass", [0.; 4]),
         default
     );
-    assert_eq!(
-        f.super_send(0x11000, meta, "layerClass", [0.; 4]),
-        default
-    );
+    assert_eq!(f.super_send(0x11000, meta, "layerClass", [0.; 4]), default);
     assert_eq!(
         f.super_send(0x11000, 0x11000, "layerClass", [0.; 4]),
         StubOutcome::MissingMessage

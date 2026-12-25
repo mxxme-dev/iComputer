@@ -2,15 +2,18 @@
 //! The struct contains one native weak word; the enumerated empty case uses
 //! byte +8 as its tag; Some uses actual compiler payload witnesses rather
 //! than silently losing ARC ownership. This is not a generic Swift runtime.
-#[path = "swift_settings_existential.rs"]
-mod settings_existential;
 #[path = "swift_optional_logger.rs"]
 mod optional_logger;
+#[path = "swift_settings_existential.rs"]
+mod settings_existential;
 use std::collections::HashMap;
 use wineglass_runtime::memory::GuestMemory;
 
 #[derive(Default)]
-pub(super) struct MetadataCache(std::sync::Arc<std::sync::Mutex<HashMap<(u64, u64), u64>>>, optional_logger::Cache);
+pub(super) struct MetadataCache(
+    std::sync::Arc<std::sync::Mutex<HashMap<(u64, u64), u64>>>,
+    optional_logger::Cache,
+);
 
 fn relative(mem: &GuestMemory, field: u64) -> Option<u64> {
     let offset = mem.read_u32(field).ok()? as i32 as i64;
@@ -221,11 +224,14 @@ impl LockMetadataCache {
         use super::{GuestCallback, GuestCallbackResult, StubOutcome};
         // Exact plain mangling Dictionary<String, Any> (SDK SD, String SS,
         // Any yp); reuse the same layout-only Dictionary metadata cache.
-        if name==b"SDySSypG" {
-            return Some(self.0.lock().unwrap().bind_any(a,mem).map_or_else(||{
-                eprintln!("[Swift] Dictionary<String,Any> metadata dependencies unavailable");
-                StubOutcome::Exit(134)
-            },StubOutcome::Return));
+        if name == b"SDySSypG" {
+            return Some(self.0.lock().unwrap().bind_any(a, mem).map_or_else(
+                || {
+                    eprintln!("[Swift] Dictionary<String,Any> metadata dependencies unavailable");
+                    StubOutcome::Exit(134)
+                },
+                StubOutcome::Return,
+            ));
         }
         if let Some(result) = self.1.lookup(mem, a.args[0], name) {
             return Some(result);
@@ -461,7 +467,9 @@ impl MetadataCache {
         name: &[u8],
     ) -> Option<super::StubOutcome> {
         use super::{GuestCallbackResult, StubOutcome};
-        if let Some(result)=self.1.lookup(mem,addr,name){return Some(result);}
+        if let Some(result) = self.1.lookup(mem, addr, name) {
+            return Some(result);
+        }
         let identity = identify(mem, addr, name)?;
         let cache = self.0.clone();
         if let Some(&meta) = cache.lock().unwrap().get(&identity) {

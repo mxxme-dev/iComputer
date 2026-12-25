@@ -114,7 +114,11 @@ const TOWER_SITES: &[(u64, u64, &str)] = &[
     (0x12521a7a0, 0x1252127fc, "read-bundled-raw-error"),
     (0x1231c4420, 0x123224568, "synchronization-data-status"),
     (0x1231c4440, 0x1232245ac, "synchronization-failure-check"),
-    (0x1231c4460, 0x1232245bc, "synchronization-throw-stored-error"),
+    (
+        0x1231c4460,
+        0x1232245bc,
+        "synchronization-throw-stored-error",
+    ),
     (0x1231c4488, 0x12321995c, "synchronization-prewarm"),
     (0x1231c44b4, 0x124d242c4, "synchronization-completed"),
     (0x1231c45fc, 0x124d24460, "synchronization-failed"),
@@ -269,7 +273,9 @@ pub(super) fn install(machine: &mut Machine) {
         .iter()
         .all(|&(at, dest, _)| branch_matches(&machine.memory, at, dest));
     if !threadpool_armed {
-        eprintln!("[bootstrap-trace] threadpool substeps not armed: guest branch signatures differ");
+        eprintln!(
+            "[bootstrap-trace] threadpool substeps not armed: guest branch signatures differ"
+        );
     }
     let tower_armed = TOWER_SITES
         .iter()
@@ -336,8 +342,12 @@ pub(super) fn install(machine: &mut Machine) {
             }
             if streaming_armed && streaming_budget > 0 {
                 if let Some(&(_, _, label)) = STREAMING_SITES.iter().find(|s| s.0 == at) {
-                    if label == "task-run" { threadpool_active = true; }
-                    if matches!(label,"streaming-completed" | "streaming-task-exception") { threadpool_active = false; }
+                    if label == "task-run" {
+                        threadpool_active = true;
+                    }
+                    if matches!(label, "streaming-completed" | "streaming-task-exception") {
+                        threadpool_active = false;
+                    }
                     streaming_budget -= 1;
                     eprintln!("[bootstrap-trace] streaming step={label} site={at:#x}");
                 }

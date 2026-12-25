@@ -105,14 +105,15 @@ pub fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>) {
                     .map(str::to_owned);
             }
             let len = bytes.as_ref().map_or(0, |bytes| bytes.len());
-            let handle = if next < 0x7100_0000 - 16 && bytes.is_some_and(|bytes| {
-                let mut f = open.lock().unwrap();
-                if from_home {
-                    f.insert(next + 16, bytes)
-                } else {
-                    f.insert_bundle(next + 16, bytes)
-                }
-            }) {
+            let handle = if next < 0x7100_0000 - 16
+                && bytes.is_some_and(|bytes| {
+                    let mut f = open.lock().unwrap();
+                    if from_home {
+                        f.insert(next + 16, bytes)
+                    } else {
+                        f.insert_bundle(next + 16, bytes)
+                    }
+                }) {
                 next += 16;
                 next
             } else {

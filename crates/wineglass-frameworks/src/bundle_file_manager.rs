@@ -120,7 +120,9 @@ pub(super) fn instance_message(
         .is_some_and(|class| class == CLASS || g.objc.is_subclass_of(class, CLASS))
     {
         if selector == "URLsForDirectory:inDomains:" {
-            return Some(StubOutcome::Return(super::swift_url::directory_urls(g, a.args[2], a.args[3])));
+            return Some(StubOutcome::Return(super::swift_url::directory_urls(
+                g, a.args[2], a.args[3],
+            )));
         }
         if let Some(p) =
             path_string(g, a, mem, a.args[2]).and_then(|raw| super::guest_cache::path(&raw))

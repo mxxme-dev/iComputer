@@ -24,9 +24,9 @@ fn read(mem: &GuestMemory, obj: u64) -> Option<Vec<u8>> {
 
 // A C++ char string is raw bytes, not a Unicode string. Never silently
 // truncate it at a short diagnostic cap or replace invalid UTF-8.
-fn read_terminated(mem:&GuestMemory,ptr:u64)->Option<Vec<u8>> {
-    let len=guest_strlen(mem,ptr)?;
-    mem.read_bytes(ptr,usize::try_from(len).ok()?).ok()
+fn read_terminated(mem: &GuestMemory, ptr: u64) -> Option<Vec<u8>> {
+    let len = guest_strlen(mem, ptr)?;
+    mem.read_bytes(ptr, usize::try_from(len).ok()?).ok()
 }
 
 fn find_byte(mem: &GuestMemory, obj: u64, needle: u8, pos: u64) -> Option<u64> {
@@ -548,7 +548,6 @@ pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
         }),
     );
 
-
     // Narrow libc++ output streams. Store the buffer in the guest stringbuf's
     // own basic_string so its destructor follows the normal allocator path.
     reg.register(
@@ -844,21 +843,31 @@ pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
     // distinction matters when native runtimes compare generated symbol names.
     reg.register(
         "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKcm",
-        stub_handler(|a,mem,_|{
-            let [obj,pos,count,ptr,other_count,..]=a.args;
-            let Some(data)=read(mem,obj) else{return StubOutcome::Exit(134);};
-            if pos>data.len() as u64 || other_count>HEAP_SIZE {return StubOutcome::Exit(134);}
-            let start=pos as usize;
-            let n=count.min((data.len()-start) as u64) as usize;
-            let other=if other_count==0 {Vec::new()} else {
-                let Ok(bytes)=mem.read_bytes(ptr,other_count as usize) else{return StubOutcome::Exit(139);};
+        stub_handler(|a, mem, _| {
+            let [obj, pos, count, ptr, other_count, ..] = a.args;
+            let Some(data) = read(mem, obj) else {
+                return StubOutcome::Exit(134);
+            };
+            if pos > data.len() as u64 || other_count > HEAP_SIZE {
+                return StubOutcome::Exit(134);
+            }
+            let start = pos as usize;
+            let n = count.min((data.len() - start) as u64) as usize;
+            let other = if other_count == 0 {
+                Vec::new()
+            } else {
+                let Ok(bytes) = mem.read_bytes(ptr, other_count as usize) else {
+                    return StubOutcome::Exit(139);
+                };
                 bytes
             };
-            let sign=match data[start..start+n].cmp(&other){
-                std::cmp::Ordering::Less=>-1i32,std::cmp::Ordering::Equal=>0,std::cmp::Ordering::Greater=>1,
+            let sign = match data[start..start + n].cmp(&other) {
+                std::cmp::Ordering::Less => -1i32,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
             };
             StubOutcome::Return(sign as u32 as u64)
-        })
+        }),
     );
     for op in ["5rfindEcm", "7compareEPKc", "7compareEmmPKc"] {
         let name = format!("_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE{op}");
@@ -878,7 +887,9 @@ pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
                     } else {
                         &slice[..slice.len().min(y as usize)]
                     };
-                    let Some(other) = read_terminated(mem,ptr) else {return StubOutcome::Exit(134)};
+                    let Some(other) = read_terminated(mem, ptr) else {
+                        return StubOutcome::Exit(134);
+                    };
                     return StubOutcome::Return(slice.cmp(&other) as i32 as u32 as u64);
                 }
                 let pos = data[..data.len().min(y.saturating_add(1) as usize)]
@@ -949,7 +960,7 @@ pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
                             }
                             mem.read_bytes(a.args[i], len as usize).ok()?
                         } else {
-                            read_terminated(mem,a.args[i])?
+                            read_terminated(mem, a.args[i])?
                         };
                         data.splice(pos..end, addition);
                         Some(data)
@@ -960,9 +971,7 @@ pub(super) fn install(reg: &mut StubRegistry, heap: Arc<Mutex<HeapState>>) {
                     _ if op.ends_with('m') && n <= HEAP_SIZE => {
                         mem.read_bytes(src, n as usize).ok()
                     }
-                    _ if op.ends_with('c') => {
-                        read_terminated(mem,src)
-                    }
+                    _ if op.ends_with('c') => read_terminated(mem, src),
                     _ => None,
                 };
                 let result = data.and_then(|mut data| {
@@ -1463,20 +1472,32 @@ mod stringbuf_cursor_tests {
 mod explicit_string_compare_tests {
     use super::*;
     #[test]
-    fn compares_counted_bytes_without_nul_termination(){
-        let mut r=StubRegistry::with_builtins();
-        let mut m=GuestMemory::new();
-        m.map_region(0x1000,0x1000);
-        m.write_bytes(0x1000,&short_repr(b"xxget_Item").unwrap()).unwrap();
-        m.write_bytes(0x1100,b"set_Item\0").unwrap();
-        let sym="__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKcm";
-        let a=[0x1000,2,8,0x1100,8,0,0,0];
-        assert_eq!(r.dispatch(sym,a,0,0,0,&mut m),Some(StubOutcome::Return(u32::MAX as u64)));
-        m.write_bytes(0x1100,b"get_Item!").unwrap();
-        assert_eq!(r.dispatch(sym,a,0,0,0,&mut m),Some(StubOutcome::Return(0)));
-        m.write_bytes(0x1000,&short_repr(b"a\0b").unwrap()).unwrap();
-        m.write_bytes(0x1100,b"a\0c").unwrap();
-        assert_eq!(r.dispatch(sym,[0x1000,0,3,0x1100,3,0,0,0],0,0,0,&mut m),Some(StubOutcome::Return(u32::MAX as u64)));
+    fn compares_counted_bytes_without_nul_termination() {
+        let mut r = StubRegistry::with_builtins();
+        let mut m = GuestMemory::new();
+        m.map_region(0x1000, 0x1000);
+        m.write_bytes(0x1000, &short_repr(b"xxget_Item").unwrap())
+            .unwrap();
+        m.write_bytes(0x1100, b"set_Item\0").unwrap();
+        let sym =
+            "__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKcm";
+        let a = [0x1000, 2, 8, 0x1100, 8, 0, 0, 0];
+        assert_eq!(
+            r.dispatch(sym, a, 0, 0, 0, &mut m),
+            Some(StubOutcome::Return(u32::MAX as u64))
+        );
+        m.write_bytes(0x1100, b"get_Item!").unwrap();
+        assert_eq!(
+            r.dispatch(sym, a, 0, 0, 0, &mut m),
+            Some(StubOutcome::Return(0))
+        );
+        m.write_bytes(0x1000, &short_repr(b"a\0b").unwrap())
+            .unwrap();
+        m.write_bytes(0x1100, b"a\0c").unwrap();
+        assert_eq!(
+            r.dispatch(sym, [0x1000, 0, 3, 0x1100, 3, 0, 0, 0], 0, 0, 0, &mut m),
+            Some(StubOutcome::Return(u32::MAX as u64))
+        );
     }
 }
 
@@ -1484,16 +1505,34 @@ mod explicit_string_compare_tests {
 mod large_c_string_tests {
     use super::*;
     #[test]
-    fn copies_and_counts_complete_large_c_strings_without_lossy_conversion(){
-        let mut r=StubRegistry::with_builtins();let mut m=GuestMemory::new();
-        let n=12*1024*1024;let src=0x10000;let dst=0x1000;
-        m.map_region(dst,4096);m.map_region(src,n as u64+1);m.map_region(HEAP_BASE,HEAP_SIZE);
-        let mut data=vec![b'a';n];data[n-2]=0xff;data[n-1]=b'z';
-        m.write_bytes(src,&data).unwrap();m.write_bytes(src+n as u64,&[0]).unwrap();
-        assert_eq!(r.dispatch("strlen",[src,0,0,0,0,0,0,0],0,0,0,&mut m),Some(StubOutcome::Return(n as u64)));
-        let sym="__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKc";
-        assert_eq!(r.dispatch(sym,[dst,src,0,0,0,0,0,0],0,0,0,&mut m),Some(StubOutcome::Return(dst)));
-        assert_eq!(m.read_u64(dst+8).unwrap(),n as u64);
-        let ptr=m.read_u64(dst).unwrap();assert_eq!(m.read_bytes(ptr+n as u64-2,3).unwrap(),vec![0xff,b'z',0]);
+    fn copies_and_counts_complete_large_c_strings_without_lossy_conversion() {
+        let mut r = StubRegistry::with_builtins();
+        let mut m = GuestMemory::new();
+        let n = 12 * 1024 * 1024;
+        let src = 0x10000;
+        let dst = 0x1000;
+        m.map_region(dst, 4096);
+        m.map_region(src, n as u64 + 1);
+        m.map_region(HEAP_BASE, HEAP_SIZE);
+        let mut data = vec![b'a'; n];
+        data[n - 2] = 0xff;
+        data[n - 1] = b'z';
+        m.write_bytes(src, &data).unwrap();
+        m.write_bytes(src + n as u64, &[0]).unwrap();
+        assert_eq!(
+            r.dispatch("strlen", [src, 0, 0, 0, 0, 0, 0, 0], 0, 0, 0, &mut m),
+            Some(StubOutcome::Return(n as u64))
+        );
+        let sym = "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKc";
+        assert_eq!(
+            r.dispatch(sym, [dst, src, 0, 0, 0, 0, 0, 0], 0, 0, 0, &mut m),
+            Some(StubOutcome::Return(dst))
+        );
+        assert_eq!(m.read_u64(dst + 8).unwrap(), n as u64);
+        let ptr = m.read_u64(dst).unwrap();
+        assert_eq!(
+            m.read_bytes(ptr + n as u64 - 2, 3).unwrap(),
+            vec![0xff, b'z', 0]
+        );
     }
 }

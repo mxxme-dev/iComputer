@@ -22,19 +22,24 @@ const STATUS_EQ_CODE: u64 = BASE + 0x2600;
 // compare actual tags, rejecting any unmodeled payload rather than returning a
 // constant offline result. AArch64: ldrb, validate both tags, cmp, cset, ret.
 const STATUS_EQ_WORDS: [u32; 10] = [
-    0x39400008, 0x39400029, 0x7100091f, 0x540000c8, 0x7100093f,
-    0x54000088, 0x6b09011f, 0x1a9f17e0, 0xd65f03c0, 0xd4200000,
+    0x39400008, 0x39400029, 0x7100091f, 0x540000c8, 0x7100093f, 0x54000088, 0x6b09011f, 0x1a9f17e0,
+    0xd65f03c0, 0xd4200000,
 ];
 fn status_descriptor(a: &wineglass_runtime::stubs::StubArgs) -> Option<u64> {
-    let mut identities = a.addr_names.iter().filter_map(|(&p,n)|
-        (n == STATUS_EQ_DESCRIPTOR).then_some(p));
-    let p=identities.next()?;
+    let mut identities = a
+        .addr_names
+        .iter()
+        .filter_map(|(&p, n)| (n == STATUS_EQ_DESCRIPTOR).then_some(p));
+    let p = identities.next()?;
     identities.next().is_none().then_some(p)
 }
-fn install_status_equatable(a: &wineglass_runtime::stubs::StubArgs, m: &mut GuestMemory) -> Option<()> {
+fn install_status_equatable(
+    a: &wineglass_runtime::stubs::StubArgs,
+    m: &mut GuestMemory,
+) -> Option<()> {
     let descriptor = status_descriptor(a)?;
-    for (i,w) in STATUS_EQ_WORDS.into_iter().enumerate() {
-        m.write_u32(STATUS_EQ_CODE + 4*i as u64, w).ok()?;
+    for (i, w) in STATUS_EQ_WORDS.into_iter().enumerate() {
+        m.write_u32(STATUS_EQ_CODE + 4 * i as u64, w).ok()?;
     }
     m.write_u64(STATUS_EQ_TABLE, descriptor).ok()?;
     m.write_u64(STATUS_EQ_TABLE + 8, STATUS_EQ_CODE).ok()?;
@@ -42,17 +47,28 @@ fn install_status_equatable(a: &wineglass_runtime::stubs::StubArgs, m: &mut Gues
 }
 /// Exact imported SDK conformance, backed by the modeled one-byte enum ABI
 /// and executable equality requirement. Not a generic fallback witness.
-pub(super) fn status_equatable(a: &wineglass_runtime::stubs::StubArgs, m: &GuestMemory, descriptor: u64, metadata: u64) -> Option<u64> {
-    if metadata != STATUS || descriptor != status_descriptor(a)?
+pub(super) fn status_equatable(
+    a: &wineglass_runtime::stubs::StubArgs,
+    m: &GuestMemory,
+    descriptor: u64,
+    metadata: u64,
+) -> Option<u64> {
+    if metadata != STATUS
+        || descriptor != status_descriptor(a)?
         || m.read_u64(STATUS).ok()? != 0x201
-        || m.read_u64(STATUS-8).ok()? != STATUS+0x1000
-        || m.read_u64(STATUS+0x1040).ok()? != 1
-        || m.read_u64(STATUS+0x1048).ok()? != 1
-        || m.read_u32(STATUS+0x1050).ok()? != 0x200000
+        || m.read_u64(STATUS - 8).ok()? != STATUS + 0x1000
+        || m.read_u64(STATUS + 0x1040).ok()? != 1
+        || m.read_u64(STATUS + 0x1048).ok()? != 1
+        || m.read_u32(STATUS + 0x1050).ok()? != 0x200000
         || m.read_u64(STATUS_EQ_TABLE).ok()? != descriptor
-        || m.read_u64(STATUS_EQ_TABLE+8).ok()? != STATUS_EQ_CODE
-        || !STATUS_EQ_WORDS.iter().enumerate().all(|(i,w)| m.read_u32(STATUS_EQ_CODE+4*i as u64).ok()==Some(*w))
-    { return None; }
+        || m.read_u64(STATUS_EQ_TABLE + 8).ok()? != STATUS_EQ_CODE
+        || !STATUS_EQ_WORDS
+            .iter()
+            .enumerate()
+            .all(|(i, w)| m.read_u32(STATUS_EQ_CODE + 4 * i as u64).ok() == Some(*w))
+    {
+        return None;
+    }
     Some(STATUS_EQ_TABLE)
 }
 
@@ -150,7 +166,9 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
         equality,
         stub_handler(move |a, mem, out| {
             if a.args[2] == STATUS {
-                if status_descriptor(a).and_then(|d| status_equatable(a,mem,d,STATUS)) != Some(a.args[3]) {
+                if status_descriptor(a).and_then(|d| status_equatable(a, mem, d, STATUS))
+                    != Some(a.args[3])
+                {
                     return StubOutcome::Exit(134);
                 }
                 StubOutcome::CallGuest(STATUS_EQ_CODE)
@@ -207,7 +225,9 @@ pub(super) fn install(reg: &mut StubRegistry, state: Arc<Mutex<FrameworkState>>)
             name,
             stub_handler(move |a, mem, _| {
                 install_value_metadata(mem, meta, size, is_enum);
-                if meta == STATUS { let _ = install_status_equatable(a, mem); }
+                if meta == STATUS {
+                    let _ = install_status_equatable(a, mem);
+                }
                 StubOutcome::Return2(meta, 0)
             }),
         );
@@ -312,19 +332,28 @@ mod tests {
         m.map_region(BASE, 0x3000);
         let d = 0x71230000;
         let a = StubArgs {
-            name: "swift_getWitnessTable", args: [d, STATUS, 0, 0, 0, 0, 0, 0],
-            fp: [0;8], call_site: 0, guest_pc: 0, on_main_thread: true,
-            sp: 0, all_regs: [0;31], addr_names: Arc::new(HashMap::from([(d,STATUS_EQ_DESCRIPTOR.into())])),
+            name: "swift_getWitnessTable",
+            args: [d, STATUS, 0, 0, 0, 0, 0, 0],
+            fp: [0; 8],
+            call_site: 0,
+            guest_pc: 0,
+            on_main_thread: true,
+            sp: 0,
+            all_regs: [0; 31],
+            addr_names: Arc::new(HashMap::from([(d, STATUS_EQ_DESCRIPTOR.into())])),
         };
         install_value_metadata(&mut m, STATUS, 1, true);
-        assert_eq!(status_equatable(&a,&m,d,STATUS),None);
-        install_status_equatable(&a,&mut m).unwrap();
-        assert_eq!(status_equatable(&a,&m,d,STATUS),Some(STATUS_EQ_TABLE));
-        assert_eq!(super::super::swift_witness::lookup(&a,&m),StubOutcome::Return(STATUS_EQ_TABLE));
-        assert_eq!(status_equatable(&a,&m,d,PATH),None);
-        assert_eq!(status_equatable(&a,&m,d+8,STATUS),None);
-        m.write_u32(STATUS_EQ_CODE,0).unwrap();
-        assert_eq!(status_equatable(&a,&m,d,STATUS),None);
+        assert_eq!(status_equatable(&a, &m, d, STATUS), None);
+        install_status_equatable(&a, &mut m).unwrap();
+        assert_eq!(status_equatable(&a, &m, d, STATUS), Some(STATUS_EQ_TABLE));
+        assert_eq!(
+            super::super::swift_witness::lookup(&a, &m),
+            StubOutcome::Return(STATUS_EQ_TABLE)
+        );
+        assert_eq!(status_equatable(&a, &m, d, PATH), None);
+        assert_eq!(status_equatable(&a, &m, d + 8, STATUS), None);
+        m.write_u32(STATUS_EQ_CODE, 0).unwrap();
+        assert_eq!(status_equatable(&a, &m, d, STATUS), None);
     }
     #[test]
     fn offline_notification_is_once_and_cancelled_is_not_delivered() {

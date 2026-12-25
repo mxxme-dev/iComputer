@@ -8,16 +8,16 @@
 
 #[cfg(test)]
 mod diagnostic_marker_tests;
-mod swift_native_vwt;
-mod swift_string_vwt;
 mod swift_any_hashable;
+mod swift_conformance_index;
+mod swift_foundation_character_set;
 mod swift_foundation_date;
 mod swift_foundation_uuid;
-mod swift_foundation_character_set;
-mod swift_conformance_index;
-mod swift_void;
-mod swift_string_hashable;
+mod swift_native_vwt;
 mod swift_pod;
+mod swift_string_hashable;
+mod swift_string_vwt;
+mod swift_void;
 mod tlv;
 
 use std::collections::BTreeMap;
@@ -153,30 +153,61 @@ pub fn build_plan(macho: &MachO, stubs: &StubRegistry) -> Result<LoadPlan> {
     let native_ref_vwt = ["_swift_retain", "_swift_release"]
         .iter()
         .all(|n| names.iter().any(|name| name.as_str() == *n) && stubs.has_handler(n))
-        && swift_native_vwt::supports_library(library_for
-            .get(swift_native_vwt::SYMBOL).and_then(|v| v.as_deref()));
+        && swift_native_vwt::supports_library(
+            library_for
+                .get(swift_native_vwt::SYMBOL)
+                .and_then(|v| v.as_deref()),
+        );
     let unknown_ref_vwt = ["_swift_unknownObjectRetain", "_swift_unknownObjectRelease"]
         .iter()
         .all(|n| names.iter().any(|name| name.as_str() == *n) && stubs.has_handler(n))
-        && swift_native_vwt::supports_library(library_for
-            .get(swift_native_vwt::UNKNOWN_SYMBOL).and_then(|v| v.as_deref()));
-    let bridge_ref_vwt = ["_swift_bridgeObjectRetain", "_swift_bridgeObjectRelease"].iter().all(|n| names.iter().any(|name|name.as_str()==*n) && stubs.has_handler(n)) && swift_native_vwt::supports_library(library_for.get(swift_native_vwt::BRIDGE_SYMBOL).and_then(|v|v.as_deref()));
+        && swift_native_vwt::supports_library(
+            library_for
+                .get(swift_native_vwt::UNKNOWN_SYMBOL)
+                .and_then(|v| v.as_deref()),
+        );
+    let bridge_ref_vwt = ["_swift_bridgeObjectRetain", "_swift_bridgeObjectRelease"]
+        .iter()
+        .all(|n| names.iter().any(|name| name.as_str() == *n) && stubs.has_handler(n))
+        && swift_native_vwt::supports_library(
+            library_for
+                .get(swift_native_vwt::BRIDGE_SYMBOL)
+                .and_then(|v| v.as_deref()),
+        );
     let string_vwt = ["_swift_bridgeObjectRetain", "_swift_bridgeObjectRelease"]
         .iter()
         .all(|n| names.iter().any(|name| name.as_str() == *n) && stubs.has_handler(n))
-        && swift_native_vwt::supports_library(library_for
-            .get(swift_string_vwt::SYMBOL).and_then(|v| v.as_deref()));
+        && swift_native_vwt::supports_library(
+            library_for
+                .get(swift_string_vwt::SYMBOL)
+                .and_then(|v| v.as_deref()),
+        );
     let thick_function_vwt = ["_swift_retain", "_swift_release"]
-        .iter().all(|n| names.iter().any(|name|name.as_str()==*n)&&stubs.has_handler(n))
-        && swift_native_vwt::supports_library(library_for.get(swift_string_vwt::THICK_FUNCTION_SYMBOL).and_then(|v|v.as_deref()));
+        .iter()
+        .all(|n| names.iter().any(|name| name.as_str() == *n) && stubs.has_handler(n))
+        && swift_native_vwt::supports_library(
+            library_for
+                .get(swift_string_vwt::THICK_FUNCTION_SYMBOL)
+                .and_then(|v| v.as_deref()),
+        );
     let string_hashable = string_vwt
-        && swift_string_hashable::CALLBACKS.iter().all(|n| stubs.has_handler(n))
-        && !swift_string_hashable::DATA_SYMBOLS.iter().any(|n| local.contains_key(n))
+        && swift_string_hashable::CALLBACKS
+            .iter()
+            .all(|n| stubs.has_handler(n))
+        && !swift_string_hashable::DATA_SYMBOLS
+            .iter()
+            .any(|n| local.contains_key(n))
         && swift_string_hashable::DATA_SYMBOLS.iter().any(|n| {
             swift_native_vwt::supports_library(library_for.get(*n).and_then(|v| v.as_deref()))
         });
-    let any_hashable = string_hashable && library_for.contains_key(swift_string_hashable::HASHABLE_TABLE) && swift_any_hashable::CALLBACKS.iter().all(|n| stubs.has_handler(n))
-        && !swift_any_hashable::SYMBOLS.iter().any(|n| local.contains_key(n));
+    let any_hashable = string_hashable
+        && library_for.contains_key(swift_string_hashable::HASHABLE_TABLE)
+        && swift_any_hashable::CALLBACKS
+            .iter()
+            .all(|n| stubs.has_handler(n))
+        && !swift_any_hashable::SYMBOLS
+            .iter()
+            .any(|n| local.contains_key(n));
     let mut resolved = Vec::new();
     let mut missing = Vec::new();
     for (i, name) in names.into_iter().enumerate() {
@@ -187,17 +218,47 @@ pub fn build_plan(macho: &MachO, stubs: &StubRegistry) -> Result<LoadPlan> {
             || (bridge_ref_vwt && name == swift_native_vwt::BRIDGE_SYMBOL)
             || (string_vwt && name == swift_string_vwt::SYMBOL)
             || (thick_function_vwt && name == swift_string_vwt::THICK_FUNCTION_SYMBOL)
-            || swift_foundation_date::supports(&name,library_for.get(&name).and_then(|v|v.as_deref()))
-            || swift_foundation_uuid::supports(&name,library_for.get(&name).and_then(|v|v.as_deref()))
-            || (native_ref_vwt && swift_foundation_character_set::supports(&name,library_for.get(&name).and_then(|v|v.as_deref())))
-            || ([swift_void::METADATA,swift_void::VWT,swift_void::BUILTIN_I64,swift_void::EMPTY_SET].contains(&name.as_str())
-                && swift_native_vwt::supports_library(library_for.get(&name).and_then(|v|v.as_deref())))
-            || (name == "_$sypN" && swift_native_vwt::supports_library(library_for.get(&name).and_then(|v|v.as_deref())))
-            || (any_hashable && swift_any_hashable::SYMBOLS.contains(&name.as_str())
-                && swift_native_vwt::supports_library(library_for.get(&name).and_then(|v| v.as_deref())))
-            || (string_hashable && swift_string_hashable::DATA_SYMBOLS.contains(&name.as_str())
-                && swift_native_vwt::supports_library(library_for.get(&name).and_then(|v| v.as_deref())))
-            || (name == swift_native_vwt::RAW_SYMBOL && swift_native_vwt::supports_library(library_for.get(&name).and_then(|v|v.as_deref())))
+            || swift_foundation_date::supports(
+                &name,
+                library_for.get(&name).and_then(|v| v.as_deref()),
+            )
+            || swift_foundation_uuid::supports(
+                &name,
+                library_for.get(&name).and_then(|v| v.as_deref()),
+            )
+            || (native_ref_vwt
+                && swift_foundation_character_set::supports(
+                    &name,
+                    library_for.get(&name).and_then(|v| v.as_deref()),
+                ))
+            || ([
+                swift_void::METADATA,
+                swift_void::VWT,
+                swift_void::BUILTIN_I64,
+                swift_void::EMPTY_SET,
+            ]
+            .contains(&name.as_str())
+                && swift_native_vwt::supports_library(
+                    library_for.get(&name).and_then(|v| v.as_deref()),
+                ))
+            || (name == "_$sypN"
+                && swift_native_vwt::supports_library(
+                    library_for.get(&name).and_then(|v| v.as_deref()),
+                ))
+            || (any_hashable
+                && swift_any_hashable::SYMBOLS.contains(&name.as_str())
+                && swift_native_vwt::supports_library(
+                    library_for.get(&name).and_then(|v| v.as_deref()),
+                ))
+            || (string_hashable
+                && swift_string_hashable::DATA_SYMBOLS.contains(&name.as_str())
+                && swift_native_vwt::supports_library(
+                    library_for.get(&name).and_then(|v| v.as_deref()),
+                ))
+            || (name == swift_native_vwt::RAW_SYMBOL
+                && swift_native_vwt::supports_library(
+                    library_for.get(&name).and_then(|v| v.as_deref()),
+                ))
             || swift_pod::supports(&name, library_for.get(&name).and_then(|v| v.as_deref()));
         if !known {
             missing.push(name.clone());
@@ -232,29 +293,43 @@ pub fn load(macho: &MachO, file_bytes: &[u8], mut stubs: StubRegistry) -> Result
     // dispatch slots only in the materialized machine, and only if all actual
     // String conformance functions and Swift SDK data symbols are supported.
     let model_string_hashable = plan.resolved_imports.iter().any(|r| {
-        r.known && swift_string_hashable::DATA_SYMBOLS.contains(&r.name.as_str())
+        r.known
+            && swift_string_hashable::DATA_SYMBOLS.contains(&r.name.as_str())
             && swift_native_vwt::supports_library(r.library.as_deref())
-    }) && plan.resolved_imports.iter().any(|r| r.name == swift_string_vwt::SYMBOL && r.known
-            && swift_native_vwt::supports_library(r.library.as_deref()))
-        && swift_string_hashable::CALLBACKS.iter().all(|n| stubs.has_handler(n));
+    }) && plan.resolved_imports.iter().any(|r| {
+        r.name == swift_string_vwt::SYMBOL
+            && r.known
+            && swift_native_vwt::supports_library(r.library.as_deref())
+    }) && swift_string_hashable::CALLBACKS
+        .iter()
+        .all(|n| stubs.has_handler(n));
     if model_string_hashable {
         for name in swift_string_hashable::CALLBACKS {
             if !plan.resolved_imports.iter().any(|r| r.name == name) {
                 plan.resolved_imports.push(ResolvedImport {
-                    name: name.into(), library: None, known: true,
+                    name: name.into(),
+                    library: None,
+                    known: true,
                     stub_addr: STUB_REGION_BASE + plan.resolved_imports.len() as u64 * STUB_STRIDE,
                 });
             }
         }
     }
-    let model_any_hashable = model_string_hashable && plan.resolved_imports.iter().any(|r| r.known
-        && swift_any_hashable::SYMBOLS.contains(&r.name.as_str())
-        && swift_native_vwt::supports_library(r.library.as_deref()));
+    let model_any_hashable = model_string_hashable
+        && plan.resolved_imports.iter().any(|r| {
+            r.known
+                && swift_any_hashable::SYMBOLS.contains(&r.name.as_str())
+                && swift_native_vwt::supports_library(r.library.as_deref())
+        });
     if model_any_hashable {
         for name in swift_any_hashable::CALLBACKS {
             if !plan.resolved_imports.iter().any(|r| r.name == name) {
-                plan.resolved_imports.push(ResolvedImport { name:name.into(),library:None,known:true,
-                    stub_addr: STUB_REGION_BASE + plan.resolved_imports.len() as u64 * STUB_STRIDE });
+                plan.resolved_imports.push(ResolvedImport {
+                    name: name.into(),
+                    library: None,
+                    known: true,
+                    stub_addr: STUB_REGION_BASE + plan.resolved_imports.len() as u64 * STUB_STRIDE,
+                });
             }
         }
     }
@@ -291,7 +366,7 @@ pub fn load(macho: &MachO, file_bytes: &[u8], mut stubs: StubRegistry) -> Result
         let _ = memory.write_u64(reb.slot_vmaddr, reb.target_vmaddr);
     }
 
-    let swift_conformances=swift_conformance_index::collect(macho,file_bytes.len(),&memory);
+    let swift_conformances = swift_conformance_index::collect(macho, file_bytes.len(), &memory);
     memory.set_swift_conformance_descriptors(swift_conformances);
     // Data imports point at mapped guest bytes, not callable handlers.
     for import in &plan.resolved_imports {
@@ -326,96 +401,161 @@ pub fn load(macho: &MachO, file_bytes: &[u8], mut stubs: StubRegistry) -> Result
     // Builtin.UnknownObject, used by Swift/Objective-C interoperable classes,
     // is a single reference using the real unknown-object ARC entry points.
     if plan.resolved_imports.iter().any(|r| {
-        r.name == swift_native_vwt::UNKNOWN_SYMBOL && r.known
+        r.name == swift_native_vwt::UNKNOWN_SYMBOL
+            && r.known
             && swift_native_vwt::supports_library(r.library.as_deref())
     }) {
-        let retain = *stub_by_name.get("_swift_unknownObjectRetain")
-            .ok_or(LoaderError::Data("Swift unknown object retain import missing"))?;
-        let release = *stub_by_name.get("_swift_unknownObjectRelease")
-            .ok_or(LoaderError::Data("Swift unknown object release import missing"))?;
+        let retain = *stub_by_name
+            .get("_swift_unknownObjectRetain")
+            .ok_or(LoaderError::Data(
+                "Swift unknown object retain import missing",
+            ))?;
+        let release = *stub_by_name
+            .get("_swift_unknownObjectRelease")
+            .ok_or(LoaderError::Data(
+                "Swift unknown object release import missing",
+            ))?;
         let table = swift_native_vwt::install(&mut memory, retain, release)?;
         stub_by_name.insert(swift_native_vwt::UNKNOWN_SYMBOL, table);
         stubs.record_resolved_data_symbol(table, swift_native_vwt::UNKNOWN_SYMBOL);
     }
-    if plan.resolved_imports.iter().any(|r|r.name == swift_native_vwt::BRIDGE_SYMBOL && r.known && swift_native_vwt::supports_library(r.library.as_deref())) {
-        let retain=*stub_by_name.get("_swift_bridgeObjectRetain").ok_or(LoaderError::Data("Swift bridge retain import missing"))?;
-        let release=*stub_by_name.get("_swift_bridgeObjectRelease").ok_or(LoaderError::Data("Swift bridge release import missing"))?;
-        let table=swift_native_vwt::install(&mut memory,retain,release)?;
-        stub_by_name.insert(swift_native_vwt::BRIDGE_SYMBOL,table);
-        stubs.record_resolved_data_symbol(table,swift_native_vwt::BRIDGE_SYMBOL);
+    if plan.resolved_imports.iter().any(|r| {
+        r.name == swift_native_vwt::BRIDGE_SYMBOL
+            && r.known
+            && swift_native_vwt::supports_library(r.library.as_deref())
+    }) {
+        let retain = *stub_by_name
+            .get("_swift_bridgeObjectRetain")
+            .ok_or(LoaderError::Data("Swift bridge retain import missing"))?;
+        let release = *stub_by_name
+            .get("_swift_bridgeObjectRelease")
+            .ok_or(LoaderError::Data("Swift bridge release import missing"))?;
+        let table = swift_native_vwt::install(&mut memory, retain, release)?;
+        stub_by_name.insert(swift_native_vwt::BRIDGE_SYMBOL, table);
+        stubs.record_resolved_data_symbol(table, swift_native_vwt::BRIDGE_SYMBOL);
     }
-    if plan.resolved_imports.iter().any(|r|r.name == swift_native_vwt::RAW_SYMBOL && r.known && swift_native_vwt::supports_library(r.library.as_deref())) {
-        let table=swift_native_vwt::install_raw_pointer(&mut memory)?;
-        stub_by_name.insert(swift_native_vwt::RAW_SYMBOL,table);
-        stubs.record_resolved_data_symbol(table,swift_native_vwt::RAW_SYMBOL);
+    if plan.resolved_imports.iter().any(|r| {
+        r.name == swift_native_vwt::RAW_SYMBOL
+            && r.known
+            && swift_native_vwt::supports_library(r.library.as_deref())
+    }) {
+        let table = swift_native_vwt::install_raw_pointer(&mut memory)?;
+        stub_by_name.insert(swift_native_vwt::RAW_SYMBOL, table);
+        stubs.record_resolved_data_symbol(table, swift_native_vwt::RAW_SYMBOL);
     }
-    if plan.resolved_imports.iter().any(|r| r.name==swift_string_vwt::THICK_FUNCTION_SYMBOL && r.known
-        && swift_native_vwt::supports_library(r.library.as_deref())) {
-        let retain=*stub_by_name.get("_swift_retain").ok_or(LoaderError::Data("thick closure retain import missing"))?;
-        let release=*stub_by_name.get("_swift_release").ok_or(LoaderError::Data("thick closure release import missing"))?;
-        let table=swift_string_vwt::install_thick_function(&mut memory,retain,release)?;
-        stub_by_name.insert(swift_string_vwt::THICK_FUNCTION_SYMBOL,table);
-        stubs.record_resolved_data_symbol(table,swift_string_vwt::THICK_FUNCTION_SYMBOL);
+    if plan.resolved_imports.iter().any(|r| {
+        r.name == swift_string_vwt::THICK_FUNCTION_SYMBOL
+            && r.known
+            && swift_native_vwt::supports_library(r.library.as_deref())
+    }) {
+        let retain = *stub_by_name
+            .get("_swift_retain")
+            .ok_or(LoaderError::Data("thick closure retain import missing"))?;
+        let release = *stub_by_name
+            .get("_swift_release")
+            .ok_or(LoaderError::Data("thick closure release import missing"))?;
+        let table = swift_string_vwt::install_thick_function(&mut memory, retain, release)?;
+        stub_by_name.insert(swift_string_vwt::THICK_FUNCTION_SYMBOL, table);
+        stubs.record_resolved_data_symbol(table, swift_string_vwt::THICK_FUNCTION_SYMBOL);
     }
-    let requested_core=|name:&str| plan.resolved_imports.iter().any(|r|r.name==name && r.known
-        && swift_native_vwt::supports_library(r.library.as_deref()));
-    if requested_core(swift_void::METADATA)||requested_core(swift_void::VWT) {
-        let (full,table)=swift_void::bind(&mut memory)?;
-        for (name,addr) in [(swift_void::METADATA,full),(swift_void::VWT,table)] {
-            stubs.record_resolved_data_symbol(addr,name);
-            if requested_core(name){stub_by_name.insert(name,addr);}
+    let requested_core = |name: &str| {
+        plan.resolved_imports.iter().any(|r| {
+            r.name == name && r.known && swift_native_vwt::supports_library(r.library.as_deref())
+        })
+    };
+    if requested_core(swift_void::METADATA) || requested_core(swift_void::VWT) {
+        let (full, table) = swift_void::bind(&mut memory)?;
+        for (name, addr) in [(swift_void::METADATA, full), (swift_void::VWT, table)] {
+            stubs.record_resolved_data_symbol(addr, name);
+            if requested_core(name) {
+                stub_by_name.insert(name, addr);
+            }
         }
-        stubs.record_resolved_data_symbol(full+8,"wineglass_swift_void_metadata_address_point");
+        stubs.record_resolved_data_symbol(full + 8, "wineglass_swift_void_metadata_address_point");
     }
     if requested_core(swift_void::BUILTIN_I64) {
-        let metadata=swift_pod::bind(&mut memory,"_$sSdN")?.ok_or(LoaderError::Data("Builtin.Int64 value witnesses unavailable"))?;
-        let table=memory.read_u64(metadata-8)?;
-        stub_by_name.insert(swift_void::BUILTIN_I64,table);
-        stubs.record_resolved_data_symbol(table,swift_void::BUILTIN_I64);
+        let metadata = swift_pod::bind(&mut memory, "_$sSdN")?.ok_or(LoaderError::Data(
+            "Builtin.Int64 value witnesses unavailable",
+        ))?;
+        let table = memory.read_u64(metadata - 8)?;
+        stub_by_name.insert(swift_void::BUILTIN_I64, table);
+        stubs.record_resolved_data_symbol(table, swift_void::BUILTIN_I64);
     }
     if requested_core(swift_void::EMPTY_SET) {
-        let p=swift_void::empty_set(&mut memory)?;
-        stub_by_name.insert(swift_void::EMPTY_SET,p);
-        stubs.record_resolved_data_symbol(p,swift_void::EMPTY_SET);
+        let p = swift_void::empty_set(&mut memory)?;
+        stub_by_name.insert(swift_void::EMPTY_SET, p);
+        stubs.record_resolved_data_symbol(p, swift_void::EMPTY_SET);
     }
-    if plan.resolved_imports.iter().any(|r| r.known && swift_foundation_date::supports(&r.name,r.library.as_deref())) {
-        let data=swift_foundation_date::bind(&mut memory)?;
-        for (name,addr) in swift_foundation_date::SYMBOLS.into_iter().zip(data) {
-            stubs.record_resolved_data_symbol(addr,name);
-            if plan.resolved_imports.iter().any(|r|r.name==name && r.known && swift_foundation_date::supports(name,r.library.as_deref())) {
-                stub_by_name.insert(name,addr);
+    if plan
+        .resolved_imports
+        .iter()
+        .any(|r| r.known && swift_foundation_date::supports(&r.name, r.library.as_deref()))
+    {
+        let data = swift_foundation_date::bind(&mut memory)?;
+        for (name, addr) in swift_foundation_date::SYMBOLS.into_iter().zip(data) {
+            stubs.record_resolved_data_symbol(addr, name);
+            if plan.resolved_imports.iter().any(|r| {
+                r.name == name
+                    && r.known
+                    && swift_foundation_date::supports(name, r.library.as_deref())
+            }) {
+                stub_by_name.insert(name, addr);
             }
         }
     }
-    if plan.resolved_imports.iter().any(|r| r.known && swift_foundation_uuid::supports(&r.name,r.library.as_deref())) {
-        let data=swift_foundation_uuid::bind(&mut memory)?;
-        for (name,addr) in swift_foundation_uuid::SYMBOLS.into_iter().zip(data) {
-            stubs.record_resolved_data_symbol(addr,name);
-            if plan.resolved_imports.iter().any(|r|r.name==name && r.known && swift_foundation_uuid::supports(name,r.library.as_deref())) {
-                stub_by_name.insert(name,addr);
+    if plan
+        .resolved_imports
+        .iter()
+        .any(|r| r.known && swift_foundation_uuid::supports(&r.name, r.library.as_deref()))
+    {
+        let data = swift_foundation_uuid::bind(&mut memory)?;
+        for (name, addr) in swift_foundation_uuid::SYMBOLS.into_iter().zip(data) {
+            stubs.record_resolved_data_symbol(addr, name);
+            if plan.resolved_imports.iter().any(|r| {
+                r.name == name
+                    && r.known
+                    && swift_foundation_uuid::supports(name, r.library.as_deref())
+            }) {
+                stub_by_name.insert(name, addr);
             }
         }
     }
-    if plan.resolved_imports.iter().any(|r| r.known && swift_foundation_character_set::supports(&r.name,r.library.as_deref())) {
-        let native_vwt=*stub_by_name.get(swift_native_vwt::SYMBOL).ok_or(LoaderError::Data("CharacterSet native VWT missing"))?;
-        let data=swift_foundation_character_set::bind(&mut memory,native_vwt)?;
-        for (name,addr) in swift_foundation_character_set::SYMBOLS.into_iter().zip(data) {
+    if plan
+        .resolved_imports
+        .iter()
+        .any(|r| r.known && swift_foundation_character_set::supports(&r.name, r.library.as_deref()))
+    {
+        let native_vwt = *stub_by_name
+            .get(swift_native_vwt::SYMBOL)
+            .ok_or(LoaderError::Data("CharacterSet native VWT missing"))?;
+        let data = swift_foundation_character_set::bind(&mut memory, native_vwt)?;
+        for (name, addr) in swift_foundation_character_set::SYMBOLS
+            .into_iter()
+            .zip(data)
+        {
             // VWT is the shared native reference table; preserve its certified SDK identity.
-            if name != swift_foundation_character_set::VWT {stubs.record_resolved_data_symbol(addr,name);}
-            if plan.resolved_imports.iter().any(|r|r.name==name && r.known && swift_foundation_character_set::supports(name,r.library.as_deref())) {
-                stub_by_name.insert(name,addr);
+            if name != swift_foundation_character_set::VWT {
+                stubs.record_resolved_data_symbol(addr, name);
+            }
+            if plan.resolved_imports.iter().any(|r| {
+                r.name == name
+                    && r.known
+                    && swift_foundation_character_set::supports(name, r.library.as_deref())
+            }) {
+                stub_by_name.insert(name, addr);
             }
         }
     }
     // Any's SDK data symbol names the full existential metadata record; guest
     // code adds one pointer word to reach the metadata address point.
-    if plan.resolved_imports.iter().any(|r|r.name == "_$sypN" && r.known
-        && swift_native_vwt::supports_library(r.library.as_deref())) {
-        let metadata=wineglass_runtime::swift_existential::bind_inline_opaque(&mut memory,None)
+    if plan.resolved_imports.iter().any(|r| {
+        r.name == "_$sypN" && r.known && swift_native_vwt::supports_library(r.library.as_deref())
+    }) {
+        let metadata = wineglass_runtime::swift_existential::bind_inline_opaque(&mut memory, None)
             .ok_or(LoaderError::Data("no space for scoped Swift Any metadata"))?;
-        let full=metadata-8;
-        stub_by_name.insert("_$sypN",full);
-        stubs.record_resolved_data_symbol(full,"_$sypN");
+        let full = metadata - 8;
+        stub_by_name.insert("_$sypN", full);
+        stubs.record_resolved_data_symbol(full, "_$sypN");
     }
     // String is a frozen two-word value whose bridge bits use real ARC imports.
     if plan.resolved_imports.iter().any(|r| {
@@ -423,44 +563,82 @@ pub fn load(macho: &MachO, file_bytes: &[u8], mut stubs: StubRegistry) -> Result
             && r.known
             && swift_native_vwt::supports_library(r.library.as_deref())
     }) {
-        let retain = *stub_by_name.get("_swift_bridgeObjectRetain")
+        let retain = *stub_by_name
+            .get("_swift_bridgeObjectRetain")
             .ok_or(LoaderError::Data("Swift String retain import missing"))?;
-        let release = *stub_by_name.get("_swift_bridgeObjectRelease")
+        let release = *stub_by_name
+            .get("_swift_bridgeObjectRelease")
             .ok_or(LoaderError::Data("Swift String release import missing"))?;
         let metadata = swift_string_vwt::bind(&mut memory, retain, release)?;
         stub_by_name.insert(swift_string_vwt::SYMBOL, metadata);
         stubs.record_resolved_data_symbol(metadata, swift_string_vwt::SYMBOL);
     }
     if model_string_hashable {
-        let address = |name| stub_by_name.get(name).copied()
-            .ok_or(LoaderError::Data("Swift String conformance callback missing"));
+        let address = |name| {
+            stub_by_name.get(name).copied().ok_or(LoaderError::Data(
+                "Swift String conformance callback missing",
+            ))
+        };
         let metadata = address(swift_string_vwt::SYMBOL)?;
         let [eq, hv, hi, raw] = swift_string_hashable::CALLBACKS;
-        let addresses = swift_string_hashable::bind(&mut memory, metadata,
+        let addresses = swift_string_hashable::bind(
+            &mut memory,
+            metadata,
             swift_string_hashable::Callables {
-                equal_indirect: address(eq)?, hash_value: address(hv)?,
-                hash_into: address(hi)?, raw_hash: address(raw)?,
-            })?;
-        for (name, addr) in swift_string_hashable::DATA_SYMBOLS.into_iter().zip(addresses) {
+                equal_indirect: address(eq)?,
+                hash_value: address(hv)?,
+                hash_into: address(hi)?,
+                raw_hash: address(raw)?,
+            },
+        )?;
+        for (name, addr) in swift_string_hashable::DATA_SYMBOLS
+            .into_iter()
+            .zip(addresses)
+        {
             // Every real data record has symbol identity, even when only some
             // of the records were explicitly imported by this image.
             stubs.record_resolved_data_symbol(addr, name);
-            if plan.resolved_imports.iter().any(|r| r.name==name && r.known
-                && swift_native_vwt::supports_library(r.library.as_deref())) {
-                stub_by_name.insert(name,addr);
+            if plan.resolved_imports.iter().any(|r| {
+                r.name == name
+                    && r.known
+                    && swift_native_vwt::supports_library(r.library.as_deref())
+            }) {
+                stub_by_name.insert(name, addr);
             }
         }
     }
     if model_any_hashable {
-        let string = *stub_by_name.get(swift_string_vwt::SYMBOL).ok_or(LoaderError::Data("AnyHashable String metadata missing"))?;
-        let hash = plan.resolved_imports.iter().find(|r|r.name == swift_string_hashable::HASHABLE_TABLE)
-            .and_then(|r|stub_by_name.get(r.name.as_str()).copied()).ok_or(LoaderError::Data("AnyHashable String Hashable witness missing"))?;
-        let mut callbacks=[0;9];
-        for (i,name) in swift_any_hashable::CALLBACKS.into_iter().enumerate(){callbacks[i]=*stub_by_name.get(name).ok_or(LoaderError::Data("AnyHashable callback missing"))?;}
-        let data=swift_any_hashable::bind(&mut memory,string,hash,callbacks)?;
-        for (name,addr) in swift_any_hashable::SYMBOLS.into_iter().chain([swift_any_hashable::BOX,swift_any_hashable::BOX_WITNESS]).zip(data){
-            stubs.record_resolved_data_symbol(addr,name);
-            if plan.resolved_imports.iter().any(|r|r.name==name && r.known && swift_native_vwt::supports_library(r.library.as_deref())) { stub_by_name.insert(name,addr); }
+        let string = *stub_by_name
+            .get(swift_string_vwt::SYMBOL)
+            .ok_or(LoaderError::Data("AnyHashable String metadata missing"))?;
+        let hash = plan
+            .resolved_imports
+            .iter()
+            .find(|r| r.name == swift_string_hashable::HASHABLE_TABLE)
+            .and_then(|r| stub_by_name.get(r.name.as_str()).copied())
+            .ok_or(LoaderError::Data(
+                "AnyHashable String Hashable witness missing",
+            ))?;
+        let mut callbacks = [0; 9];
+        for (i, name) in swift_any_hashable::CALLBACKS.into_iter().enumerate() {
+            callbacks[i] = *stub_by_name
+                .get(name)
+                .ok_or(LoaderError::Data("AnyHashable callback missing"))?;
+        }
+        let data = swift_any_hashable::bind(&mut memory, string, hash, callbacks)?;
+        for (name, addr) in swift_any_hashable::SYMBOLS
+            .into_iter()
+            .chain([swift_any_hashable::BOX, swift_any_hashable::BOX_WITNESS])
+            .zip(data)
+        {
+            stubs.record_resolved_data_symbol(addr, name);
+            if plan.resolved_imports.iter().any(|r| {
+                r.name == name
+                    && r.known
+                    && swift_native_vwt::supports_library(r.library.as_deref())
+            }) {
+                stub_by_name.insert(name, addr);
+            }
         }
     }
     // Primitive Swift metadata uses separate data storage and guest value
@@ -784,8 +962,12 @@ mod tests {
             .unwrap()
             .vmaddr;
         macho.libraries.push("@rpath/libswiftCore.dylib".into());
-        assert!(swift_native_vwt::supports_library(Some(swift_native_vwt::LIBRARY)));
-        assert!(!swift_native_vwt::supports_library(Some("/unrelated/libswiftCore.dylib")));
+        assert!(swift_native_vwt::supports_library(Some(
+            swift_native_vwt::LIBRARY
+        )));
+        assert!(!swift_native_vwt::supports_library(Some(
+            "/unrelated/libswiftCore.dylib"
+        )));
         let ordinal = macho.libraries.len() as i64;
         for (off, name) in [
             (0, swift_native_vwt::SYMBOL),
@@ -906,23 +1088,75 @@ mod tests {
 
     #[test]
     fn swift_raw_and_bridge_pointer_witnesses_are_separate_and_correct() {
-        use wineglass_runtime::stubs::{stub_handler,StubOutcome};
-        use std::sync::{Arc,Mutex};
-        let data=fixture();let mut macho=parse(&data).unwrap();
-        let slot=macho.segments.iter().find(|seg|seg.name!="__PAGEZERO"&&seg.vmsize>=32).unwrap().vmaddr;
-        macho.libraries.push("@rpath/libswiftCore.dylib".into());let ordinal=macho.libraries.len() as i64;
-        for (off,name) in [(0,swift_native_vwt::RAW_SYMBOL),(8,swift_native_vwt::BRIDGE_SYMBOL),(16,"_swift_bridgeObjectRetain"),(24,"_swift_bridgeObjectRelease")] {
-            macho.imports.push(wineglass_macho::Import{name:name.into(),library_ordinal:ordinal,kind:ImportKind::Bind,slot_vmaddr:Some(slot+off),addend:0});
+        use std::sync::{Arc, Mutex};
+        use wineglass_runtime::stubs::{stub_handler, StubOutcome};
+        let data = fixture();
+        let mut macho = parse(&data).unwrap();
+        let slot = macho
+            .segments
+            .iter()
+            .find(|seg| seg.name != "__PAGEZERO" && seg.vmsize >= 32)
+            .unwrap()
+            .vmaddr;
+        macho.libraries.push("@rpath/libswiftCore.dylib".into());
+        let ordinal = macho.libraries.len() as i64;
+        for (off, name) in [
+            (0, swift_native_vwt::RAW_SYMBOL),
+            (8, swift_native_vwt::BRIDGE_SYMBOL),
+            (16, "_swift_bridgeObjectRetain"),
+            (24, "_swift_bridgeObjectRelease"),
+        ] {
+            macho.imports.push(wineglass_macho::Import {
+                name: name.into(),
+                library_ordinal: ordinal,
+                kind: ImportKind::Bind,
+                slot_vmaddr: Some(slot + off),
+                addend: 0,
+            });
         }
-        let trace=Arc::new(Mutex::new(Vec::new()));let mut stubs=StubRegistry::with_builtins();
-        for (name,retain) in [("swift_bridgeObjectRetain",true),("swift_bridgeObjectRelease",false)] {let trace=trace.clone();stubs.register(name,stub_handler(move|a,_,_|{trace.lock().unwrap().push((retain,a.args[0]));StubOutcome::Return(if retain{a.args[0]}else{0})}));}
-        let mut m=load(&macho,&data,stubs).unwrap();let raw=m.memory.read_u64(slot).unwrap();let bridge=m.memory.read_u64(slot+8).unwrap();
-        assert_ne!(raw,bridge);assert_eq!(m.stubs.resolved_symbol_name(raw),Some(swift_native_vwt::RAW_SYMBOL));assert_eq!(m.stubs.resolved_symbol_name(bridge),Some(swift_native_vwt::BRIDGE_SYMBOL));
-        assert_eq!(m.memory.read_u32(raw+0x50).unwrap(),7);assert_eq!(m.memory.read_u32(bridge+0x50).unwrap(),0x10007);
-        let src=0x21000000;let dst=src+0x100;m.memory.map_region(src,0x1000);let value=0xfedcba9876543210;m.memory.write_u64(src,value).unwrap();
-        let raw_copy=m.memory.read_u64(raw+16).unwrap();let bridge_copy=m.memory.read_u64(bridge+16).unwrap();let bridge_destroy=m.memory.read_u64(bridge+8).unwrap();
-        m.call_guest(raw_copy,&[dst,src,0],&[],128).unwrap();assert_eq!(m.memory.read_u64(dst).unwrap(),value);assert!(trace.lock().unwrap().is_empty());
-        m.call_guest(bridge_copy,&[dst,src,0],&[],128).unwrap();m.call_guest(bridge_destroy,&[dst,0],&[],128).unwrap();assert_eq!(*trace.lock().unwrap(),vec![(true,value),(false,value)]);
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        let mut stubs = StubRegistry::with_builtins();
+        for (name, retain) in [
+            ("swift_bridgeObjectRetain", true),
+            ("swift_bridgeObjectRelease", false),
+        ] {
+            let trace = trace.clone();
+            stubs.register(
+                name,
+                stub_handler(move |a, _, _| {
+                    trace.lock().unwrap().push((retain, a.args[0]));
+                    StubOutcome::Return(if retain { a.args[0] } else { 0 })
+                }),
+            );
+        }
+        let mut m = load(&macho, &data, stubs).unwrap();
+        let raw = m.memory.read_u64(slot).unwrap();
+        let bridge = m.memory.read_u64(slot + 8).unwrap();
+        assert_ne!(raw, bridge);
+        assert_eq!(
+            m.stubs.resolved_symbol_name(raw),
+            Some(swift_native_vwt::RAW_SYMBOL)
+        );
+        assert_eq!(
+            m.stubs.resolved_symbol_name(bridge),
+            Some(swift_native_vwt::BRIDGE_SYMBOL)
+        );
+        assert_eq!(m.memory.read_u32(raw + 0x50).unwrap(), 7);
+        assert_eq!(m.memory.read_u32(bridge + 0x50).unwrap(), 0x10007);
+        let src = 0x21000000;
+        let dst = src + 0x100;
+        m.memory.map_region(src, 0x1000);
+        let value = 0xfedcba9876543210;
+        m.memory.write_u64(src, value).unwrap();
+        let raw_copy = m.memory.read_u64(raw + 16).unwrap();
+        let bridge_copy = m.memory.read_u64(bridge + 16).unwrap();
+        let bridge_destroy = m.memory.read_u64(bridge + 8).unwrap();
+        m.call_guest(raw_copy, &[dst, src, 0], &[], 128).unwrap();
+        assert_eq!(m.memory.read_u64(dst).unwrap(), value);
+        assert!(trace.lock().unwrap().is_empty());
+        m.call_guest(bridge_copy, &[dst, src, 0], &[], 128).unwrap();
+        m.call_guest(bridge_destroy, &[dst, 0], &[], 128).unwrap();
+        assert_eq!(*trace.lock().unwrap(), vec![(true, value), (false, value)]);
     }
 
     #[test]
@@ -931,242 +1165,542 @@ mod tests {
         use wineglass_runtime::stubs::{stub_handler, StubOutcome};
         let data = fixture();
         let mut macho = parse(&data).unwrap();
-        let slot = macho.segments.iter()
-            .find(|seg| seg.name != "__PAGEZERO" && seg.vmsize >= 32).unwrap().vmaddr;
+        let slot = macho
+            .segments
+            .iter()
+            .find(|seg| seg.name != "__PAGEZERO" && seg.vmsize >= 32)
+            .unwrap()
+            .vmaddr;
         macho.libraries.push("@rpath/libswiftCore.dylib".into());
         let ordinal = macho.libraries.len() as i64;
-        for (off, name) in [(0, swift_string_vwt::SYMBOL), (8, swift_string_vwt::SYMBOL),
-                            (16, "_swift_bridgeObjectRetain"), (24, "_swift_bridgeObjectRelease")] {
-            macho.imports.push(wineglass_macho::Import { name: name.into(),
-                library_ordinal: ordinal, kind: ImportKind::Bind,
-                slot_vmaddr: Some(slot+off), addend: 0 });
+        for (off, name) in [
+            (0, swift_string_vwt::SYMBOL),
+            (8, swift_string_vwt::SYMBOL),
+            (16, "_swift_bridgeObjectRetain"),
+            (24, "_swift_bridgeObjectRelease"),
+        ] {
+            macho.imports.push(wineglass_macho::Import {
+                name: name.into(),
+                library_ordinal: ordinal,
+                kind: ImportKind::Bind,
+                slot_vmaddr: Some(slot + off),
+                addend: 0,
+            });
         }
         let trace = Arc::new(Mutex::new(Vec::<(bool, u64)>::new()));
         let mut stubs = StubRegistry::with_builtins();
-        for (name, retain) in [("swift_bridgeObjectRetain", true), ("swift_bridgeObjectRelease", false)] {
+        for (name, retain) in [
+            ("swift_bridgeObjectRetain", true),
+            ("swift_bridgeObjectRelease", false),
+        ] {
             let trace = trace.clone();
-            stubs.register(name, stub_handler(move |a, _, _| {
-                trace.lock().unwrap().push((retain, a.args[0]));
-                // Preserve original tagged value even if ARC's return differs.
-                StubOutcome::Return(0)
-            }));
+            stubs.register(
+                name,
+                stub_handler(move |a, _, _| {
+                    trace.lock().unwrap().push((retain, a.args[0]));
+                    // Preserve original tagged value even if ARC's return differs.
+                    StubOutcome::Return(0)
+                }),
+            );
         }
         let plan = build_plan(&macho, &stubs).unwrap();
-        assert!(!plan.missing_imports.iter().any(|s| s == swift_string_vwt::SYMBOL));
+        assert!(!plan
+            .missing_imports
+            .iter()
+            .any(|s| s == swift_string_vwt::SYMBOL));
         let mut m = load(&macho, &data, stubs).unwrap();
         let meta = m.memory.read_u64(slot).unwrap();
-        assert_eq!(m.memory.read_u64(slot+8).unwrap(), meta);
-        assert_eq!(m.stubs.resolved_symbol_name(meta), Some(swift_string_vwt::SYMBOL));
+        assert_eq!(m.memory.read_u64(slot + 8).unwrap(), meta);
+        assert_eq!(
+            m.stubs.resolved_symbol_name(meta),
+            Some(swift_string_vwt::SYMBOL)
+        );
         assert_eq!(m.memory.read_u64(meta).unwrap(), 0x200);
-        assert_eq!(m.memory.read_u64(meta+8).unwrap(), 0);
-        let vwt = m.memory.read_u64(meta-8).unwrap();
-        assert_eq!(m.memory.read_u64(vwt+0x40).unwrap(), 16);
-        assert_eq!(m.memory.read_u64(vwt+0x48).unwrap(), 16);
-        assert_eq!(m.memory.read_u32(vwt+0x50).unwrap(), 0x10007);
-        assert_eq!(m.memory.read_u32(vwt+0x54).unwrap(), 1);
-        let fp = (0..8).map(|i|m.memory.read_u64(vwt+i*8).unwrap()).collect::<Vec<_>>();
+        assert_eq!(m.memory.read_u64(meta + 8).unwrap(), 0);
+        let vwt = m.memory.read_u64(meta - 8).unwrap();
+        assert_eq!(m.memory.read_u64(vwt + 0x40).unwrap(), 16);
+        assert_eq!(m.memory.read_u64(vwt + 0x48).unwrap(), 16);
+        assert_eq!(m.memory.read_u32(vwt + 0x50).unwrap(), 0x10007);
+        assert_eq!(m.memory.read_u32(vwt + 0x54).unwrap(), 1);
+        let fp = (0..8)
+            .map(|i| m.memory.read_u64(vwt + i * 8).unwrap())
+            .collect::<Vec<_>>();
         let src = 0x21000000;
-        let dst = src+0x100;
+        let dst = src + 0x100;
         m.memory.map_region(src, 0x1000);
         let count = 0x0123456789abcdef;
         let tagged = 0xe300000000636261;
         let old = 0x30004a00;
         m.memory.write_u64(src, count).unwrap();
-        m.memory.write_u64(src+8, tagged).unwrap();
-        m.memory.write_u64(dst+16, 0xfeedface).unwrap();
-        for index in [0,2] {
-            assert_eq!(m.call_guest(fp[index], &[dst,src,meta], &[],128).unwrap().exit_code, dst as i64);
+        m.memory.write_u64(src + 8, tagged).unwrap();
+        m.memory.write_u64(dst + 16, 0xfeedface).unwrap();
+        for index in [0, 2] {
+            assert_eq!(
+                m.call_guest(fp[index], &[dst, src, meta], &[], 128)
+                    .unwrap()
+                    .exit_code,
+                dst as i64
+            );
             assert_eq!(m.memory.read_u64(dst).unwrap(), count);
-            assert_eq!(m.memory.read_u64(dst+8).unwrap(), tagged);
+            assert_eq!(m.memory.read_u64(dst + 8).unwrap(), tagged);
         }
-        m.memory.write_u64(dst+8,old).unwrap();
-        assert_eq!(m.call_guest(fp[3], &[dst,src,meta], &[],128).unwrap().exit_code,dst as i64);
-        m.call_guest(fp[1], &[dst,meta], &[],128).unwrap();
-        assert_eq!(*trace.lock().unwrap(), vec![(true,tagged),(true,tagged),(true,tagged),(false,old),(false,tagged)]);
+        m.memory.write_u64(dst + 8, old).unwrap();
+        assert_eq!(
+            m.call_guest(fp[3], &[dst, src, meta], &[], 128)
+                .unwrap()
+                .exit_code,
+            dst as i64
+        );
+        m.call_guest(fp[1], &[dst, meta], &[], 128).unwrap();
+        assert_eq!(
+            *trace.lock().unwrap(),
+            vec![
+                (true, tagged),
+                (true, tagged),
+                (true, tagged),
+                (false, old),
+                (false, tagged)
+            ]
+        );
         trace.lock().unwrap().clear();
-        m.call_guest(fp[4], &[dst,src,meta], &[],128).unwrap();
+        m.call_guest(fp[4], &[dst, src, meta], &[], 128).unwrap();
         assert!(trace.lock().unwrap().is_empty());
-        m.memory.write_u64(dst+8, old).unwrap();
-        assert_eq!(m.call_guest(fp[5], &[dst,src,meta], &[],128).unwrap().exit_code,dst as i64);
-        m.call_guest(fp[5], &[dst,dst,meta], &[],128).unwrap();
-        assert_eq!(*trace.lock().unwrap(), vec![(false,old)]);
-        assert_eq!(m.memory.read_u64(dst).unwrap(),count);
-        assert_eq!(m.memory.read_u64(dst+8).unwrap(),tagged);
-        assert_eq!(m.call_guest(fp[6], &[dst,1,meta], &[],64).unwrap().exit_code,0);
-        m.call_guest(fp[7], &[dst,0,1,meta], &[],64).unwrap();
-        assert_eq!(m.memory.read_u64(dst+8).unwrap(),tagged);
-        m.call_guest(fp[7], &[dst,1,1,meta], &[],64).unwrap();
-        assert_eq!(m.memory.read_u64(dst).unwrap(),0);
-        assert_eq!(m.memory.read_u64(dst+8).unwrap(),0);
-        assert_eq!(m.call_guest(fp[6], &[dst,1,meta], &[],64).unwrap().exit_code,1);
-        assert_eq!(m.call_guest(fp[6], &[dst,0,meta], &[],64).unwrap().exit_code,0);
-        assert_eq!(m.memory.read_u64(dst+16).unwrap(),0xfeedface);
-        assert!(m.call_guest(fp[6], &[dst,2,meta], &[],64).is_err());
+        m.memory.write_u64(dst + 8, old).unwrap();
+        assert_eq!(
+            m.call_guest(fp[5], &[dst, src, meta], &[], 128)
+                .unwrap()
+                .exit_code,
+            dst as i64
+        );
+        m.call_guest(fp[5], &[dst, dst, meta], &[], 128).unwrap();
+        assert_eq!(*trace.lock().unwrap(), vec![(false, old)]);
+        assert_eq!(m.memory.read_u64(dst).unwrap(), count);
+        assert_eq!(m.memory.read_u64(dst + 8).unwrap(), tagged);
+        assert_eq!(
+            m.call_guest(fp[6], &[dst, 1, meta], &[], 64)
+                .unwrap()
+                .exit_code,
+            0
+        );
+        m.call_guest(fp[7], &[dst, 0, 1, meta], &[], 64).unwrap();
+        assert_eq!(m.memory.read_u64(dst + 8).unwrap(), tagged);
+        m.call_guest(fp[7], &[dst, 1, 1, meta], &[], 64).unwrap();
+        assert_eq!(m.memory.read_u64(dst).unwrap(), 0);
+        assert_eq!(m.memory.read_u64(dst + 8).unwrap(), 0);
+        assert_eq!(
+            m.call_guest(fp[6], &[dst, 1, meta], &[], 64)
+                .unwrap()
+                .exit_code,
+            1
+        );
+        assert_eq!(
+            m.call_guest(fp[6], &[dst, 0, meta], &[], 64)
+                .unwrap()
+                .exit_code,
+            0
+        );
+        assert_eq!(m.memory.read_u64(dst + 16).unwrap(), 0xfeedface);
+        assert!(m.call_guest(fp[6], &[dst, 2, meta], &[], 64).is_err());
     }
 
     #[test]
     fn swift_string_protocol_tables_bind_complete_descriptors_and_execute_all_witnesses() {
         use std::sync::{Arc, Mutex};
-        use wineglass_runtime::stubs::{stub_handler, StubOutcome};
         use swift_string_hashable as h;
+        use wineglass_runtime::stubs::{stub_handler, StubOutcome};
         let data = fixture();
         let mut macho = parse(&data).unwrap();
-        let slot = macho.segments.iter()
-            .find(|seg| seg.name != "__PAGEZERO" && seg.vmsize >= 80).unwrap().vmaddr;
+        let slot = macho
+            .segments
+            .iter()
+            .find(|seg| seg.name != "__PAGEZERO" && seg.vmsize >= 80)
+            .unwrap()
+            .vmaddr;
         macho.libraries.push("@rpath/libswiftCore.dylib".into());
         let ordinal = macho.libraries.len() as i64;
-        let actual = [swift_string_vwt::SYMBOL, "_swift_bridgeObjectRetain", "_swift_bridgeObjectRelease",
-            h::EQUATABLE_PROTOCOL, h::HASHABLE_PROTOCOL, h::NOMINAL, h::EQUATABLE_CONFORMANCE,
-            h::HASHABLE_CONFORMANCE, h::EQUATABLE_TABLE, h::HASHABLE_TABLE];
-        for (i,name) in actual.into_iter().enumerate() {
-            macho.imports.push(wineglass_macho::Import { name: name.into(),library_ordinal: ordinal,
-                kind: ImportKind::Bind,slot_vmaddr: Some(slot+8*i as u64),addend: 0 });
+        let actual = [
+            swift_string_vwt::SYMBOL,
+            "_swift_bridgeObjectRetain",
+            "_swift_bridgeObjectRelease",
+            h::EQUATABLE_PROTOCOL,
+            h::HASHABLE_PROTOCOL,
+            h::NOMINAL,
+            h::EQUATABLE_CONFORMANCE,
+            h::HASHABLE_CONFORMANCE,
+            h::EQUATABLE_TABLE,
+            h::HASHABLE_TABLE,
+        ];
+        for (i, name) in actual.into_iter().enumerate() {
+            macho.imports.push(wineglass_macho::Import {
+                name: name.into(),
+                library_ordinal: ordinal,
+                kind: ImportKind::Bind,
+                slot_vmaddr: Some(slot + 8 * i as u64),
+                addend: 0,
+            });
         }
-        let trace=Arc::new(Mutex::new(Vec::<(usize,[u64;3])>::new()));
-        let mut partial=StubRegistry::with_builtins();
-        let mut stubs=StubRegistry::with_builtins();
+        let trace = Arc::new(Mutex::new(Vec::<(usize, [u64; 3])>::new()));
+        let mut partial = StubRegistry::with_builtins();
+        let mut stubs = StubRegistry::with_builtins();
         for name in ["_swift_bridgeObjectRetain", "_swift_bridgeObjectRelease"] {
-            partial.register(name,stub_handler(|a,_,_|StubOutcome::Return(a.args[0])));
-            stubs.register(name,stub_handler(|a,_,_|StubOutcome::Return(a.args[0])));
+            partial.register(name, stub_handler(|a, _, _| StubOutcome::Return(a.args[0])));
+            stubs.register(name, stub_handler(|a, _, _| StubOutcome::Return(a.args[0])));
         }
-        for (i,name) in h::CALLBACKS.into_iter().enumerate() {
-            if i != 3 { partial.register(name,stub_handler(|_,_,_|StubOutcome::Return(0))); }
-            let trace=trace.clone();
-            stubs.register(name,stub_handler(move |a,_,_| {
-                trace.lock().unwrap().push((i,[a.args[0],a.args[1],a.args[2]]));
-                StubOutcome::Return(100+i as u64)
-            }));
+        for (i, name) in h::CALLBACKS.into_iter().enumerate() {
+            if i != 3 {
+                partial.register(name, stub_handler(|_, _, _| StubOutcome::Return(0)));
+            }
+            let trace = trace.clone();
+            stubs.register(
+                name,
+                stub_handler(move |a, _, _| {
+                    trace
+                        .lock()
+                        .unwrap()
+                        .push((i, [a.args[0], a.args[1], a.args[2]]));
+                    StubOutcome::Return(100 + i as u64)
+                }),
+            );
         }
-        let incomplete=build_plan(&macho,&partial).unwrap();
-        assert!(h::DATA_SYMBOLS.iter().all(|n|incomplete.missing_imports.iter().any(|s|s==*n)));
-        let plan=build_plan(&macho,&stubs).unwrap();
-        assert!(h::DATA_SYMBOLS.iter().all(|n|!plan.missing_imports.iter().any(|s|s==*n)));
-        assert!(h::CALLBACKS.iter().all(|n|!plan.resolved_imports.iter().any(|r|r.name==*n)));
-        let mut m=load(&macho,&data,stubs).unwrap();
-        let meta=m.memory.read_u64(slot).unwrap();
-        let addr=(3..10).map(|i|m.memory.read_u64(slot+8*i).unwrap()).collect::<Vec<_>>();
-        let [eqp,hp,nom,eqc,hc,eq,hash]:[u64;7]=addr.try_into().unwrap();
-        for (name,p) in h::DATA_SYMBOLS.into_iter().zip([eqp,hp,nom,eqc,hc,eq,hash]) {
-            assert_eq!(m.stubs.resolved_symbol_name(p),Some(name));
+        let incomplete = build_plan(&macho, &partial).unwrap();
+        assert!(h::DATA_SYMBOLS
+            .iter()
+            .all(|n| incomplete.missing_imports.iter().any(|s| s == *n)));
+        let plan = build_plan(&macho, &stubs).unwrap();
+        assert!(h::DATA_SYMBOLS
+            .iter()
+            .all(|n| !plan.missing_imports.iter().any(|s| s == *n)));
+        assert!(h::CALLBACKS
+            .iter()
+            .all(|n| !plan.resolved_imports.iter().any(|r| r.name == *n)));
+        let mut m = load(&macho, &data, stubs).unwrap();
+        let meta = m.memory.read_u64(slot).unwrap();
+        let addr = (3..10)
+            .map(|i| m.memory.read_u64(slot + 8 * i).unwrap())
+            .collect::<Vec<_>>();
+        let [eqp, hp, nom, eqc, hc, eq, hash]: [u64; 7] = addr.try_into().unwrap();
+        for (name, p) in h::DATA_SYMBOLS
+            .into_iter()
+            .zip([eqp, hp, nom, eqc, hc, eq, hash])
+        {
+            assert_eq!(m.stubs.resolved_symbol_name(p), Some(name));
         }
-        let rel=|mem:&GuestMemory,field:u64|field.checked_add_signed(mem.read_u32(field).unwrap() as i32 as i64).unwrap();
-        assert_eq!(m.memory.read_u64(meta+8).unwrap(),nom);
-        assert_eq!(m.memory.read_u32(nom+16).unwrap(),0); // absent field reflection
-        assert_eq!(m.memory.read_cstring(rel(&m.memory,nom+8),32).unwrap(),"String");
-        let module=rel(&m.memory,nom+4);
-        assert_eq!(m.memory.read_cstring(rel(&m.memory,module+8),32).unwrap(),"Swift");
-        assert_eq!(m.memory.read_u32(eqp+16).unwrap(),1);
-        assert_eq!(m.memory.read_u32(hp+12).unwrap(),1);
-        assert_eq!(m.memory.read_u32(hp+16).unwrap(),4);
-        assert_eq!(rel(&m.memory,hp+32),eqp);
-        assert_eq!(m.memory.read_cstring(rel(&m.memory,hp+28),8).unwrap(),"x");
-        assert_eq!(rel(&m.memory,eqc),eqp);
-        assert_eq!(rel(&m.memory,hc),hp);
-        assert_eq!(rel(&m.memory,hc+4),nom);
-        assert_eq!(rel(&m.memory,hc+8),hash);
-        assert_eq!(m.memory.read_u64(eq).unwrap(),eqc);
-        assert_eq!(m.memory.read_u64(hash).unwrap(),hc);
-        assert_eq!(m.memory.read_u64(hash+8).unwrap(),eq);
-        assert_eq!(m.call_guest(rel(&m.memory,nom+12),&[0],&[],64).unwrap().exit_code,meta as i64);
-        let src=0x21000000;
-        let dst=src+0x100;
-        let wrapper=src+0x200;
-        m.memory.map_region(src,0x1000);
-        let w0=0x0123456789abcdef;
-        let w1=0xf300000000636261;
-        m.memory.write_u64(src,w0).unwrap();
-        m.memory.write_u64(src+8,w1).unwrap();
-        let eqfn=m.memory.read_u64(eq+8).unwrap();
-        assert_eq!(m.call_guest(eqfn,&[src,dst],&[],64).unwrap().exit_code,100);
+        let rel = |mem: &GuestMemory, field: u64| {
+            field
+                .checked_add_signed(mem.read_u32(field).unwrap() as i32 as i64)
+                .unwrap()
+        };
+        assert_eq!(m.memory.read_u64(meta + 8).unwrap(), nom);
+        assert_eq!(m.memory.read_u32(nom + 16).unwrap(), 0); // absent field reflection
+        assert_eq!(
+            m.memory.read_cstring(rel(&m.memory, nom + 8), 32).unwrap(),
+            "String"
+        );
+        let module = rel(&m.memory, nom + 4);
+        assert_eq!(
+            m.memory
+                .read_cstring(rel(&m.memory, module + 8), 32)
+                .unwrap(),
+            "Swift"
+        );
+        assert_eq!(m.memory.read_u32(eqp + 16).unwrap(), 1);
+        assert_eq!(m.memory.read_u32(hp + 12).unwrap(), 1);
+        assert_eq!(m.memory.read_u32(hp + 16).unwrap(), 4);
+        assert_eq!(rel(&m.memory, hp + 32), eqp);
+        assert_eq!(
+            m.memory.read_cstring(rel(&m.memory, hp + 28), 8).unwrap(),
+            "x"
+        );
+        assert_eq!(rel(&m.memory, eqc), eqp);
+        assert_eq!(rel(&m.memory, hc), hp);
+        assert_eq!(rel(&m.memory, hc + 4), nom);
+        assert_eq!(rel(&m.memory, hc + 8), hash);
+        assert_eq!(m.memory.read_u64(eq).unwrap(), eqc);
+        assert_eq!(m.memory.read_u64(hash).unwrap(), hc);
+        assert_eq!(m.memory.read_u64(hash + 8).unwrap(), eq);
+        assert_eq!(
+            m.call_guest(rel(&m.memory, nom + 12), &[0], &[], 64)
+                .unwrap()
+                .exit_code,
+            meta as i64
+        );
+        let src = 0x21000000;
+        let dst = src + 0x100;
+        let wrapper = src + 0x200;
+        m.memory.map_region(src, 0x1000);
+        let w0 = 0x0123456789abcdef;
+        let w1 = 0xf300000000636261;
+        m.memory.write_u64(src, w0).unwrap();
+        m.memory.write_u64(src + 8, w1).unwrap();
+        let eqfn = m.memory.read_u64(eq + 8).unwrap();
+        assert_eq!(
+            m.call_guest(eqfn, &[src, dst], &[], 64).unwrap().exit_code,
+            100
+        );
         // Call each instance witness as a genuine guest Swift call: x20 is
         // the indirect Self argument; x0 is the explicit hasher/seed.
-        for (i,word) in [0xaa0003f4u32,0xaa0103e0,0x58000050,0xd61f0200].into_iter().enumerate() {
-            m.memory.write_u32(wrapper+i as u64*4,word).unwrap();
+        for (i, word) in [0xaa0003f4u32, 0xaa0103e0, 0x58000050, 0xd61f0200]
+            .into_iter()
+            .enumerate()
+        {
+            m.memory.write_u32(wrapper + i as u64 * 4, word).unwrap();
         }
-        for (index,explicit) in [(1usize,0),(2,dst),(3,0x1234)] {
-            let target=m.memory.read_u64(hash+8*(index as u64+1)).unwrap();
-            m.memory.write_u64(wrapper+16,target).unwrap();
-            assert_eq!(m.call_guest(wrapper,&[src,explicit],&[],64).unwrap().exit_code,100+index as i64);
+        for (index, explicit) in [(1usize, 0), (2, dst), (3, 0x1234)] {
+            let target = m.memory.read_u64(hash + 8 * (index as u64 + 1)).unwrap();
+            m.memory.write_u64(wrapper + 16, target).unwrap();
+            assert_eq!(
+                m.call_guest(wrapper, &[src, explicit], &[], 64)
+                    .unwrap()
+                    .exit_code,
+                100 + index as i64
+            );
         }
-        let t=trace.lock().unwrap();
-        assert_eq!(t.len(),4);
-        assert_eq!(t[0].0,0);assert_eq!(&t[0].1[..2],&[src,dst]);
-        assert_eq!(t[1].0,1);assert_eq!(&t[1].1[..2],&[w0,w1]);
-        assert_eq!(t[2],(2,[dst,w0,w1]));
-        assert_eq!(t[3],(3,[0x1234,w0,w1]));
+        let t = trace.lock().unwrap();
+        assert_eq!(t.len(), 4);
+        assert_eq!(t[0].0, 0);
+        assert_eq!(&t[0].1[..2], &[src, dst]);
+        assert_eq!(t[1].0, 1);
+        assert_eq!(&t[1].1[..2], &[w0, w1]);
+        assert_eq!(t[2], (2, [dst, w0, w1]));
+        assert_eq!(t[3], (3, [0x1234, w0, w1]));
     }
 
     #[test]
     fn swift_date_closure_void_i64_and_empty_set_bind_real_layouts_and_witnesses() {
-        use std::sync::{Arc,Mutex};
-        use wineglass_runtime::stubs::{stub_handler,StubOutcome};
-        let data=fixture();let mut macho=parse(&data).unwrap();
-        let slot=macho.segments.iter().find(|seg|seg.name!="__PAGEZERO"&&seg.vmsize>=72).unwrap().vmaddr;
-        macho.libraries.push("@rpath/libswiftCore.dylib".into());let core=macho.libraries.len() as i64;
-        macho.libraries.push("/usr/lib/swift/libswiftFoundation.dylib".into());let foundation=macho.libraries.len() as i64;
-        for (i,(name,ordinal)) in [("_swift_retain",core),("_swift_release",core),(swift_string_vwt::THICK_FUNCTION_SYMBOL,core),
-            (swift_void::BUILTIN_I64,core),(swift_void::METADATA,core),(swift_void::VWT,core),(swift_void::EMPTY_SET,core),
-            (swift_foundation_date::ACCESSOR,foundation),(swift_foundation_date::NOMINAL,foundation)].into_iter().enumerate(){
-            macho.imports.push(wineglass_macho::Import{name:name.into(),library_ordinal:ordinal,kind:ImportKind::Bind,slot_vmaddr:Some(slot+i as u64*8),addend:0});
+        use std::sync::{Arc, Mutex};
+        use wineglass_runtime::stubs::{stub_handler, StubOutcome};
+        let data = fixture();
+        let mut macho = parse(&data).unwrap();
+        let slot = macho
+            .segments
+            .iter()
+            .find(|seg| seg.name != "__PAGEZERO" && seg.vmsize >= 72)
+            .unwrap()
+            .vmaddr;
+        macho.libraries.push("@rpath/libswiftCore.dylib".into());
+        let core = macho.libraries.len() as i64;
+        macho
+            .libraries
+            .push("/usr/lib/swift/libswiftFoundation.dylib".into());
+        let foundation = macho.libraries.len() as i64;
+        for (i, (name, ordinal)) in [
+            ("_swift_retain", core),
+            ("_swift_release", core),
+            (swift_string_vwt::THICK_FUNCTION_SYMBOL, core),
+            (swift_void::BUILTIN_I64, core),
+            (swift_void::METADATA, core),
+            (swift_void::VWT, core),
+            (swift_void::EMPTY_SET, core),
+            (swift_foundation_date::ACCESSOR, foundation),
+            (swift_foundation_date::NOMINAL, foundation),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            macho.imports.push(wineglass_macho::Import {
+                name: name.into(),
+                library_ordinal: ordinal,
+                kind: ImportKind::Bind,
+                slot_vmaddr: Some(slot + i as u64 * 8),
+                addend: 0,
+            });
         }
-        let trace=Arc::new(Mutex::new(Vec::new()));let mut stubs=StubRegistry::with_builtins();
-        for (name,retain) in [("swift_retain",true),("swift_release",false)] {let trace=trace.clone();stubs.register(name,stub_handler(move |a,_,_|{
-            trace.lock().unwrap().push((retain,a.args[0]));StubOutcome::Return(a.args[0])
-        }));}
-        let mut m=load(&macho,&data,stubs).unwrap();
-        let read=|mem:&GuestMemory,i:u64|mem.read_u64(slot+8*i).unwrap();
-        let (thick,i64w,voidfull,voidw,set,date,nom)=(read(&m.memory,2),read(&m.memory,3),read(&m.memory,4),read(&m.memory,5),read(&m.memory,6),read(&m.memory,7),read(&m.memory,8));
-        assert_eq!(m.stubs.resolved_symbol_name(thick),Some(swift_string_vwt::THICK_FUNCTION_SYMBOL));
-        assert_eq!(m.memory.read_u64(thick+64).unwrap(),16);assert_eq!(m.memory.read_u32(thick+80).unwrap(),0x10007);
-        assert_eq!(m.memory.read_u64(i64w+64).unwrap(),8);assert_eq!(m.memory.read_u64(i64w+72).unwrap(),8);assert_eq!(m.memory.read_u32(i64w+80).unwrap(),7);
-        assert_eq!(m.memory.read_u64(voidfull).unwrap(),voidw);assert!(m.memory.is_empty_tuple_metadata(voidfull+8));
-        assert_eq!(m.memory.read_u64(voidw+64).unwrap(),0);assert_eq!(m.memory.read_u64(voidw+72).unwrap(),1);
-        for (off,v) in [(8,0x80000004ffffffff),(16,0),(24,0),(32,0),(40,0),(48,1),(56,!1u64)]{assert_eq!(m.memory.read_u64(set+off).unwrap(),v);}
-        assert_eq!(m.stubs.resolved_symbol_name(set),Some(swift_void::EMPTY_SET));
-        let src=0x21000000;let dst=src+0x100;let wrapper=src+0x200;let response=src+0x300;
-        m.memory.map_region(src,0x1000);
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        let mut stubs = StubRegistry::with_builtins();
+        for (name, retain) in [("swift_retain", true), ("swift_release", false)] {
+            let trace = trace.clone();
+            stubs.register(
+                name,
+                stub_handler(move |a, _, _| {
+                    trace.lock().unwrap().push((retain, a.args[0]));
+                    StubOutcome::Return(a.args[0])
+                }),
+            );
+        }
+        let mut m = load(&macho, &data, stubs).unwrap();
+        let read = |mem: &GuestMemory, i: u64| mem.read_u64(slot + 8 * i).unwrap();
+        let (thick, i64w, voidfull, voidw, set, date, nom) = (
+            read(&m.memory, 2),
+            read(&m.memory, 3),
+            read(&m.memory, 4),
+            read(&m.memory, 5),
+            read(&m.memory, 6),
+            read(&m.memory, 7),
+            read(&m.memory, 8),
+        );
+        assert_eq!(
+            m.stubs.resolved_symbol_name(thick),
+            Some(swift_string_vwt::THICK_FUNCTION_SYMBOL)
+        );
+        assert_eq!(m.memory.read_u64(thick + 64).unwrap(), 16);
+        assert_eq!(m.memory.read_u32(thick + 80).unwrap(), 0x10007);
+        assert_eq!(m.memory.read_u64(i64w + 64).unwrap(), 8);
+        assert_eq!(m.memory.read_u64(i64w + 72).unwrap(), 8);
+        assert_eq!(m.memory.read_u32(i64w + 80).unwrap(), 7);
+        assert_eq!(m.memory.read_u64(voidfull).unwrap(), voidw);
+        assert!(m.memory.is_empty_tuple_metadata(voidfull + 8));
+        assert_eq!(m.memory.read_u64(voidw + 64).unwrap(), 0);
+        assert_eq!(m.memory.read_u64(voidw + 72).unwrap(), 1);
+        for (off, v) in [
+            (8, 0x80000004ffffffff),
+            (16, 0),
+            (24, 0),
+            (32, 0),
+            (40, 0),
+            (48, 1),
+            (56, !1u64),
+        ] {
+            assert_eq!(m.memory.read_u64(set + off).unwrap(), v);
+        }
+        assert_eq!(
+            m.stubs.resolved_symbol_name(set),
+            Some(swift_void::EMPTY_SET)
+        );
+        let src = 0x21000000;
+        let dst = src + 0x100;
+        let wrapper = src + 0x200;
+        let response = src + 0x300;
+        m.memory.map_region(src, 0x1000);
         // Date resilient MetadataResponse x0+x1: actual guest wrapper stores
         // both results, and caller can inspect the real scalar layout.
-        for(i,w)in [0xa9bf7bf3u32,0xaa0103f3,0x580000d0,0xd63f0200,0xa9000660,0xa8c17bf3,0xd65f03c0,0xd503201f].into_iter().enumerate(){m.memory.write_u32(wrapper+i as u64*4,w).unwrap();}
-        m.memory.write_u64(wrapper+32,date).unwrap();m.call_guest(wrapper,&[0x13f,response],&[],128).unwrap();
-        let dm=m.memory.read_u64(response).unwrap();assert_eq!(m.memory.read_u64(response+8).unwrap(),0);
-        m.call_guest(wrapper,&[0,response],&[],128).unwrap();
-        assert_eq!(m.memory.read_u64(response).unwrap(),dm);
-        assert_eq!(m.memory.read_u64(response+8).unwrap(),0);
-        assert_eq!(m.memory.read_u64(dm).unwrap(),0x200);assert_eq!(m.memory.read_u64(dm+8).unwrap(),nom);
-        let datew=m.memory.read_u64(dm-8).unwrap();assert_eq!(m.memory.read_u64(datew+64).unwrap(),8);assert_eq!(m.memory.read_u32(datew+80).unwrap(),7);
-        let f=(0..8).map(|i|m.memory.read_u64(thick+i*8).unwrap()).collect::<Vec<_>>();
-        let fnptr=0x120012340;let context=0x30001000;let old=0x30002000;
-        m.memory.write_u64(src,fnptr).unwrap();m.memory.write_u64(src+8,context).unwrap();m.memory.write_u64(dst+16,0xfeedface).unwrap();
-        m.call_guest(f[2],&[dst,src,0],&[],128).unwrap();assert_eq!(m.memory.read_u64(dst).unwrap(),fnptr);assert_eq!(m.memory.read_u64(dst+8).unwrap(),context);
-        m.memory.write_u64(dst+8,old).unwrap();m.call_guest(f[3],&[dst,src,0],&[],128).unwrap();
-        m.call_guest(f[1],&[dst,0],&[],128).unwrap();assert_eq!(*trace.lock().unwrap(),vec![(true,context),(true,context),(false,old),(false,context)]);
-        trace.lock().unwrap().clear();m.call_guest(f[4],&[dst,src,0],&[],128).unwrap();assert!(trace.lock().unwrap().is_empty());
-        m.memory.write_u64(dst+8,old).unwrap();m.call_guest(f[5],&[dst,src,0],&[],128).unwrap();assert_eq!(*trace.lock().unwrap(),vec![(false,old)]);
-        m.memory.write_u64(dst+8,0).unwrap();assert_eq!(m.call_guest(f[6],&[dst,1,0],&[],64).unwrap().exit_code,0);
-        m.memory.write_u64(dst,0).unwrap();m.memory.write_u64(dst+8,context).unwrap();assert_eq!(m.call_guest(f[6],&[dst,1,0],&[],64).unwrap().exit_code,1);
-        m.call_guest(f[7],&[dst,1,1,0],&[],64).unwrap();assert_eq!(m.memory.read_u64(dst+8).unwrap(),0);assert_eq!(m.memory.read_u64(dst+16).unwrap(),0xfeedface);
-        m.memory.write_u64(src,0x123456789abcdef0).unwrap();m.memory.write_u64(dst+8,0xabcdef).unwrap();
-        let copyi=m.memory.read_u64(i64w+16).unwrap();m.call_guest(copyi,&[dst,src,0],&[],64).unwrap();assert_eq!(m.memory.read_u64(dst).unwrap(),0x123456789abcdef0);assert_eq!(m.memory.read_u64(dst+8).unwrap(),0xabcdef);
-        let voidcopy=m.memory.read_u64(voidw+16).unwrap();m.call_guest(voidcopy,&[dst,src,voidfull+8],&[],64).unwrap();assert_eq!(m.memory.read_u64(dst).unwrap(),0x123456789abcdef0);
-        let get=m.memory.read_u64(voidw+48).unwrap();let settag=m.memory.read_u64(voidw+56).unwrap();
-        assert_eq!(m.call_guest(get,&[dst,0,voidfull+8],&[],64).unwrap().exit_code,0);
-        m.call_guest(settag,&[dst,1,1,voidfull+8],&[],64).unwrap();assert_eq!(m.memory.read_u64(dst).unwrap(),0x123456789abcde01);
-        assert_eq!(m.call_guest(get,&[dst,1,voidfull+8],&[],64).unwrap().exit_code,1);
-        assert!(m.call_guest(get,&[dst,2,voidfull+8],&[],64).is_err());
+        for (i, w) in [
+            0xa9bf7bf3u32,
+            0xaa0103f3,
+            0x580000d0,
+            0xd63f0200,
+            0xa9000660,
+            0xa8c17bf3,
+            0xd65f03c0,
+            0xd503201f,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            m.memory.write_u32(wrapper + i as u64 * 4, w).unwrap();
+        }
+        m.memory.write_u64(wrapper + 32, date).unwrap();
+        m.call_guest(wrapper, &[0x13f, response], &[], 128).unwrap();
+        let dm = m.memory.read_u64(response).unwrap();
+        assert_eq!(m.memory.read_u64(response + 8).unwrap(), 0);
+        m.call_guest(wrapper, &[0, response], &[], 128).unwrap();
+        assert_eq!(m.memory.read_u64(response).unwrap(), dm);
+        assert_eq!(m.memory.read_u64(response + 8).unwrap(), 0);
+        assert_eq!(m.memory.read_u64(dm).unwrap(), 0x200);
+        assert_eq!(m.memory.read_u64(dm + 8).unwrap(), nom);
+        let datew = m.memory.read_u64(dm - 8).unwrap();
+        assert_eq!(m.memory.read_u64(datew + 64).unwrap(), 8);
+        assert_eq!(m.memory.read_u32(datew + 80).unwrap(), 7);
+        let f = (0..8)
+            .map(|i| m.memory.read_u64(thick + i * 8).unwrap())
+            .collect::<Vec<_>>();
+        let fnptr = 0x120012340;
+        let context = 0x30001000;
+        let old = 0x30002000;
+        m.memory.write_u64(src, fnptr).unwrap();
+        m.memory.write_u64(src + 8, context).unwrap();
+        m.memory.write_u64(dst + 16, 0xfeedface).unwrap();
+        m.call_guest(f[2], &[dst, src, 0], &[], 128).unwrap();
+        assert_eq!(m.memory.read_u64(dst).unwrap(), fnptr);
+        assert_eq!(m.memory.read_u64(dst + 8).unwrap(), context);
+        m.memory.write_u64(dst + 8, old).unwrap();
+        m.call_guest(f[3], &[dst, src, 0], &[], 128).unwrap();
+        m.call_guest(f[1], &[dst, 0], &[], 128).unwrap();
+        assert_eq!(
+            *trace.lock().unwrap(),
+            vec![
+                (true, context),
+                (true, context),
+                (false, old),
+                (false, context)
+            ]
+        );
+        trace.lock().unwrap().clear();
+        m.call_guest(f[4], &[dst, src, 0], &[], 128).unwrap();
+        assert!(trace.lock().unwrap().is_empty());
+        m.memory.write_u64(dst + 8, old).unwrap();
+        m.call_guest(f[5], &[dst, src, 0], &[], 128).unwrap();
+        assert_eq!(*trace.lock().unwrap(), vec![(false, old)]);
+        m.memory.write_u64(dst + 8, 0).unwrap();
+        assert_eq!(
+            m.call_guest(f[6], &[dst, 1, 0], &[], 64).unwrap().exit_code,
+            0
+        );
+        m.memory.write_u64(dst, 0).unwrap();
+        m.memory.write_u64(dst + 8, context).unwrap();
+        assert_eq!(
+            m.call_guest(f[6], &[dst, 1, 0], &[], 64).unwrap().exit_code,
+            1
+        );
+        m.call_guest(f[7], &[dst, 1, 1, 0], &[], 64).unwrap();
+        assert_eq!(m.memory.read_u64(dst + 8).unwrap(), 0);
+        assert_eq!(m.memory.read_u64(dst + 16).unwrap(), 0xfeedface);
+        m.memory.write_u64(src, 0x123456789abcdef0).unwrap();
+        m.memory.write_u64(dst + 8, 0xabcdef).unwrap();
+        let copyi = m.memory.read_u64(i64w + 16).unwrap();
+        m.call_guest(copyi, &[dst, src, 0], &[], 64).unwrap();
+        assert_eq!(m.memory.read_u64(dst).unwrap(), 0x123456789abcdef0);
+        assert_eq!(m.memory.read_u64(dst + 8).unwrap(), 0xabcdef);
+        let voidcopy = m.memory.read_u64(voidw + 16).unwrap();
+        m.call_guest(voidcopy, &[dst, src, voidfull + 8], &[], 64)
+            .unwrap();
+        assert_eq!(m.memory.read_u64(dst).unwrap(), 0x123456789abcdef0);
+        let get = m.memory.read_u64(voidw + 48).unwrap();
+        let settag = m.memory.read_u64(voidw + 56).unwrap();
+        assert_eq!(
+            m.call_guest(get, &[dst, 0, voidfull + 8], &[], 64)
+                .unwrap()
+                .exit_code,
+            0
+        );
+        m.call_guest(settag, &[dst, 1, 1, voidfull + 8], &[], 64)
+            .unwrap();
+        assert_eq!(m.memory.read_u64(dst).unwrap(), 0x123456789abcde01);
+        assert_eq!(
+            m.call_guest(get, &[dst, 1, voidfull + 8], &[], 64)
+                .unwrap()
+                .exit_code,
+            1
+        );
+        assert!(m.call_guest(get, &[dst, 2, voidfull + 8], &[], 64).is_err());
     }
 
     #[test]
     fn conformance_index_accepts_only_file_backed_relative_image_records() {
-        let data=fixture();let mut macho=parse(&data).unwrap();
-        let seg=macho.segments.iter().find(|s|s.name=="__TEXT"&&s.filesize>=256).unwrap().clone();
-        let first=seg.vmaddr+64;let good=seg.vmaddr+128;
-        macho.sections.push(wineglass_macho::Section{name:"__swift5_proto".into(),segname:"__TEXT".into(),addr:first,size:16,offset:0,align:2,flags:0,reserved1:0,reserved2:0});
-        let mut mem=GuestMemory::new();mem.map_region(seg.vmaddr,seg.vmsize);mem.map_region(0x60000000,4096);
-        for (i,target) in [good,good,0x60000000,0].into_iter().enumerate(){let field=first+4*i as u64;
-            if target!=0{mem.write_u32(field,(target as i64-field as i64) as i32 as u32).unwrap();}}
-        let descriptors=swift_conformance_index::collect(&macho,data.len(),&mem);assert_eq!(descriptors,vec![good]);
-        mem.set_swift_conformance_descriptors(descriptors);assert_eq!(mem.swift_conformance_descriptors(),&[good]);
+        let data = fixture();
+        let mut macho = parse(&data).unwrap();
+        let seg = macho
+            .segments
+            .iter()
+            .find(|s| s.name == "__TEXT" && s.filesize >= 256)
+            .unwrap()
+            .clone();
+        let first = seg.vmaddr + 64;
+        let good = seg.vmaddr + 128;
+        macho.sections.push(wineglass_macho::Section {
+            name: "__swift5_proto".into(),
+            segname: "__TEXT".into(),
+            addr: first,
+            size: 16,
+            offset: 0,
+            align: 2,
+            flags: 0,
+            reserved1: 0,
+            reserved2: 0,
+        });
+        let mut mem = GuestMemory::new();
+        mem.map_region(seg.vmaddr, seg.vmsize);
+        mem.map_region(0x60000000, 4096);
+        for (i, target) in [good, good, 0x60000000, 0].into_iter().enumerate() {
+            let field = first + 4 * i as u64;
+            if target != 0 {
+                mem.write_u32(field, (target as i64 - field as i64) as i32 as u32)
+                    .unwrap();
+            }
+        }
+        let descriptors = swift_conformance_index::collect(&macho, data.len(), &mem);
+        assert_eq!(descriptors, vec![good]);
+        mem.set_swift_conformance_descriptors(descriptors);
+        assert_eq!(mem.swift_conformance_descriptors(), &[good]);
     }
 
     #[test]
@@ -1179,7 +1713,9 @@ mod tests {
             .find(|seg| seg.name != "__PAGEZERO" && seg.vmsize >= 32)
             .unwrap()
             .vmaddr;
-        macho.libraries.push("/usr/lib/swift/libswiftCore.dylib".into());
+        macho
+            .libraries
+            .push("/usr/lib/swift/libswiftCore.dylib".into());
         let ordinal = macho.libraries.len() as i64;
         for (off, name) in [(0, "_$sSiN"), (8, "_$sSiN"), (16, "_$sSbN")] {
             macho.imports.push(wineglass_macho::Import {
@@ -1192,7 +1728,11 @@ mod tests {
         }
         let stubs = StubRegistry::with_builtins();
         let plan = build_plan(&macho, &stubs).unwrap();
-        let int_stub = plan.resolved_imports.iter().find(|r| r.name == "_$sSiN").unwrap();
+        let int_stub = plan
+            .resolved_imports
+            .iter()
+            .find(|r| r.name == "_$sSiN")
+            .unwrap();
         assert!(int_stub.known);
         let int_stub = int_stub.stub_addr;
         let m = load(&macho, &data, stubs).unwrap();
