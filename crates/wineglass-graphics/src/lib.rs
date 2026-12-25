@@ -13,6 +13,8 @@ mod log_close_event;
 pub mod scene;
 pub mod shell;
 pub mod vulkan_rgba_batch;
+#[cfg(windows)]
+pub mod window_identity;
 mod window_preferences;
 
 pub use scene::{CalcCore, CalcKey, ColorRgba, Rect, SceneNode, TextAlign};

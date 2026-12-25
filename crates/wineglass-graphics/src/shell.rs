@@ -2216,6 +2216,8 @@ pub fn run_shell_with_guest_lifecycle(
         #[cfg(windows)]
         LogConsoleClosed,
     }
+    #[cfg(windows)]
+    crate::window_identity::set_game_process_id(&config.title);
     let event_loop = EventLoopBuilder::<ShellEvent>::with_user_event()
         .build()
         .map_err(|e| ShellError::Window(e.to_string()))?;
@@ -2225,11 +2227,14 @@ pub fn run_shell_with_guest_lifecycle(
     let (window_width, window_height) = window_preferences.scaled_size(dimensions);
     let (minimum_width, minimum_height) = window_preferences.minimum_size(dimensions);
     let base_title = format!("iComputer — {}", config.title);
-    let window = WindowBuilder::new()
+    let builder = WindowBuilder::new()
         .with_maximized(std::env::var_os("WINEGLASS_WINDOW_MAXIMIZED").is_some())
         .with_title(&base_title)
         .with_inner_size(winit::dpi::LogicalSize::new(window_width, window_height))
-        .with_min_inner_size(winit::dpi::LogicalSize::new(minimum_width, minimum_height))
+        .with_min_inner_size(winit::dpi::LogicalSize::new(minimum_width, minimum_height));
+    #[cfg(windows)]
+    let builder = crate::window_identity::with_icon(builder, crate::window_identity::game_icon());
+    let window = builder
         .build(&event_loop)
         .map_err(|e| ShellError::Window(e.to_string()))?;
     // Leak the window so the wgpu surface can be 'static for the event loop.
