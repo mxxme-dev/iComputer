@@ -80,3 +80,11 @@ $env:WINEGLASS_LIVE_DISPLAY_TIMEOUT_MS = "60000"
 ```
 
 The local keychain is volatile and guest-only; offline networking reports failures rather than inventing successful requests. No account login, cloud save, purchasing, or online content is verified. The live watchdog is bounded; a long callback may appear frozen during startup. The experimental generation-stamped decoded-block cache remains opt-in (`WINEGLASS_FAST_DECODED_BLOCKS=1` and `WINEGLASS_FAST_DECODED_GENERATIONS=1`); game-level performance of that mode is not verified.
+
+## Subway Surfers startup and CPU tracing
+
+The locally supplied unencrypted 3.72.0 IPA reaches Tap to Play offline on Windows, but the latest test cannot yet complete gameplay because the haptics worker faults. Startup can take several minutes; observed splash rates are around 1–3 FPS, not a gameplay benchmark. The global dispatch queue, Swift metadata and allocator changes have regression coverage but do not establish full app compatibility.
+
+The opt-in CPU paths `WINEGLASS_FAST_BIT_REVERSE=1`, `WINEGLASS_FAST_INLINE_BITSET_COMPARE=1`, and `WINEGLASS_FAST_AUDIO_DSP=1` use guarded instruction matches and retain scalar fallback. The ASTC cache (`WINEGLASS_ASTC_CACHE=1`, `WINEGLASS_SUBWAY_ASTC_CACHE=1`) only replays validated guest-decoded pixels for verified code profiles; it is not a general native ASTC decoder. `WINEGLASS_NATIVE_SWIFT_ARC=1` is an experimental compatibility option, not a performance switch. Nothing here guarantees phone-like performance.
+
+For developer diagnostics, `WINEGLASS_TRACE_SCRATCH_PRESSURE=1` reports first scratch overflow or exhaustion and source allocation attribution. `WINEGLASS_TRACE_SUBWAY_BOOTSTRAP=1` records recognized startup stages for the verified target. Use diagnostics only when needed and review logs before sharing. The current bounded scratch fallback mitigates address-space exhaustion but does not fix retained Metal buffer lifetimes.

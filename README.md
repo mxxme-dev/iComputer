@@ -85,6 +85,7 @@ Framework coverage is expanding through a large wiring pass. Many Foundation, UI
 | Crossy Road | `Working` | Local gameplay, rendering and touch controls work; Startup is slow and FPS is currently low; performance needs optimization. |
 | Jetpack Joyride 1.104.1 | `Fully working (offline)` | Boots into the title screen and playable local gameplay with the original world, player and touch controls. Startup can still be slow; online services are not verified. See [performance notes](docs/PERFORMANCE.md#jetpack-joyride-offline-compatibility). |
 | Hill Climb Racing 1.69.0 | `Working (offline)` | Boots to the menu and supports local driving, terrain rendering, controls and coin collection. Tested on Windows; other stages, audio and online features are not fully verified. |
+| Subway Surfers 3.72.0 | `Experimental / not playable yet` | Windows offline startup reaches Tap to Play and renders the gameplay HUD after input. The latest run still stops in the haptics worker; loading and frame rate are slow. Gameplay and online services are not verified. |
 | Minecraft 1.26.52 | `Blocked` | Blocked by the current 512 MiB in-memory bundle limit. Needs streaming bundle loading. |
 | Hotline Miami 0.6.0 | `Blocked` | Exits without creating a key `UIWindow`. Needs deeper UIKit lifecycle work. |
 | Terraria 1.4.5.6 | `Blocked` | Blocked by unsupported embedded dynamic libraries, including `UnityFramework`. |

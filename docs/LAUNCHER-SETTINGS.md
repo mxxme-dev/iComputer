@@ -25,7 +25,7 @@ Invalid values fall back only for the affected setting. Presence of `WINEGLASS_W
 
 ## Performance settings
 
-New installations and older preference files retain their original compatibility defaults: acceleration switches off and one software raster worker, unless previously saved options were enabled. **Enable acceleration** activates the CPU, ASTC and Metal preview options below; **Reset acceleration** restores their defaults. Display, sound output, networking, diagnostic settings and the separate OpenGL ES previews are unchanged. The settings are passed to the next app only.
+New installations and older preference files retain their original compatibility defaults: acceleration switches off and one software raster worker, unless previously saved options were enabled. **Enable acceleration** activates the CPU, ASTC and Metal preview options below; **Reset acceleration** restores their defaults. Display, sound output, networking, diagnostic settings, experimental Swift compatibility and the separate OpenGL ES previews are unchanged. The settings are passed to the next app only.
 
 | Setting | Worker environment when enabled | Effective behavior |
 |---|---|---|
@@ -35,12 +35,18 @@ New installations and older preference files retain their original compatibility
 | Scalar FP memory | `WINEGLASS_FAST_SCALAR_FP_MEMORY=1` | Scalar floating-point load/store path (also enabled by the GL effect performance option). |
 | String fast paths | `WINEGLASS_FAST_STRING_PATHS=1` | Supported guest string operations. |
 | GC scan acceleration | `WINEGLASS_FAST_GC_SCAN=1` | Verified pointer-rejection loops, without skipping collection. |
-| Guest audio DSP fast paths | `WINEGLASS_FAST_AUDIO_DSP=1` | Verified DSP loops, independent of host audio output. |
-| ASTC decode | Guest: unset; Verified cache: `WINEGLASS_ASTC_CACHE=1`; Native + cache: also `WINEGLASS_ASTC_NATIVE=1` | Only the compatible runtime-verified Crossy Road decoder. Disabled while detailed guest callback profiling is active. |
+| Fast bit operations | `WINEGLASS_FAST_BIT_REVERSE=1` | Verified guest bit-reversal, index and integer-length loops. |
+| Fast bitset comparisons | `WINEGLASS_FAST_INLINE_BITSET_COMPARE=1` | Matching guest bitset equality/search loops with checked memory and instruction budgets. |
+| Guest audio DSP fast paths | `WINEGLASS_FAST_AUDIO_DSP=1` | Verified DSP loops, including supported stereo mixing, independent of host audio output. |
+| ASTC decode | Guest: unset; Verified cache: `WINEGLASS_ASTC_CACHE=1` and `WINEGLASS_SUBWAY_ASTC_CACHE=1`; Native + cache: also `WINEGLASS_ASTC_NATIVE=1` | Runtime-verified Crossy Road and Subway Surfers decoder profiles only; the native decoder is restricted to eligible Crossy Road profiles. Other decoders use guest execution. Disabled while detailed guest callback profiling is active. |
 | GPU draw batches | `WINEGLASS_METAL_GPU_BATCH=1` | Compatible Metal work uses GPU batches; other draws use software. Experimental. |
 | Software raster workers | `WINEGLASS_METAL_RASTER_THREADS=2`, `3` or `4`; unset for 1 | Supported large software draws, limited by available host cores; applies to GPU fallback. |
 
-The separate OpenGL ES previews retain the existing dependency guards: wide Vulkan batches need the Vulkan framebuffer preview, effect readback reuse needs that same preview, and resident plain targets need resident presentation. Developer settings expose independent asset phase profiling, detailed guest callback profiling, and rejected GL shader tracing. These options add local diagnostic detail and can affect timings. See [Performance](PERFORMANCE.md).
+The separate OpenGL ES previews retain the existing dependency guards: wide Vulkan batches need the Vulkan framebuffer preview, effect readback reuse needs that same preview, and resident plain targets need resident presentation. Developer settings expose independent asset phase profiling, detailed guest callback profiling, and rejected GL shader tracing. These options add local diagnostic detail and can affect timings. Debug logging also enables bounded scratch-memory pressure reporting and verified target bootstrap progress. See [Performance](PERFORMANCE.md).
+
+## Compatibility preview
+
+- **Developer: Experimental Swift object support** (`WINEGLASS_NATIVE_SWIFT_ARC=1`) enables additional verified Swift object lifetime, collection and bridge handling used by newer Swift apps. It is off by default, independent of acceleration and debug logging, and does not imply full Swift SDK support. Disable it if an app regresses.
 
 ## Other worker options
 
