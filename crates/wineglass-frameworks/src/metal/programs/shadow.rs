@@ -120,6 +120,7 @@ impl Transform {
             mask: [0.; 4],
             uv2: [0.; 2],
             extra: 0.,
+            aux: [0.; 6],
             field: [0.; 4],
         })
     }
@@ -201,6 +202,7 @@ impl LegacyTransform {
             mask: [0.; 4],
             uv2: [0.; 2],
             extra: 0.,
+            aux: [0.; 6],
             field: [0.; 4],
         })
     }

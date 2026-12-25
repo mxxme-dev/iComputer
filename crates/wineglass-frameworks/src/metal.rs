@@ -1,5 +1,6 @@
 //! Guest-memory Metal operations and software rendering for supported shader stages.
 mod gpu_batch;
+mod metadata;
 mod programs;
 pub(super) mod render;
 mod sprite_shader;
@@ -88,6 +89,7 @@ pub(super) struct State {
     pub(super) render: render::Render,
     queues: HashSet<u64>,
     buffers: HashMap<u64, (u64, u64)>,
+    metadata: metadata::Metadata,
     commands: HashMap<u64, Command>,
     encoders: HashMap<u64, u64>,
     discard_after_encoder: HashMap<u64, [u64; 2]>,
@@ -212,6 +214,9 @@ pub(super) fn message(
     let device = g.metal.device?;
     let [id, _, a, b, c, d, e, ..] = args;
     let ret = |value| Some(StubOutcome::Return(value));
+    if let Some(value) = metadata::send(g, sel, args, mem) {
+        return ret(value);
+    }
     if let Some(value) = programs::send(g, sel, args, mem) {
         return Some(value);
     }
@@ -235,7 +240,7 @@ pub(super) fn message(
                     return ret(0);
                 }
                 let data = if copy {
-                    let Ok(bytes) = mem.read_bytes(a, len as usize) else {
+                    let Ok(bytes) = mem.read_contiguous_bytes(a, len as usize) else {
                         return ret(0);
                     };
                     Some(bytes)
@@ -282,6 +287,8 @@ pub(super) fn message(
             "device" => ret(device),
             "contents" => ret(ptr),
             "length" | "allocatedSize" => ret(size),
+            // Every allocated buffer has CPU-visible guest memory; report shared storage.
+            "storageMode" => ret(0),
             _ => None,
         };
     }
@@ -374,6 +381,7 @@ pub(super) fn message(
                 // Invalid work never executes. Submission still completes the
                 // actual guest blocks once, with an observable error status.
                 cmd.status = 5;
+                g.metal.metadata.close_groups(id);
                 cmd.work.clear();
                 if let Some(drawable) = cmd.present.take() {
                     g.metal.render.abandon_drawable(drawable);
@@ -424,6 +432,7 @@ pub(super) fn message(
                     }
                     return Some(finish(id, cmd, mem));
                 }
+                g.metal.metadata.close_groups(id);
                 let work_start = g
                     .metal
                     .sampled_commits
@@ -529,6 +538,7 @@ pub(super) fn message(
                     }
                 }
             }
+            g.metal.metadata.close_groups(id);
             g.metal.programs.end(id);
             g.metal.encoders.remove(&id);
             return ret(0);

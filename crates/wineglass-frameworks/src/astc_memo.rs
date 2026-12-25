@@ -19,6 +19,57 @@ const WORKER: u64 = 0xfda298;
 const UUID: [u8; 16] = [
     0x5f, 0x89, 0x21, 0x79, 0xcc, 0xad, 0x30, 0x91, 0x85, 0xbf, 0x4d, 0x98, 0x89, 0xd3, 0xfe, 0xf8,
 ];
+const SUBWAY_UUID: [u8; 16] = [
+    0xe8, 0xe6, 0xbc, 0x80, 0x63, 0xd4, 0x3a, 0xa7, 0xa8, 0x46, 0xa7, 0xcd, 0x39, 0x0e, 0x22, 0x1b,
+];
+const CROSSY_SITES: [u64; 6] = [START, FINISH, PHYSICAL, SYMBOLIC, STORE, CHUNK_DONE];
+const SUBWAY_SITES: [u64; 6] = [
+    0x1d3ad28, 0x1d3adc4, 0x252d944, 0x252d97c, 0x252d9a0, 0x252d9bc,
+];
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    Crossy,
+    Subway,
+}
+impl Profile {
+    fn sites(self) -> [u64; 6] {
+        match self {
+            Self::Crossy => CROSSY_SITES,
+            Self::Subway => SUBWAY_SITES,
+        }
+    }
+    fn site(self, pc: u64) -> Option<u64> {
+        let off = pc.checked_sub(BASE)?;
+        self.sites()
+            .iter()
+            .position(|&n| n == off)
+            .map(|i| CROSSY_SITES[i])
+    }
+    fn worker(self) -> u64 {
+        match self {
+            Self::Crossy => WORKER,
+            Self::Subway => 0x1d3d030,
+        }
+    }
+    fn thread_offset(self) -> u64 {
+        match self {
+            Self::Crossy => 0x68,
+            Self::Subway => 0x5c,
+        }
+    }
+    fn completion_offset(self) -> u64 {
+        match self {
+            Self::Crossy => 0x104,
+            Self::Subway => 0xf4,
+        }
+    }
+    fn input_pointer(self, cpu: &CpuState, src: u64, idx: usize) -> Option<u64> {
+        match self {
+            Self::Crossy => src.checked_add(16 * idx as u64),
+            Self::Subway => cpu.sp.checked_add(0xc0),
+        }
+    }
+}
 const MAGIC: &[u8; 8] = b"WGAC0001";
 const HEADER: usize = 36;
 const MIB: usize = 1024 * 1024;
@@ -291,6 +342,7 @@ struct Job {
     owner_sp: u64,
     hit_blocks: usize,
     seen: Vec<u64>,
+    input_proof: Vec<u64>,
     stores: usize,
     mode_ready: bool,
     constants: usize,
@@ -313,8 +365,8 @@ impl Job {
                 .and_then(|p| mem.read_u64(p).ok())
                 == Some(dst)
     }
-    fn from_args(cpu: &CpuState, mem: &GuestMemory) -> Option<(u64, Self)> {
-        if cpu.x[1] != BASE + WORKER
+    fn from_args(profile: Profile, cpu: &CpuState, mem: &GuestMemory) -> Option<(u64, Self)> {
+        if cpu.x[1] != BASE + profile.worker()
             || !matches!(cpu.x[21], 130 | 134)
             || cpu.x[23] != 8
             || cpu.x[26] != 8
@@ -345,7 +397,7 @@ impl Job {
         {
             return None;
         }
-        let threads = mem.read_u32(ctx + 0x68).ok()?;
+        let threads = mem.read_u32(ctx + profile.thread_offset()).ok()?;
         if !(1..=256).contains(&threads) || cpu.x[3] != u64::from(threads) {
             return None;
         }
@@ -359,6 +411,15 @@ impl Job {
             || !mem.is_mapped(dst, s.outputs() as u64)
         {
             return None;
+        }
+        if profile == Profile::Subway {
+            let planes = mem.read_u64(image + 16).ok()?;
+            // No output/input alias with caller job packet, context or image header.
+            for (p, n) in [(args, 32), (ctx, 0x10c), (image, 24), (planes, 8)] {
+                if !disjoint(p, n, dst, s.outputs()) || !disjoint(p, n, src, s.inputs()) {
+                    return None;
+                }
+            }
         }
         let input = mem.read_bytes(src, s.inputs()).ok()?;
         let crc = crc32fast::hash(&input);
@@ -376,6 +437,7 @@ impl Job {
                 owner_sp: cpu.sp,
                 hit_blocks: 0,
                 seen: vec![0; s.blocks().div_ceil(64)],
+                input_proof: vec![0; s.blocks().div_ceil(64)],
                 stores: 0,
                 mode_ready: false,
                 constants: 0,
@@ -451,6 +513,7 @@ struct Entry {
     solid: bool,
 }
 struct Memo {
+    profile: Profile,
     dir: PathBuf,
     record_only: bool,
     native_mode: bool,
@@ -495,13 +558,16 @@ impl Memo {
         }
     }
     fn on_call(&mut self, pc: u64, cpu: &mut CpuState, mem: &mut GuestMemory) -> bool {
-        match pc - BASE {
+        let Some(site) = self.profile.site(pc) else {
+            return false;
+        };
+        match site {
             START => {
                 // The caller schedules, waits, resets and recycles its own context.
                 if self.jobs.len() >= 4 {
                     return false;
                 }
-                let Some((ctx, j)) = Job::from_args(cpu, mem) else {
+                let Some((ctx, j)) = Job::from_args(self.profile, cpu, mem) else {
                     return false;
                 };
                 let active: usize = self.jobs.values().map(|v| v.shape.file_len()).sum();
@@ -523,8 +589,11 @@ impl Memo {
                 // This point is before the pool reset but after the Unity wait.
                 // All blocks must actually have completed; incomplete images
                 // (e.g. unsupported startup workers) never enter the cache.
-                if mem.read_u32(ctx + 0x104).ok() != Some(n)
-                    || mem.read_u32(ctx + 0x108).ok() != Some(n)
+                if mem.read_u32(ctx + self.profile.completion_offset()).ok() != Some(n)
+                    || mem
+                        .read_u32(ctx + self.profile.completion_offset() + 4)
+                        .ok()
+                        != Some(n)
                     || !Job::header(mem, j.image, j.shape, j.dst)
                     || mem.read_bytes(j.src, j.shape.inputs()).ok().as_deref() != Some(&j.input[..])
                 {
@@ -580,13 +649,53 @@ impl Memo {
                         }
                     }
                 }
+                let idx = cpu.x[21] as usize;
+                // Subway's physical decoder receives a stack copy of the input block.
+                // Certify both the copy and original source against the exact recorded
+                // bytes, even while recording; no unverified store can enter the cache.
+                if self.profile == Profile::Subway {
+                    if idx < j.shape.blocks() {
+                        j.input_proof[idx / 64] &= !(1u64 << (idx % 64));
+                    }
+                    if fp != j.shape.fp
+                        || idx >= j.shape.blocks()
+                        || cpu.x[24] != j.src
+                        || cpu.x[20] != (16 * idx) as u64
+                        || cpu.x[28].checked_add(8).is_none()
+                        || mem.read_u64(cpu.x[28]).ok() != Some(1u64 << 32)
+                        || mem.read_u64(cpu.x[28] + 8).ok() != Some((3u64 << 32) | 2)
+                        || !disjoint(cpu.sp, 0xbd0, j.dst, j.shape.outputs())
+                        || !disjoint(cpu.sp, 0xbd0, j.src, j.shape.inputs())
+                        || !disjoint(cpu.x[28], 16, j.dst, j.shape.outputs())
+                        || !disjoint(cpu.x[28], 16, j.src, j.shape.inputs())
+                        || Some(cpu.x[1]) != self.profile.input_pointer(cpu, j.src, idx)
+                        || cpu.x[25] != (idx % j.shape.nx()) as u64
+                        || cpu.x[26] != (idx / j.shape.nx()) as u64
+                        || cpu.x[27] != 0
+                        || cpu.sp.checked_add(0x40).and_then(|a| mem.read_u64(a).ok())
+                            != Some(j.image)
+                        || !Job::header(mem, j.image, j.shape, j.dst)
+                    {
+                        return false;
+                    }
+                    let i = idx * 16;
+                    if mem.read_bytes(cpu.x[1], 16).ok().as_deref() != Some(&j.input[i..i + 16])
+                        || mem.read_bytes(j.src + i as u64, 16).ok().as_deref()
+                            != Some(&j.input[i..i + 16])
+                    {
+                        return false;
+                    }
+                    j.input_proof[idx / 64] |= 1u64 << (idx % 64);
+                }
                 if self.record_only || fp != j.shape.fp {
                     return false;
                 }
-                let idx = cpu.x[21] as usize;
                 let solid = if j.cached.is_some() {
                     None
                 } else {
+                    if self.profile == Profile::Subway {
+                        return false;
+                    }
                     let Some(key) = ConstantKey::from(j.shape, &j.input, idx) else {
                         return false;
                     };
@@ -597,7 +706,7 @@ impl Memo {
                 };
                 if idx >= j.shape.blocks()
                     || cpu.x[24] != j.src
-                    || cpu.x[1] != j.src + (16 * idx) as u64
+                    || Some(cpu.x[1]) != self.profile.input_pointer(cpu, j.src, idx)
                     || cpu.x[25] != (idx % j.shape.nx()) as u64
                     || cpu.x[26] != (idx / j.shape.nx()) as u64
                     || cpu.x[27] != 0
@@ -631,13 +740,15 @@ impl Memo {
                 let Some(e) = self.stages.get_mut(&cpu.sp) else {
                     // Record only if each distinct original store actually ran with this
                     // worker's exact FP control, plane, identity swizzle, and coordinates.
-                    if pc - BASE == STORE {
+                    if site == STORE {
                         if let Some(j) = self.jobs.get_mut(&cpu.x[23]) {
                             let idx = cpu.x[21] as usize;
                             if j.cached.is_none()
                                 && j.mode_ready
                                 && cpu.fp_control_register() == j.shape.fp
                                 && idx < j.shape.blocks()
+                                && (self.profile == Profile::Crossy
+                                    || j.input_proof[idx / 64] & (1u64 << (idx % 64)) != 0)
                                 && cpu.x[0] == j.image
                                 && cpu.x[3] == (idx % j.shape.nx() * j.shape.b) as u64
                                 && cpu.x[4] == (idx / j.shape.nx() * j.shape.b) as u64
@@ -647,7 +758,8 @@ impl Memo {
                                 && mem.read_u64(cpu.x[6] + 8).ok() == Some((3u64 << 32) | 2)
                             {
                                 j.mark_stored(idx);
-                                if !self.record_only
+                                if self.profile == Profile::Crossy
+                                    && !self.record_only
                                     && self.samples.len() < 1024
                                     && self.constants.len() < MAX_CONSTANTS
                                 {
@@ -672,11 +784,11 @@ impl Memo {
                 if e.ctx != cpu.x[23] || e.idx != cpu.x[21] as usize {
                     return false;
                 }
-                if pc - BASE == SYMBOLIC && e.stage == 1 {
+                if site == SYMBOLIC && e.stage == 1 {
                     e.stage = 2;
                     return true;
                 }
-                if pc - BASE == STORE && e.stage == 2 {
+                if site == STORE && e.stage == 2 {
                     if let Some(j) = self.jobs.get_mut(&e.ctx) {
                         j.hit_blocks += 1;
                         if e.solid {
@@ -699,7 +811,17 @@ impl Memo {
 }
 
 pub fn install(machine: &mut Machine, cache_root: &Path) {
-    let mode = std::env::var("WINEGLASS_ASTC_CACHE").unwrap_or_default();
+    let mem = &machine.memory;
+    let profile = match mem.read_bytes(BASE + 0x1488, 16).ok().as_deref() {
+        Some(x) if x == UUID => Profile::Crossy,
+        Some(x) if x == SUBWAY_UUID => Profile::Subway,
+        _ => return,
+    };
+    let mode = std::env::var(match profile {
+        Profile::Crossy => "WINEGLASS_ASTC_CACHE",
+        Profile::Subway => "WINEGLASS_SUBWAY_ASTC_CACHE",
+    })
+    .unwrap_or_default();
     if !matches!(mode.as_str(), "record" | "1")
         || env!("WINEGLASS_ASTC_CACHE_EPOCH") == "unavailable"
         || machine.trace
@@ -708,21 +830,33 @@ pub fn install(machine: &mut Machine, cache_root: &Path) {
     {
         return;
     }
-    let mem = &machine.memory;
-    if mem.read_bytes(BASE + 0x1488, 16).ok().as_deref() != Some(&UUID[..]) {
-        return;
-    }
     // Verify caller ABI, worker arguments, identity swizzle, block-control loop,
     // pixel implementation and pool configuration, not just an address or title.
-    for (off, n, crc) in [
-        (0xfd7b34, 0x274, 0x0c3206e4),
-        (0xfd9a60, 0xf4, 0xd0ac3519),
-        (WORKER, 0x40, 0x6b67eaa5),
-        (0x1a46c98, 0x294, 0x15c30627),
-        (0x5bc9350, 16, 0x278eafa9),
-        (0x1a44b44, 0x60, 0x8ca39868),
-        (0x1a47734, 0x60, 0xdec01680),
-    ] {
+    let spans: &[(u64, usize, u32)] = match profile {
+        Profile::Crossy => &[
+            (0xfd7b34, 0x274, 0x0c3206e4),
+            (0xfd9a60, 0xf4, 0xd0ac3519),
+            (WORKER, 0x40, 0x6b67eaa5),
+            (0x1a46c98, 0x294, 0x15c30627),
+            (0x5bc9350, 16, 0x278eafa9),
+            (0x1a44b44, 0x60, 0x8ca39868),
+            (0x1a47734, 0x60, 0xdec01680),
+        ],
+        Profile::Subway => &[
+            (0x1d3ab58, 0xf80, 0x1bc43247),
+            (0x1d3c7ec, 0x11c, 0x7182183e),
+            (0x1d3c908, 0xbc, 0x88eb8b8e),
+            (0x1d3d030, 0x40, 0xafb4e7fc),
+            (0x252d76c, 0x298, 0x0c10b4a8),
+            (0x61263b0, 16, 0x278eafa9),
+            (0x252aa88, 0xf50, 0x953121d4),
+            (0x252e19c, 0x584, 0x06ebc8d8),
+            (0x252da58, 0x678, 0x3501d10d),
+            (0x252e0d0, 0x6c, 0x4fdd369f),
+            (0x252da04, 0x18, 0x33af63cd),
+        ],
+    };
+    for &(off, n, crc) in spans {
         if !mem
             .read_bytes(BASE + off, n)
             .is_ok_and(|b| crc32fast::hash(&b) == crc)
@@ -738,7 +872,10 @@ pub fn install(machine: &mut Machine, cache_root: &Path) {
             return;
         }
     }
-    let dir = cache_root.join("astc-guest-v1-5f892179");
+    let dir = cache_root.join(match profile {
+        Profile::Crossy => "astc-guest-v1-5f892179",
+        Profile::Subway => "astc-guest-v1-e8e6bc80",
+    });
     if fs::create_dir_all(&dir).is_err() || !plain_dir(&dir) {
         return;
     }
@@ -750,9 +887,11 @@ pub fn install(machine: &mut Machine, cache_root: &Path) {
         }
     }
     let mut memo = Memo {
+        profile,
         dir,
         record_only: mode == "record",
-        native_mode: mode == "1"
+        native_mode: profile == Profile::Crossy
+            && mode == "1"
             && std::env::var_os("WINEGLASS_ASTC_NATIVE").as_deref()
                 == Some(std::ffi::OsStr::new("1")),
         jobs: HashMap::new(),
@@ -763,14 +902,11 @@ pub fn install(machine: &mut Machine, cache_root: &Path) {
     };
     eprintln!(
         "[astc-cache] exact guest texture cache enabled (mode {mode}, cold constants {}, epoch {})",
-        !memo.record_only,
+        profile == Profile::Crossy && !memo.record_only,
         env!("WINEGLASS_ASTC_CACHE_EPOCH")
     );
     machine.native_calls = Some((
-        [START, FINISH, PHYSICAL, SYMBOLIC, STORE, CHUNK_DONE]
-            .into_iter()
-            .map(|x| BASE + x)
-            .collect(),
+        profile.sites().into_iter().map(|x| BASE + x).collect(),
         Box::new(move |pc, cpu, mem| memo.on_call(pc, cpu, mem)),
     ));
 }
@@ -828,6 +964,7 @@ mod tests {
     }
     fn memo(dir: &Path) -> Memo {
         Memo {
+            profile: Profile::Crossy,
             dir: dir.to_owned(),
             record_only: false,
             native_mode: false,
@@ -843,6 +980,101 @@ mod tests {
             fs::remove_file(e.unwrap().path()).unwrap()
         }
         fs::remove_dir(dir).unwrap()
+    }
+
+    #[test]
+    fn subway_record_replay_requires_real_stack_copy_and_exact_completion() {
+        let dir = directory("subway");
+        let (mut m, mut cpu, s, src, rgba) = fixture(4);
+        let mut memo = memo(&dir);
+        memo.profile = Profile::Subway;
+        memo.record_only = true;
+        m.write_u32(CTX + 0x5c, 2).unwrap();
+        cpu.x[1] = BASE + Profile::Subway.worker();
+        // Destination overlapping the context or header cannot create a job.
+        m.write_u64(PLANES, CTX).unwrap();
+        assert!(!memo.on_call(BASE + SUBWAY_SITES[0], &mut cpu, &mut m));
+        assert!(memo.jobs.is_empty());
+        m.write_u64(PLANES, DST).unwrap();
+        assert!(!memo.on_call(BASE + SUBWAY_SITES[0], &mut cpu, &mut m));
+        assert!(memo.jobs.contains_key(&CTX));
+        let original = cpu.x;
+        m.write_u64(0x1e00, 1u64 << 32).unwrap();
+        m.write_u64(0x1e08, (3u64 << 32) | 2).unwrap();
+        let physical = |m: &mut GuestMemory, cpu: &mut CpuState, i: usize| {
+            cpu.x[23] = CTX;
+            cpu.x[24] = SRC;
+            cpu.x[21] = i as u64;
+            cpu.x[20] = (16 * i) as u64;
+            cpu.x[1] = SP + 0xc0;
+            cpu.x[25] = (i % s.nx()) as u64;
+            cpu.x[26] = (i / s.nx()) as u64;
+            cpu.x[27] = 0;
+            cpu.x[28] = 0x1e00;
+            m.write_bytes(SP + 0xc0, &src[i * 16..i * 16 + 16]).unwrap();
+        };
+        for i in 0..s.blocks() {
+            physical(&mut m, &mut cpu, i);
+            assert!(!memo.on_call(BASE + SUBWAY_SITES[2], &mut cpu, &mut m));
+            cpu.x[0] = IMAGE;
+            cpu.x[3] = (i % s.nx() * s.b) as u64;
+            cpu.x[4] = (i / s.nx() * s.b) as u64;
+            cpu.x[5] = 0;
+            cpu.x[6] = 0x1e00;
+            assert!(!memo.on_call(BASE + SUBWAY_SITES[4], &mut cpu, &mut m));
+        }
+        cpu.x[2] = CTX;
+        // The Crossy completion aliases alone cannot publish this profile.
+        m.write_u32(CTX + 0x104, s.blocks() as u32).unwrap();
+        m.write_u32(CTX + 0x108, s.blocks() as u32).unwrap();
+        assert!(!memo.on_call(BASE + SUBWAY_SITES[1], &mut cpu, &mut m));
+        assert!(cached(&dir, s, &src, crc32fast::hash(&src)).is_none());
+        // A complete real record path now publishes only after all distinct stores
+        // and the correct guest counters are observed.
+        cpu.x = original;
+        assert!(!memo.on_call(BASE + SUBWAY_SITES[0], &mut cpu, &mut m));
+        for i in 0..s.blocks() {
+            physical(&mut m, &mut cpu, i);
+            assert!(!memo.on_call(BASE + SUBWAY_SITES[2], &mut cpu, &mut m));
+            cpu.x[0] = IMAGE;
+            cpu.x[3] = (i % s.nx() * s.b) as u64;
+            cpu.x[4] = (i / s.nx() * s.b) as u64;
+            cpu.x[5] = 0;
+            cpu.x[6] = 0x1e00;
+            assert!(!memo.on_call(BASE + SUBWAY_SITES[4], &mut cpu, &mut m));
+        }
+        cpu.x[2] = CTX;
+        m.write_u32(CTX + 0xf4, s.blocks() as u32).unwrap();
+        m.write_u32(CTX + 0xf8, s.blocks() as u32).unwrap();
+        assert!(!memo.on_call(BASE + SUBWAY_SITES[1], &mut cpu, &mut m));
+        assert_eq!(
+            cached(&dir, s, &src, crc32fast::hash(&src)),
+            Some(rgba.clone())
+        );
+        m.write_u32(CTX + 0xf4, 0).unwrap();
+        m.write_u32(CTX + 0xf8, 0).unwrap();
+        memo.record_only = false;
+        cpu.x = original;
+        assert!(!memo.on_call(BASE + SUBWAY_SITES[0], &mut cpu, &mut m));
+        physical(&mut m, &mut cpu, 0);
+        m.write_bytes(SP + 0xc0, &[src[0] ^ 1]).unwrap();
+        assert!(!memo.on_call(BASE + SUBWAY_SITES[2], &mut cpu, &mut m));
+        assert!(memo.stages.is_empty());
+        physical(&mut m, &mut cpu, 0);
+        m.write_bytes(SRC, &[src[0] ^ 1]).unwrap();
+        assert!(!memo.on_call(BASE + SUBWAY_SITES[2], &mut cpu, &mut m));
+        m.write_bytes(SRC, &[src[0]]).unwrap();
+        m.write_bytes(DST, &vec![0; s.outputs()]).unwrap();
+        for i in 0..s.blocks() {
+            physical(&mut m, &mut cpu, i);
+            for k in [2, 3, 4] {
+                assert!(memo.on_call(BASE + SUBWAY_SITES[k], &mut cpu, &mut m));
+            }
+        }
+        assert_eq!(m.read_bytes(DST, s.outputs()).unwrap(), rgba);
+        assert_eq!(m.read_u32(CTX + 0xf4).unwrap(), 0);
+        assert_eq!(m.read_u32(CTX + 0xf8).unwrap(), 0);
+        cleanup(&dir);
     }
 
     #[test]

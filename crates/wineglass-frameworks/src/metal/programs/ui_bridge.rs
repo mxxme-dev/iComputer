@@ -2,7 +2,8 @@
 //! Inline bytes are captured at encoding; buffer contents and texture planes are
 //! read at execution, after prior blits in the same command buffer.
 use super::{
-    bitmap, diffuse_2d, mesh, particles, sdf, shadow, simple_lit, world_graph, ColorState, Stage,
+    bitmap, canvas_merged, diffuse_2d, mesh, particles, sdf, sdf_merged, shadow, simple_lit, world_graph,
+    ColorState, Stage,
 };
 use crate::metal::ui_probe::execute::{Detail, Trace};
 use crate::metal::{
@@ -24,6 +25,7 @@ pub(super) struct Catalog {
 struct Pipeline {
     attrs: Vec<Attribute>,
     shader: geo::FragmentOp,
+    merged_canvas: bool,
     color: ColorState,
     blend: geo::Blend,
     depth: u64,
@@ -272,6 +274,7 @@ impl Draw {
             geo::FragmentOp::Canvas(_) => "gpu-prefix-canvas",
             geo::FragmentOp::Sdf(_)
             | geo::FragmentOp::Distance(_)
+            | geo::FragmentOp::MergedSdf(_)
             | geo::FragmentOp::Underlay
             | geo::FragmentOp::TextCore
             | geo::FragmentOp::Bitmap(..) => "gpu-prefix-text",
@@ -370,6 +373,7 @@ impl Draw {
         // Keep these as distinct compiled vertex/fragment programs; the sampler's
         // dynamic mip bias belongs to this draw, never to the shared descriptor.
         enum BoundVertex {
+            ClearColor,
             Mesh(mesh::Transform),
             Diffuse2d(diffuse_2d::Transform),
             SimpleLit(simple_lit::Transform),
@@ -381,15 +385,27 @@ impl Draw {
             Bitmap(bitmap::Transform),
             Sdf(sdf::Transform),
             Distance(sdf::DistanceTransform),
+    MergedSdf(sdf_merged::Uniforms),
             Underlay(sdf::UnderlayTransform),
             TextCore(sdf::TextCoreTransform),
             Canvas(sh::VertexUniforms),
+            MergedCanvas(canvas_merged::Uniforms),
             Splash(crate::metal::sprite_shader::SpriteUniforms),
         }
         let fs = self.pipeline.shader;
         let mut sampler = self.sampler;
         let mut world_material = None;
         let (vu, fu) = match fs {
+            geo::FragmentOp::ClearColor => (
+                BoundVertex::ClearColor,
+                sh::FragUniforms {
+                    add: [0.; 4],
+                    clip: [0.; 4],
+                    outline: [0.; 4],
+                    lighting: None,
+                    sdf: None,
+                },
+            ),
             geo::FragmentOp::WorldDiffuse(cookies) => {
                 let vp = vs(0, 64)?;
                 let draw = vs(1, 540)?;
@@ -587,6 +603,7 @@ impl Draw {
                     mask: [0.; 4],
                     uv2: [0.; 2],
                     extra: 0.,
+                    aux: [0.; 6],
                     field: [0.; 4],
                 });
                 trace.phase("texture-binding-or-alias");
@@ -628,6 +645,20 @@ impl Draw {
                         outline: [0.; 4],
                         lighting: None,
                         sdf: None,
+                    },
+                )
+            }
+            geo::FragmentOp::MergedSdf(f) => {
+                let variant = if f.underlay { sdf_merged::Variant::Underlay }
+                    else { sdf_merged::Variant::FaceOutline };
+                let v = sdf_merged::Uniforms::read(variant, &vs(0, variant.buffer_size())?)?;
+                let (add,clip) = if f.buffer_size() != 0 {
+                    f.raster_uniforms(&fr(0, 0, f.buffer_size())?)?
+                } else { f.raster_uniforms(&[])? };
+                (
+                    BoundVertex::MergedSdf(v),
+                    sh::FragUniforms {
+                        add, clip, outline: [0.; 4], lighting: None, sdf: None,
                     },
                 )
             }
@@ -910,6 +941,13 @@ impl Draw {
                     },
                 )
             }
+            geo::FragmentOp::Canvas(f) if self.pipeline.merged_canvas => (
+                BoundVertex::MergedCanvas(canvas_merged::Uniforms::read(&vs(
+                    0,
+                    canvas_merged::BUFFER_SIZE,
+                )?)?),
+                canvas_merged::fragment_uniforms(&fr(0, 0, if f.mask { 32 } else { 8 })?, f.mask)?,
+            ),
             geo::FragmentOp::Canvas(f) => (
                 BoundVertex::Canvas(sh::VertexUniforms::read(
                     &vs(0, 56)?,
@@ -1059,6 +1097,16 @@ impl Draw {
                         })
                     };
                     let vertex = match &vu {
+                        BoundVertex::ClearColor => sh::Vertex {
+                            pos: read(a0)?,
+                            color: read(a1)?.map(sh::half),
+                            uv: [0.; 2],
+                            uv2: [0.; 2],
+                            mask: [0.; 4],
+                            aux: [0.; 6],
+                            field: [0.; 4],
+                            extra: 0.,
+                        },
                         BoundVertex::Mesh(v) => v.shade(read(a0)?, read(a1)?),
                         BoundVertex::Diffuse2d(v) => v.shade(read(a0)?, read(a1)?),
                         BoundVertex::WorldGraph(v) => {
@@ -1080,6 +1128,15 @@ impl Draw {
                         }
                         BoundVertex::Underlay(v) => {
                             v.shade(read(a0)?, read(a1)?, read(attrs[2])?, read(attrs[3])?)?
+                        }
+                        BoundVertex::MergedSdf(v) => {
+                            let normal = read(a1)?;
+                            let uv = read(attrs[3])?;
+                            let style = read(attrs[4])?;
+                            v.shade_raster_vertex(
+                                read(a0)?, [normal[0],normal[1],normal[2]], read(attrs[2])?,
+                                [uv[0],uv[1]], [style[0],style[1]],
+                            )?
                         }
                         BoundVertex::Distance(v) => v.shade(
                             read(a0)?,
@@ -1107,6 +1164,10 @@ impl Draw {
                                     rule: simple_lit::normal_failure_rule(normal),
                                 },
                             )?
+                        }
+                        BoundVertex::MergedCanvas(v) => {
+                            let uv = read(attrs[2])?;
+                            v.shade(read(a0)?, read(a1)?, [uv[0], uv[1]])
                         }
                         BoundVertex::Canvas(v) => {
                             let uv = read(attrs[2])?;
@@ -1566,6 +1627,9 @@ pub(super) fn send(
             ) => return ret(0),
             (Stage::WorldGraphVertex | Stage::WorldGraphInstancedVertex(_), _)
             | (_, Stage::WorldGraphColor(_)) => return ret(0),
+            (Stage::MergedSdfVertex(variant), Stage::MergedSdfFragment(f))
+                if f.compatible(variant) => geo::FragmentOp::MergedSdf(f),
+            (Stage::MergedSdfVertex(_), _) | (_, Stage::MergedSdfFragment(_)) => return ret(0),
             (Stage::TextCoreVertex, Stage::TextCoreFragment) => geo::FragmentOp::TextCore,
             (Stage::TextCoreVertex, _) | (_, Stage::TextCoreFragment) => return ret(0),
             (Stage::UnderlayVertex, Stage::UnderlayFragment) => geo::FragmentOp::Underlay,
@@ -1615,10 +1679,17 @@ pub(super) fn send(
                 geo::FragmentOp::Mesh(layout, op)
             }
             (Stage::MeshVertex(_), _) | (_, Stage::MeshFragment(_)) => return ret(0),
-            (Stage::UiVertex, Stage::UiFragment(f)) => geo::FragmentOp::Canvas(f),
+            (Stage::ClearVertex, Stage::ClearFragment) => geo::FragmentOp::ClearColor,
+            (Stage::ClearVertex, _) | (_, Stage::ClearFragment) => return ret(0),
+            (Stage::UiVertex, Stage::UiFragment(f))
+            | (Stage::MergedCanvasVertex, Stage::MergedCanvasFragment(f)) => {
+                geo::FragmentOp::Canvas(f)
+            }
             (Stage::SplashVertex, Stage::SplashFragment) => geo::FragmentOp::Splash,
-            (Stage::UiVertex | Stage::SplashVertex, _)
-            | (_, Stage::UiFragment(_) | Stage::SplashFragment) => return ret(0),
+            (Stage::UiVertex | Stage::MergedCanvasVertex | Stage::SplashVertex, _)
+            | (_, Stage::UiFragment(_) | Stage::MergedCanvasFragment(_) | Stage::SplashFragment) => {
+                return ret(0)
+            }
             _ => return None,
         };
         let prop = p.ui.props.pipe.get(&a).copied().unwrap_or_default();
@@ -1693,10 +1764,12 @@ pub(super) fn send(
         }
         let Some(attrs) = (if matches!(shader, geo::FragmentOp::ColorLerp) {
             Some(Vec::new())
+        } else if matches!(shader, geo::FragmentOp::ClearColor) {
+            p.ui.props.attributes_selected(prop.vd, [0, 3])
         } else {
             p.ui.props.attributes(
                 prop.vd,
-                if matches!(shader, geo::FragmentOp::Distance(_)) {
+                if matches!(shader, geo::FragmentOp::Distance(_) | geo::FragmentOp::MergedSdf(_)) {
                     5
                 } else if shader.two_textures()
                     || shader.world() && !matches!(shader, geo::FragmentOp::WorldSimpleLit(_))
@@ -1727,6 +1800,7 @@ pub(super) fn send(
             Pipeline {
                 attrs,
                 shader,
+                merged_canvas: v == Stage::MergedCanvasVertex,
                 color,
                 blend,
                 depth: prop.depth,

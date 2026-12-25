@@ -189,6 +189,7 @@ impl Transform {
             uv2: [sh[0], sh[1]],
             mask: [w[0], w[1], w[2], n[0]],
             extra: sh[2],
+            aux: [0.; 6],
             field: [sc[0], sc[1], sc[2], 0.],
         })
     }

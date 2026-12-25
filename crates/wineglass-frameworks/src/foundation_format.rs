@@ -1,4 +1,4 @@
-//! Bounded integer formatting for Foundation NSString using Darwin ARM64
+//! Bounded integer and string-object formatting for Foundation NSString using Darwin ARM64
 //! variadic stack slots, not the unused integer argument registers.
 use super::FrameworkState;
 use std::borrow::Cow;
@@ -18,12 +18,21 @@ pub(super) fn string_with_format(
     args: &StubArgs,
     mem: &GuestMemory,
 ) -> StubOutcome {
-    let Some(text) = format_object(state, mem, args.args[2])
-        .and_then(|format| format_ints(&format, mem, args.sp))
-    else {
+    let Some(text) = format_at(state, args, mem, args.args[2]) else {
         return StubOutcome::Return(0);
     };
     StubOutcome::Return(state.ns_string(text))
+}
+
+// Different variadic Foundation methods have different named format slots.
+// Darwin's anonymous argument area still begins at the captured guest SP.
+pub(super) fn format_at(
+    state: &FrameworkState,
+    args: &StubArgs,
+    mem: &GuestMemory,
+    object: u64,
+) -> Option<String> {
+    format_object(state, mem, object).and_then(|format| format_values(state, args, &format, mem))
 }
 
 fn format_object<'a>(
@@ -138,7 +147,65 @@ impl IntWidth {
     }
 }
 
-fn format_ints(format: &str, mem: &GuestMemory, sp: u64) -> Option<String> {
+fn object_description<'a>(
+    state: &'a FrameworkState,
+    args: &StubArgs,
+    mem: &GuestMemory,
+    obj: u64,
+) -> Option<Cow<'a, str>> {
+    if obj == 0 {
+        return Some(Cow::Borrowed("(null)"));
+    }
+    if let Some(text) = state.get_string(obj) {
+        return (text.len() <= MAX_OUTPUT).then_some(Cow::Borrowed(text));
+    }
+    // NSObject's default *class* description is its class name. Resolve
+    // actual ObjC class identities, not arbitrary memory guessed as metadata.
+    // If a guest overrides +description, its implementation would have to be
+    // called, so do not claim a default name in that case.
+    let class = state
+        .objc
+        .class_name_for_handle(obj)
+        .map(str::to_owned)
+        .or_else(|| {
+            state
+                .guest_classes
+                .iter()
+                .find_map(|(name, &ptr)| (ptr == obj).then(|| name.clone()))
+        })
+        .or_else(|| {
+            args.addr_names
+                .get(&obj)
+                .and_then(|name| name.trim_start_matches('_').strip_prefix("OBJC_CLASS_$_"))
+                .map(str::to_owned)
+        });
+    if let Some(class) = class {
+        if !class.is_empty()
+            && class.len() <= MAX_OUTPUT
+            && state
+                .indexed_guest_method_imp(mem, &class, "description", true)
+                .is_none()
+        {
+            return Some(Cow::Owned(class));
+        }
+        return None;
+    }
+    // Other objects must be loader-resolved constant CFStrings. Arbitrary
+    // object descriptions are not synthesized nor treated as C strings.
+    let isa = super::mask48(mem.read_u64(obj).ok()?);
+    if args.addr_names.get(&isa)?.trim_start_matches('_') != "CFConstantStringClassReference" {
+        return None;
+    }
+    format_object(state, mem, obj)
+}
+
+fn format_values(
+    state: &FrameworkState,
+    call: &StubArgs,
+    format: &str,
+    mem: &GuestMemory,
+) -> Option<String> {
+    let sp = call.sp;
     let mut out = String::new();
     let mut chars = format.chars().peekable();
     let mut args = 0usize;
@@ -166,14 +233,36 @@ fn format_ints(format: &str, mem: &GuestMemory, sp: u64) -> Option<String> {
         };
         let int = IntWidth::parse(&mut chars);
         let conversion = chars.next()?;
-        // Never follow pointer/string specifiers or the write-through %n.
-        // Positional, dynamic-width, floating-point, and arbitrary object
-        // description formats are deliberately not implemented by this subset.
-        if !matches!(conversion, 'd' | 'i' | 'u' | 'o' | 'x' | 'X') || args == MAX_ARGS || sp == 0 {
+        // Consume one Darwin variadic stack slot for every supported value.
+        // Positional, dynamic-width, floating-point, raw C string and
+        // arbitrary object descriptions are deliberately unsupported.
+        if !matches!(conversion, 'd' | 'i' | 'u' | 'o' | 'x' | 'X' | '@')
+            || args == MAX_ARGS
+            || sp == 0
+        {
             return None;
         }
         let word = mem.read_u64(sp.checked_add((args as u64) * 8)?).ok()?;
         args += 1;
+        if conversion == '@' {
+            if flags.left
+                || flags.plus
+                || flags.space
+                || flags.zero
+                || flags.alternate
+                || width != 0
+                || precision.is_some()
+                || !matches!(int, IntWidth::Int)
+            {
+                return None;
+            }
+            let description = object_description(state, call, mem, word)?;
+            if out.len() + description.len() > MAX_OUTPUT {
+                return None;
+            }
+            out.push_str(&description);
+            continue;
+        }
         let (prefix, value) = match conversion {
             'd' | 'i' => {
                 let v = int.signed(word);
@@ -348,6 +437,45 @@ mod tests {
             f.state.lock().unwrap().get_string(result),
             Some("% +0010 0x1234  -1 -9223372036854775808 010")
         );
+    }
+
+    #[test]
+    fn foundation_format_models_string_object_descriptions_from_darwin_stack() {
+        let mut f = Fixture::new();
+        let (fmt, first, arbitrary) = {
+            let mut s = f.state.lock().unwrap();
+            (
+                s.ns_string("%@/%@ %d %@".into()),
+                s.ns_string("fixture".into()),
+                s.objc.alloc_object("NSObject"),
+            )
+        };
+        f.registry
+            .set_resolved_imports(&[wineglass_runtime::ResolvedImport {
+                name: "___CFConstantStringClassReference".into(),
+                library: None,
+                stub_addr: 0x7000,
+                known: true,
+            }]);
+        f.mem.write_u64(0x1000, 0x7000).unwrap();
+        f.mem.write_u64(0x1008, 0x7c8).unwrap();
+        f.mem.write_u64(0x1010, 0x1100).unwrap();
+        f.mem.write_u64(0x1018, 3).unwrap();
+        f.mem.write_bytes(0x1100, b"1.2").unwrap();
+        for (i, word) in [first, 0x1000, 42, 0].into_iter().enumerate() {
+            f.mem.write_u64(0x1200 + 8 * i as u64, word).unwrap();
+        }
+        let result = f.format(fmt, 0x1200);
+        assert_eq!(
+            f.state.lock().unwrap().get_string(result),
+            Some("fixture/1.2 42 (null)")
+        );
+        f.mem.write_u64(0x1200, arbitrary).unwrap();
+        assert_eq!(f.format(fmt, 0x1200), 0);
+        // A forged CFString flags field without a known constant class is not accepted.
+        f.mem.write_u64(0x1200, 0x1000).unwrap();
+        f.mem.write_u64(0x1000, 0x7008).unwrap();
+        assert_eq!(f.format(fmt, 0x1200), 0);
     }
 
     #[test]

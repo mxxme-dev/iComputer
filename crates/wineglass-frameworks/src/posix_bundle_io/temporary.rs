@@ -8,6 +8,8 @@ const LIMIT: usize = 64;
 const MAX_SIZE: usize = 1024 * 1024;
 const DIR_LIMIT: usize = 128;
 const DIR_STREAM_LIMIT: usize = 64;
+const BUNDLE_DIR_ENTRY_LIMIT: usize = 4096;
+const BUNDLE_DIR_NAME_BYTES_LIMIT: usize = 1024 * 1024;
 const DIRENT64_SIZE: usize = 1048;
 const EEXIST: u32 = 17;
 const ENOSPC: u32 = 28;
@@ -33,7 +35,7 @@ struct DirStream {
     next: usize,
 }
 
-struct Temp {
+pub(super) struct Temp {
     files: HashMap<String, File>,
     dirs: HashSet<String>,
     handles: HashMap<u64, Handle>,
@@ -110,10 +112,6 @@ impl Temp {
                 ENOENT
             });
         }
-        if self.streams.len() >= DIR_STREAM_LIMIT {
-            return error(EMFILE);
-        }
-        let mut entries = vec![(".".to_owned(), true), ("..".to_owned(), true)];
         let prefix = format!("{path}/");
         let mut children = self
             .dirs
@@ -129,6 +127,19 @@ impl Temp {
             })
             .collect::<Vec<_>>();
         children.sort();
+        self.open_entries(children, mem)
+    }
+
+    pub(super) fn open_entries(
+        &mut self,
+        children: Vec<(String, bool)>,
+        mem: &mut GuestMemory,
+    ) -> StubOutcome {
+        let error = |errno| StubOutcome::ReturnWithErrno { value: 0, errno };
+        if self.streams.len() >= DIR_STREAM_LIMIT {
+            return error(EMFILE);
+        }
+        let mut entries = vec![(".".to_owned(), true), ("..".to_owned(), true)];
         entries.extend(children);
         let Some(stream) = mem.allocate_scratch(DIRENT64_SIZE as u64) else {
             return error(EMFILE);
@@ -137,7 +148,11 @@ impl Temp {
         StubOutcome::Return(stream)
     }
 
-    fn dir_op(&mut self, op: &str, id: u64, mem: &mut GuestMemory) -> StubOutcome {
+    pub(super) fn owns_stream(&self, id: u64) -> bool {
+        self.streams.contains_key(&id)
+    }
+
+    pub(super) fn dir_op(&mut self, op: &str, id: u64, mem: &mut GuestMemory) -> StubOutcome {
         if op == "closedir" {
             if self.streams.remove(&id).is_none() {
                 return fail(EBADF);
@@ -328,6 +343,91 @@ impl Temp {
             }
             _ => fail(EBADF),
         }
+    }
+}
+
+// Infer directory nodes from actual descendants of the immutable IPA map.
+// A snapshot is bounded; never truncate a real listing and report success.
+fn bundle_children(container: &AppContainer, path: &str) -> Result<Vec<(String, bool)>, u32> {
+    match path_kind(container, path) {
+        Some(PathKind::Directory) => {}
+        Some(PathKind::File) => return Err(ENOTDIR),
+        None => return Err(ENOENT),
+    }
+    let prefix = if path.is_empty() {
+        String::new()
+    } else {
+        format!("{path}/")
+    };
+    let mut children = std::collections::BTreeMap::new();
+    let mut name_bytes = 0usize;
+    for (key, _) in container.files.range(prefix.clone()..) {
+        let Some(tail) = key.strip_prefix(&prefix) else {
+            break;
+        };
+        let (name, dir) = tail
+            .split_once('/')
+            .map_or((tail, false), |(name, _)| (name, true));
+        if name.is_empty() || name.len() >= 1024 || matches!(name, "." | "..") {
+            return Err(ENAMETOOLONG);
+        }
+        if let Some(previous) = children.get_mut(name) {
+            // A valid bundle cannot store both a file and directory of the same name.
+            if *previous != dir {
+                return Err(EIO);
+            }
+        } else {
+            name_bytes = name_bytes.checked_add(name.len()).ok_or(ENOSPC)?;
+            if children.len() >= BUNDLE_DIR_ENTRY_LIMIT || name_bytes > BUNDLE_DIR_NAME_BYTES_LIMIT
+            {
+                return Err(ENOSPC);
+            }
+            children.insert(name.to_owned(), dir);
+        }
+    }
+    Ok(children.into_iter().collect())
+}
+
+// Register the read-only bundle directory provider before the existing home
+// overlay. Both providers use the same Darwin dirent ABI; scratch handles are
+// distinct and the home overlay delegates unknown directory handles here.
+pub(super) fn install_bundle(reg: &mut StubRegistry, framework: Arc<Mutex<FrameworkState>>) {
+    let table = Arc::new(Mutex::new(Temp::default()));
+    let streams = table.clone();
+    reg.register(
+        "opendir",
+        stub_handler(move |a, mem, _| {
+            let error = |errno| StubOutcome::ReturnWithErrno { value: 0, errno };
+            let raw = match guest_path(mem, a.args[0]) {
+                Ok(path) => path,
+                Err(e) => return error(e),
+            };
+            if std::env::var_os("WINEGLASS_TRACE_FILES").is_some() {
+                eprintln!("[bundle-io] {} {raw:?}", a.name);
+            }
+            let path = match bundle_path(raw.trim_end_matches('/')) {
+                Ok(path) => path,
+                Err(e) => return error(e),
+            };
+            let children = {
+                let fw = framework.lock().unwrap();
+                match fw.container.as_ref() {
+                    Some(container) => bundle_children(container, path),
+                    None => Err(ENOENT),
+                }
+            };
+            match children {
+                Ok(children) => streams.lock().unwrap().open_entries(children, mem),
+                Err(e) => error(e),
+            }
+        }),
+    );
+    for op in ["readdir", "closedir", "rewinddir"] {
+        let streams = table.clone();
+        reg.register(
+            op,
+            stub_handler(move |a, mem, _| streams.lock().unwrap().dir_op(op, a.args[0], mem)),
+        );
     }
 }
 

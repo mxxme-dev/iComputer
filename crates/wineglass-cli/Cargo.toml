@@ -26,3 +26,8 @@ plist = "1.10.5"
 directories = "6.0.0"
 anyhow = "1.0.105"
 rfd = "0.15"
+
+[target.'cfg(windows)'.dependencies]
+png = "=0.18.1"
+flate2 = "=1.1.11"
+crc32fast = "=1.5.6"

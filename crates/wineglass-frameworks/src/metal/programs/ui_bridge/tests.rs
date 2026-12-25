@@ -10,6 +10,109 @@ fn call(g: &mut FrameworkState, m: &mut GuestMemory, id: u64, sel: &str, args: &
     }
 }
 #[test]
+fn exact_clear_library_reflects_two_functions_and_draws_actual_sparse_vertex_colors() {
+    let source = super::super::CLEAR_SOURCE;
+    assert!(matches!(
+        super::super::compile(source),
+        Some((_, Stage::ClearLibrary))
+    ));
+    assert!(
+        super::super::compile(&source.replace("return input.color;", "return half4(1);")).is_none()
+    );
+    let mut g = FrameworkState::new();
+    let mut m = GuestMemory::new();
+    let dev = g.objc.alloc_object("MTLDevice");
+    g.metal.device = Some(dev);
+    macro_rules! msg{($id:expr,$sel:expr $(,$arg:expr)* $(,)?)=>{call(&mut g,&mut m,$id,$sel,&[$($arg),*])}}
+    let text = g.ns_string(format!("{source}\0"));
+    let lib = msg!(dev, "newLibraryWithSource:options:error:", text, 0, 0);
+    assert_ne!(lib, 0);
+    let vertex = g.ns_string("clear_vprog".into());
+    let fragment = g.ns_string("clear_fshader".into());
+    let unknown = g.ns_string("other".into());
+    let v = msg!(lib, "newFunctionWithName:", vertex);
+    let f = msg!(lib, "newFunctionWithName:", fragment);
+    assert_ne!(v, 0);
+    assert_ne!(f, 0);
+    assert_ne!(v, f);
+    assert_eq!(msg!(lib, "newFunctionWithName:", unknown), 0);
+    assert_eq!(msg!(v, "functionType"), 1);
+    assert_eq!(msg!(f, "functionType"), 2);
+    let reflect = msg!(v, "vertexAttributes");
+    let reflected = g.arrays[&reflect].clone();
+    assert_eq!(reflected.len(), 2);
+    assert_eq!(msg!(reflected[0], "attributeIndex"), 0);
+    assert_eq!(msg!(reflected[1], "attributeIndex"), 3);
+
+    let vd = g.objc.alloc_object("MTLVertexDescriptor");
+    let attributes = msg!(vd, "attributes");
+    let layouts = msg!(vd, "layouts");
+    let pos_attr = msg!(attributes, "objectAtIndexedSubscript:", 0);
+    let color_attr = msg!(attributes, "objectAtIndexedSubscript:", 3);
+    msg!(pos_attr, "setFormat:", 31); // float4
+    msg!(pos_attr, "setBufferIndex:", 8);
+    msg!(color_attr, "setFormat:", 9); // normalized uchar4 converted to half4
+    msg!(color_attr, "setBufferIndex:", 9);
+    let pl = msg!(layouts, "objectAtIndexedSubscript:", 8);
+    let cl = msg!(layouts, "objectAtIndexedSubscript:", 9);
+    msg!(pl, "setStride:", 16);
+    msg!(cl, "setStride:", 4);
+    let desc = g.objc.alloc_object("MTLRenderPipelineDescriptor");
+    msg!(desc, "setVertexFunction:", v);
+    msg!(desc, "setFragmentFunction:", f);
+    msg!(desc, "setVertexDescriptor:", vd);
+    let colors = msg!(desc, "colorAttachments");
+    let ac = msg!(colors, "objectAtIndexedSubscript:", 0);
+    msg!(ac, "setPixelFormat:", 70);
+    msg!(ac, "setWriteMask:", 8); // red only
+    let pso = msg!(dev, "newRenderPipelineStateWithDescriptor:error:", desc, 0);
+    assert_ne!(pso, 0);
+    assert_eq!(g.metal.programs.ui.psos[&pso].attrs[0].slot, 8);
+    assert_eq!(g.metal.programs.ui.psos[&pso].attrs[1].slot, 9);
+    let dst = g.objc.alloc_object("MTLTexture");
+    g.metal.textures.drawable(dst, 4, 4, 70);
+    assert!(g.metal.textures.clear(dst, [10, 20, 30, 40]));
+    let pass = g.objc.alloc_object("MTLRenderPassDescriptor");
+    let colors = msg!(pass, "colorAttachments");
+    let a = msg!(colors, "objectAtIndexedSubscript:", 0);
+    msg!(a, "setTexture:", dst);
+    msg!(a, "setLoadAction:", 1);
+    msg!(a, "setStoreAction:", 1);
+    let queue = msg!(dev, "newCommandQueue");
+    let cmd = msg!(queue, "commandBuffer");
+    let enc = msg!(cmd, "renderCommandEncoderWithDescriptor:", pass);
+    msg!(enc, "setRenderPipelineState:", pso);
+    let position = m.allocate_scratch(64).unwrap();
+    let mut pos_bytes = Vec::new();
+    for (x, y) in [(-1f32, -1f32), (1., -1.), (-1., 1.), (1., 1.)] {
+        for c in [x, y, 0.5, 1.] {
+            pos_bytes.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    m.write_bytes(position, &pos_bytes).unwrap();
+    let color = m.allocate_scratch(16).unwrap();
+    m.write_bytes(
+        color,
+        &[64, 0, 0, 255, 192, 0, 0, 255, 64, 0, 0, 255, 192, 0, 0, 255],
+    )
+    .unwrap();
+    msg!(enc, "setVertexBytes:length:atIndex:", position, 64, 8);
+    msg!(enc, "setVertexBytes:length:atIndex:", color, 16, 9);
+    msg!(enc, "drawPrimitives:vertexStart:vertexCount:", 4, 0, 4);
+    msg!(enc, "endEncoding");
+    msg!(cmd, "commit");
+    let (_, rgba) = g.metal.textures.rgba(dst).unwrap();
+    // Interpolate actual per-vertex color; preserve masked G, B and A.
+    for row in rgba.chunks_exact(16) {
+        assert!(row[0] > 64 && row[0] < row[4]);
+        assert!(row[4] < row[8] && row[8] < row[12] && row[12] < 192);
+        for p in row.chunks_exact(4) {
+            assert_eq!(&p[1..], &[20, 30, 40]);
+        }
+    }
+}
+
+#[test]
 fn canvas_bridge_obeys_descriptor_offsets_inline_snapshots_and_late_index_writes() {
     sampled_indexed_fixture(false, false, false, false, false, None);
 }
@@ -436,6 +539,7 @@ fn procedural_lerp_requires_flip_uniform_and_draws_without_vertex_streams() {
         pipeline: Pipeline {
             attrs: vec![],
             shader: geo::FragmentOp::ColorLerp,
+            merged_canvas: false,
             color: ColorState {
                 format: 70,
                 ..Default::default()
@@ -2294,6 +2398,7 @@ fn actual_ordered_gpu_batch_packed_depth_and_cpu_error_boundary() {
             pipeline: Pipeline {
                 attrs,
                 shader,
+                merged_canvas: false,
                 color: ColorState {
                     format: 80,
                     mask: 15,

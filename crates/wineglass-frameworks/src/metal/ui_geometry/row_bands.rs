@@ -337,6 +337,7 @@ mod tests {
                 uv2: [y, x],
                 mask: [0.; 4],
                 extra: 0.,
+                aux: [0.; 6],
                 field: [0.; 4],
             }
         });

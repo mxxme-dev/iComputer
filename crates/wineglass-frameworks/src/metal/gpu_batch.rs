@@ -127,8 +127,8 @@ fn scalar(
         Blit::Clear(tex, color) => (store.clear(*tex, *color), "execute-color-clear"),
         Blit::Region(copy) => (copy.execute(store).is_some(), "execute-texture-copy"),
         Blit::Copy(src, dst, n) => (
-            mem.read_bytes(*src, *n)
-                .and_then(|bytes| mem.write_bytes(*dst, &bytes))
+            mem.read_contiguous_bytes(*src, *n)
+                .and_then(|bytes| mem.write_contiguous_bytes(*dst, &bytes))
                 .is_ok(),
             "execute-buffer-copy",
         ),

@@ -22,7 +22,28 @@ fn delay(when: u64, mono: u64, wall: u64) -> Option<Duration> {
     Some(Duration::from_nanos(n))
 }
 
+// Darwin dispatch_get_main_queue returns the address of _dispatch_main_q.
+// Swift's DispatchQueue.main shares that identity. Return only the loader's
+// exact resolved symbol, not a synthetic queue. Prefer its Mach-O spelling.
+pub(super) fn queue_identity(addr_names: &std::collections::HashMap<u64, String>) -> u64 {
+    for name in ["__dispatch_main_q", "_dispatch_main_q", "dispatch_main_q"] {
+        if let Some(addr) = addr_names
+            .iter()
+            .filter_map(|(&addr, symbol)| {
+                (symbol == name && addr != 0 && addr & 7 == 0).then_some(addr)
+            })
+            .min()
+        {
+            return addr;
+        }
+    }
+    0
+}
+
 pub(super) fn install(registry: &mut StubRegistry, state: &Arc<Mutex<FrameworkState>>) {
+    let main = stub_handler(|a, _, _| StubOutcome::Return(queue_identity(&a.addr_names)));
+    registry.register("$sSo17OS_dispatch_queueC8DispatchE4mainABvgZ", main.clone());
+    registry.register("dispatch_get_main_queue", main);
     for name in ["dispatch_async", "dispatch_after"] {
         let st = state.clone();
         let after = name == "dispatch_after";
@@ -76,6 +97,93 @@ pub(super) fn install(registry: &mut StubRegistry, state: &Arc<Mutex<FrameworkSt
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn swift_and_c_main_queue_getters_share_real_dispatch_identity() {
+        use wineglass_runtime::{GuestMemory, ResolvedImport};
+        let state = Arc::new(Mutex::new(FrameworkState::new()));
+        let mut reg = StubRegistry::new();
+        crate::install_framework_stubs(&mut reg, state.clone());
+        let mut mem = GuestMemory::new();
+        let symbols = [
+            "$sSo17OS_dispatch_queueC8DispatchE4mainABvgZ",
+            "_$sSo17OS_dispatch_queueC8DispatchE4mainABvgZ",
+            "dispatch_get_main_queue",
+            "_dispatch_get_main_queue",
+        ];
+        let get = |reg: &mut StubRegistry, mem: &mut GuestMemory, name: &str| {
+            reg.dispatch(name, [0; 8], 0, 0, 0, mem)
+        };
+        for name in symbols {
+            assert_eq!(get(&mut reg, &mut mem, name), Some(StubOutcome::Return(0)));
+        }
+        reg.set_resolved_imports(&[
+            ResolvedImport {
+                name: "__dispatch_main_q".into(),
+                library: None,
+                stub_addr: 0x9000,
+                known: true,
+            },
+            ResolvedImport {
+                name: "_dispatch_main_q".into(),
+                library: None,
+                stub_addr: 0x9010,
+                known: true,
+            },
+            ResolvedImport {
+                name: "__dispatch_main_q_suffix".into(),
+                library: None,
+                stub_addr: 0x8000,
+                known: true,
+            },
+        ]);
+        for name in symbols {
+            assert_eq!(
+                get(&mut reg, &mut mem, name),
+                Some(StubOutcome::Return(0x9000))
+            );
+        }
+        // The returned identity works with the existing main run-loop queue.
+        mem.map_region(0x1000, 0x1000);
+        mem.write_u64(0x1110, 0x2000).unwrap();
+        mem.write_u64(0x1118, 0x1200).unwrap();
+        mem.write_u64(0x1208, 32).unwrap();
+        assert_eq!(
+            reg.dispatch(
+                "dispatch_async",
+                [0x9000, 0x1100, 0, 0, 0, 0, 0, 0],
+                0,
+                0,
+                0,
+                &mut mem
+            ),
+            Some(StubOutcome::Return(0))
+        );
+        let task = state.lock().unwrap().take_main_work();
+        assert_eq!(task.len(), 1);
+        assert_eq!(task[0].0.imp, 0x2000);
+        reg.set_resolved_imports(&[ResolvedImport {
+            name: "_dispatch_main_q".into(),
+            library: None,
+            stub_addr: 0x9010,
+            known: true,
+        }]);
+        for name in symbols {
+            assert_eq!(
+                get(&mut reg, &mut mem, name),
+                Some(StubOutcome::Return(0x9010))
+            );
+        }
+        reg.set_resolved_imports(&[ResolvedImport {
+            name: "dispatch_main_q".into(),
+            library: None,
+            stub_addr: 0x9003,
+            known: true,
+        }]);
+        for name in symbols {
+            assert_eq!(get(&mut reg, &mut mem, name), Some(StubOutcome::Return(0)));
+        }
+    }
+
     #[test]
     fn dispatch_main_deadlines_preserve_encoding_and_past_times() {
         assert_eq!(delay(0, 100, 1000), Some(Duration::ZERO));

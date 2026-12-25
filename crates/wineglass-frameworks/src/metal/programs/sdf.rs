@@ -107,6 +107,7 @@ impl Transform {
             uv2: tx(self.face),
             mask,
             extra: weight,
+            aux: [0.; 6],
             field: [0.; 4],
         })
     }
@@ -189,6 +190,7 @@ impl TextCoreTransform {
             uv2,
             mask: [0.; 4],
             extra,
+            aux: [0.; 6],
             field: [self.scale, 0., 0., 0.],
         })
     }

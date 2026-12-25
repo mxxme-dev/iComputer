@@ -76,20 +76,11 @@ pub struct Context {
 
 // Opt-in bounded structural trace: no shader source, pixel bytes, or guest data.
 fn texture_state_trace(next: u32) -> bool {
-    use std::sync::{
-        atomic::{AtomicU32, Ordering},
-        OnceLock,
-    };
+    use std::sync::{OnceLock, atomic::{AtomicU32, Ordering}};
     static MIN: OnceLock<Option<u32>> = OnceLock::new();
     static USED: AtomicU32 = AtomicU32::new(0);
-    MIN.get_or_init(|| {
-        std::env::var("WINEGLASS_GLES_STATE_TRACE_MIN_ID")
-            .ok()?
-            .parse()
-            .ok()
-    })
-    .is_some_and(|min| next >= min)
-        && USED.fetch_add(1, Ordering::Relaxed) < 1600
+    MIN.get_or_init(|| std::env::var("WINEGLASS_GLES_STATE_TRACE_MIN_ID").ok()?.parse().ok())
+        .is_some_and(|min| next >= min) && USED.fetch_add(1, Ordering::Relaxed) < 1600
 }
 
 impl Context {
@@ -312,54 +303,33 @@ impl Context {
         });
     }
 
-    fn upload_compressed(&mut self, args: [u64; 8], mem: &GuestMemory) -> Option<[u64; 2]> {
-        let [target, level, internal, w, h, border, size, ptr] = args;
+    fn upload_compressed(&mut self, args: [u64; 8], mem: &GuestMemory) -> Option<[u64;2]> {
+        let [target,level,internal,w,h,border,size,ptr]=args;
         if target != 0x0de1 || !PVRTC_FORMATS.contains(&(internal as u32)) {
-            self.fail(0x500);
-            return None;
+            self.fail(0x500); return None;
         }
-        if level != 0 || border != 0 || w > 4096 || h > 4096 {
-            self.fail(0x501);
-            return None;
+        if level!=0 || border!=0 || w>4096 || h>4096 {
+            self.fail(0x501); return None;
         }
-        let two_bit = matches!(internal, 0x8c01 | 0x8c03);
-        let alpha = matches!(internal, 0x8c02 | 0x8c03);
-        let Some(expected) = wineglass_pvrtc_decode::input_size(w as u32, h as u32, two_bit) else {
-            self.fail(0x501);
-            return None;
+        let two_bit=matches!(internal,0x8c01|0x8c03);
+        let alpha=matches!(internal,0x8c02|0x8c03);
+        let Some(expected)=wineglass_pvrtc_decode::input_size(w as u32,h as u32,two_bit) else {
+            self.fail(0x501); return None;
         };
-        if size != expected as u64 {
-            self.fail(0x501);
-            return None;
-        }
-        if ptr == 0 {
-            self.fail(0x502);
-            return None;
-        }
-        let Ok(bytes) = mem.read_bytes(ptr, expected) else {
-            self.fail(0x502);
-            return None;
+        if size!=expected as u64 { self.fail(0x501); return None; }
+        if ptr==0 {self.fail(0x502); return None;}
+        let Ok(bytes)=mem.read_bytes(ptr,expected) else {self.fail(0x502); return None;};
+        let Some(rgba)=wineglass_pvrtc_decode::decode_rgba(&bytes,w as u32,h as u32,two_bit,alpha) else {
+            self.fail(0x505); return None;
         };
-        let Some(rgba) =
-            wineglass_pvrtc_decode::decode_rgba(&bytes, w as u32, h as u32, two_bit, alpha)
-        else {
-            self.fail(0x505);
-            return None;
-        };
-        let id = self.texture_units.get(&self.active).copied().unwrap_or(0);
-        let image = Arc::new(Texture {
-            size: [w as usize, h as usize],
-            rgba,
-        });
-        if id == 0 {
-            self.textures.insert(0, image);
-        } else {
+        let id=self.texture_units.get(&self.active).copied().unwrap_or(0);
+        let image=Arc::new(Texture { size:[w as usize,h as usize],rgba });
+        if id==0 {self.textures.insert(0,image);} else {
             // Preserve the compressed internal format: such images are not color-renderable.
-            self.framebuffers
-                .texture_image_2d(id, internal as u32, image);
+            self.framebuffers.texture_image_2d(id,internal as u32,image);
         }
         eprintln!("[gles] PVRTC texture {id} uploaded {w}x{h} format={internal:#x}");
-        Some([size, w * h * 4])
+        Some([size,w*h*4])
     }
 
     fn upload(
@@ -1349,8 +1319,8 @@ fn supported_compressed_format_list_and_precision_queries_are_defined() {
         0,
         &mut m,
     );
-    for (i, f) in PVRTC_FORMATS.into_iter().enumerate() {
-        assert_eq!(m.read_u32(0x1020 + 4 * i as u64).unwrap(), f);
+    for (i,f) in PVRTC_FORMATS.into_iter().enumerate() {
+        assert_eq!(m.read_u32(0x1020 + 4*i as u64).unwrap(),f);
     }
     reg.dispatch(
         "glGetShaderPrecisionFormat",

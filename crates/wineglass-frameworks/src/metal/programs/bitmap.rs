@@ -151,6 +151,7 @@ impl Transform {
             ],
             mask,
             extra: 0.,
+            aux: [0.; 6],
             field: [0.; 4],
         })
     }

@@ -153,6 +153,7 @@ impl Transform {
             mask: [nh[1], nh[2], sh[0], sh[1]],
             uv2: [0.; 2],
             extra: sh[2],
+            aux: [0.; 6],
             field: self
                 .shadow
                 .as_ref()

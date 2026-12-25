@@ -380,8 +380,7 @@ impl ColorTarget {
             return Err((OP, "draw samples its own framebuffer attachment"));
         }
         // The current GPU route supports identical RGB/alpha factors only.
-        if alpha_blend.is_none()
-            && gpu_pending::enabled()
+        if alpha_blend.is_none() && gpu_pending::enabled()
             && gpu_pending::queue(image, vertices, owned_source, sampler, blend, scissor, cull)?
         {
             return Ok(false);

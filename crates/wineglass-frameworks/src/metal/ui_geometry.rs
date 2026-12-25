@@ -551,14 +551,14 @@ fn sample(tex: Texture<'_>, s: Sampler, uv: [f64; 2], ddx: [f64; 2], ddy: [f64; 
 #[derive(Clone, Copy)]
 struct Clip {
     p: [f64; 4],
-    a: [f64; 17],
+    a: [f64; 23],
 }
 impl Clip {
     fn vertex(v: &Vertex) -> ResultT<Self> {
         let a = [
             v.color[0], v.color[1], v.color[2], v.color[3], v.uv[0], v.uv[1], v.mask[0], v.mask[1],
             v.mask[2], v.mask[3], v.extra, v.uv2[0], v.uv2[1], v.field[0], v.field[1], v.field[2],
-            v.field[3],
+            v.field[3], v.aux[0], v.aux[1], v.aux[2], v.aux[3], v.aux[4], v.aux[5],
         ]
         .map(f64::from);
         let p = v.pos.map(f64::from);
@@ -628,7 +628,7 @@ struct Screen {
     xy: Point,
     iw: f64,
     z: f64,
-    a: [f64; 17],
+    a: [f64; 23],
 }
 fn screen(v: Clip, vp: [f64; 6]) -> Screen {
     let iw = 1. / v.p[3];
@@ -810,6 +810,7 @@ impl GraphColorMode {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum FragmentOp {
     ColorLerp,
+    ClearColor,
     Mesh(super::programs::mesh::Layout, super::programs::mesh::Color),
     Canvas(Fragment),
     Splash,
@@ -822,6 +823,7 @@ pub(super) enum FragmentOp {
     Bitmap(super::programs::bitmap::Variant, bool),
     Sdf(bool),
     Distance(bool),
+    MergedSdf(super::programs::sdf_merged::Fragment),
     Underlay,
     TextCore,
     WorldSimpleLit(bool),
@@ -842,7 +844,11 @@ impl FragmentOp {
     pub(super) fn textured(self) -> bool {
         !matches!(
             self,
-            Self::Mesh(..) | Self::Shadow | Self::ShadowLegacy | Self::ShadowInstanced(_)
+            Self::ClearColor
+                | Self::Mesh(..)
+                | Self::Shadow
+                | Self::ShadowLegacy
+                | Self::ShadowInstanced(_)
         )
     }
     pub(super) fn world(self) -> bool {
@@ -882,6 +888,7 @@ impl FragmentOp {
                 let src = super::ui_shader::half(sample[i]);
                 uniforms.clip[0].mul_add(uniforms.add[i] - src, src)
             })),
+            Self::ClearColor => Some(color.map(super::ui_shader::half)),
             Self::Mesh(_, op) => Some(op.shade(color, uniforms.add)),
             Self::Canvas(f) => f.shade(color, mask, sample, uniforms),
             Self::Splash => Some(super::sprite_shader::shade(color, sample)),
@@ -908,6 +915,7 @@ impl FragmentOp {
                 .sdf
                 .as_ref()?
                 .shade_distance(c, color, mask, extra, field, sample, sample2?, sample3?),
+            Self::MergedSdf(f) => f.shade_face_packed(color, field, mask, uniforms.clip, sample[3]),
             Self::Sdf(c) => uniforms
                 .sdf
                 .as_ref()?
@@ -1208,10 +1216,12 @@ fn raster_rows(
         } else {
             ([0.; 2], [0.; 2])
         };
-        let (nx4, ny4) = if matches!(fragment, FragmentOp::Underlay) && need_deriv {
+        let merged_underlay = matches!(fragment, FragmentOp::MergedSdf(f) if f.underlay);
+        let underlay_uv_lane = if merged_underlay { 11 } else { 13 };
+        let (nx4, ny4) = if (matches!(fragment, FragmentOp::Underlay) || merged_underlay) && need_deriv {
             (
-                [duv(tr.dx, 13), duv(tr.dx, 14)],
-                [duv(tr.dy, 13), duv(tr.dy, 14)],
+                [duv(tr.dx, underlay_uv_lane), duv(tr.dx, underlay_uv_lane + 1)],
+                [duv(tr.dy, underlay_uv_lane), duv(tr.dy, underlay_uv_lane + 1)],
             )
         } else {
             ([0.; 2], [0.; 2])
@@ -1328,6 +1338,7 @@ fn raster_rows(
                         | FragmentOp::Sdf(_)
                         | FragmentOp::Distance(_)
                 ) || matches!(fragment, FragmentOp::Canvas(f) if f.mask)
+                  || matches!(fragment, FragmentOp::MergedSdf(f) if f.mask)
                 {
                     std::array::from_fn(|i| a(6 + i) as f32)
                 } else {
@@ -1345,13 +1356,13 @@ fn raster_rows(
                 } else {
                     0.
                 };
-                let field = if matches!(fragment, FragmentOp::Distance(_) | FragmentOp::TextCore) {
+                let field = if matches!(fragment, FragmentOp::Distance(_) | FragmentOp::TextCore | FragmentOp::MergedSdf(_)) {
                     std::array::from_fn(|i| a(13 + i) as f32)
                 } else {
                     [0.; 4]
                 };
-                let underlay = if matches!(fragment, FragmentOp::Underlay) {
-                    let uv4 = [a(13), a(14)];
+                let underlay = if matches!(fragment, FragmentOp::Underlay) || merged_underlay {
+                    let uv4 = [a(underlay_uv_lane), a(underlay_uv_lane + 1)];
                     tiny_sample_at(tiny_color, uv4).unwrap_or_else(|| {
                         sample(
                             texture,
@@ -1410,6 +1421,14 @@ fn raster_rows(
                         let uv_dx = std::array::from_fn(|i| at(x0 + 1, 0, i) - at(x0, 0, i));
                         let uv_dy = std::array::from_fn(|i| at(0, y0 + 1, i) - at(0, y0, i));
                         m.shade_graph(r, vcolor, w, n, sh, shadow, dx, dy, uv_dx, uv_dy)
+                    }
+                } else if let FragmentOp::MergedSdf(f) = fragment {
+                    if f.underlay {
+                        let aux = std::array::from_fn(|i| a(17 + i) as f32);
+                        f.shade_underlay_packed(vcolor,field,vmask,aux,a(10) as f32,
+                            uniforms.clip,uniforms.add,sampled[3],underlay)
+                    } else {
+                        f.shade_face_packed(vcolor,field,vmask,uniforms.clip,sampled[3])
                     }
                 } else {
                     fragment.shade(
@@ -1484,6 +1503,7 @@ mod tests {
             mask: [0.; 4],
             uv2: [0.; 2],
             extra: 0.,
+            aux: [0.; 6],
             field: [0.; 4],
         }
     }
@@ -1552,6 +1572,54 @@ mod tests {
             s,
         )
     }
+    #[test]
+    fn merged_underlay_uses_two_uvs_on_one_actual_texture() {
+        let mut v = quad([1.,0.,0.,1.],0.5);
+        for vert in &mut v {
+            vert.uv = [0.25,0.5];
+            vert.uv2 = [0.75,0.5];
+            vert.field = [1.,0.,0.,0.];
+            vert.aux = [0.,1.,0.,1.,1.,0.];
+            vert.extra = 0.5;
+        }
+        let mip = [Mip { width: 2, height: 1, bytes: &[0,0,0,0,0,0,0,255] }];
+        let texture = Texture { format: 70, mips: &mip };
+        let sampler = Sampler { min: 0, mag: 0, ..Default::default() };
+        let mut u = uniforms();
+        u.add = [0.,0.,1.,1.];
+        let op = FragmentOp::MergedSdf(super::super::programs::sdf_merged::Fragment {
+            underlay: true, mask: false, cutout: false,
+        });
+        let mut out = [0; 16];
+        draw(&v,&QUAD,texture,sampler,Raster::default(),op,&u,
+            plane(2,2,70,&mut out),None,None).unwrap();
+        assert_eq!(out,[0,0,128,128,0,0,128,128,0,0,128,128,0,0,128,128]);
+        // Swapping the two UVs should now render only the main face, not the
+        // blue underlay: the draw path really samples at independent positions.
+        for vert in &mut v { std::mem::swap(&mut vert.uv,&mut vert.uv2); }
+        out.fill(0);
+        draw(&v,&QUAD,texture,sampler,Raster::default(),op,&u,
+            plane(2,2,70,&mut out),None,None).unwrap();
+        assert_eq!(out,[128,0,0,128,128,0,0,128,128,0,0,128,128,0,0,128]);
+    }
+
+    #[test]
+    fn merged_underlay_auxiliary_lanes_survive_clip_and_perspective() {
+        let mut a = vertex([-2.,0.,0.5,1.],[1.;4]);
+        let mut b = vertex([0.,0.,1.,2.],[1.;4]);
+        a.aux = [0.,2.,4.,6.,8.,10.];
+        b.aux = [3.,5.,7.,9.,11.,13.];
+        let ca = Clip::vertex(&a).unwrap();
+        let cb = Clip::vertex(&b).unwrap();
+        let c = Clip::intersect(ca,cb,ca.dist(0),cb.dist(0));
+        assert_eq!(c.p[0],-c.p[3]);
+        assert_eq!(&c.a[17..],&[1.,3.,5.,7.,9.,11.]);
+        let projected = screen(c,[0.,0.,32.,32.,0.,1.]);
+        for i in 0..6 {
+            assert!((projected.a[17+i] / projected.iw - c.a[17+i]).abs() < 1e-10);
+        }
+    }
+
     #[test]
     fn bitmap_dual_uv_and_independent_sampler_render_real_pixels() {
         let mut v = quad([1.; 4], 0.5);

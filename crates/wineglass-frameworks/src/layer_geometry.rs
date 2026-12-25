@@ -1,6 +1,6 @@
 //! Backing layer class selection and geometry only. This does not create GPU drawables.
 use super::{
-    guest_objc_class_name, mask48, parse_guest_method_list, resolve_class_name_from_value,
+    resolve_class_name_from_value,
     FrameworkState, GuestMemory, ObjcRuntime, StubOutcome,
 };
 use std::collections::HashMap;
@@ -50,24 +50,8 @@ fn attach(g: &mut FrameworkState, owner: u64, class: &str) -> u64 {
 /// Return the subclass as self even when the implementation is inherited.
 fn layer_class_imp(g: &FrameworkState, mem: &GuestMemory, name: &str) -> Option<(u64, u64)> {
     let class = *g.guest_classes.get(name)?;
-    let mut name = name;
-    for _ in 0..16 {
-        let ptr = *g.guest_classes.get(name)?;
-        let meta = mask48(mem.read_u64(ptr).ok()?);
-        if meta != 0 {
-            let (_, ro) = guest_objc_class_name(mem, meta);
-            if ro != 0 {
-                if let Some((_, imp)) = parse_guest_method_list(mem, ro)
-                    .into_iter()
-                    .find(|(sel, _)| sel == "layerClass")
-                {
-                    return Some((class, imp));
-                }
-            }
-        }
-        name = g.objc.class_info(name)?.superclass.as_deref()?;
-    }
-    None
+    g.indexed_guest_method_imp(mem, name, "layerClass", true)
+        .map(|imp| (class, imp))
 }
 
 pub(super) fn class_message(

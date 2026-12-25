@@ -367,7 +367,18 @@ pub fn link_engine(
     Ok(true)
 }
 
-pub fn load(path: &Path) -> Result<(Vec<u8>, Option<AppContainer>)> {
+// Explicitly separate repeatable headless diagnostic profiles from installed
+// containers. A profile is a restricted component, never an arbitrary path.
+fn container_root(base: &Path, id: &str, profile: Option<&str>) -> Result<std::path::PathBuf> {
+    if let Some(profile) = profile {
+        ensure!(!profile.is_empty() && profile.len() <= 64 && profile.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "invalid diagnostic profile name");
+        Ok(base.join("test-profiles").join(format!("test-{profile}")).join(format!("app-{id}")))
+    } else {
+        Ok(base.join("containers").join(format!("app-{id}")))
+    }
+}
+
+pub fn load(path: &Path, test_profile: Option<&str>) -> Result<(Vec<u8>, Option<AppContainer>)> {
     let extract_start = std::env::var_os("WINEGLASS_RESOURCE_PHASE_TRACE")
         .is_some_and(|value| value == "1")
         .then(std::time::Instant::now);
@@ -421,10 +432,7 @@ pub fn load(path: &Path) -> Result<(Vec<u8>, Option<AppContainer>)> {
     }
     let base = directories::ProjectDirs::from("", "Wineglass", "Wineglass")
         .context("no user data directory")?;
-    let root = base
-        .data_local_dir()
-        .join("containers")
-        .join(format!("app-{id}"));
+    let root = container_root(base.data_local_dir(), &id, test_profile)?;
     for sub in ["Documents", "Library", "Library/Preferences", "tmp"] {
         fs::create_dir_all(root.join(sub))?;
     }
@@ -460,6 +468,16 @@ mod tests {
             z.write_all(b"test").unwrap();
         }
         z.finish().unwrap()
+    }
+    #[test]
+    fn diagnostic_profile_separates_app_data_and_rejects_paths() {
+        let base=Path::new("profile-base");
+        let normal=container_root(base,"example.app",None).unwrap();
+        let test=container_root(base,"example.app",Some("subway-replay1")).unwrap();
+        assert_eq!(normal,base.join("containers").join("app-example.app"));
+        assert_eq!(test,base.join("test-profiles").join("test-subway-replay1").join("app-example.app"));
+        assert_ne!(normal,test);
+        for bad in ["", "..", "../user", "a/b", "a\\b", "C:host"] { assert!(container_root(base,"example.app",Some(bad)).is_err()); }
     }
     #[test]
     fn ipa_scope() {

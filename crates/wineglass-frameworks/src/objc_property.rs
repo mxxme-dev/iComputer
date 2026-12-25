@@ -277,6 +277,82 @@ pub(super) fn copy_block(
     }))
 }
 
+/// The native blocks are Objective-C objects, but their loader-resolved ISA
+/// can be a data-symbol address rather than a registered Foundation class.
+/// Handle real Block copy selectors before generic class/message fallback.
+pub(super) fn copy_message(
+    g: &FrameworkState,
+    a: &wineglass_runtime::stubs::StubArgs,
+    mem: &mut GuestMemory,
+    sel: &str,
+) -> Option<StubOutcome> {
+    if !matches!(sel, "copy" | "copyWithZone:") {
+        return None;
+    }
+    let source = a.args[0];
+    let owned = g.block_copies.lock().unwrap().contains(&source);
+    let kind = block_kind(mem, &a.addr_names, source);
+    if !owned && kind.is_none() {
+        return None;
+    }
+    let unsupported = |why: &str| Some(fail(why, a.call_site));
+    if sel == "copyWithZone:" && a.args[2] != 0 {
+        return unsupported("non-default Block copy zone");
+    }
+    if !mem.is_mapped(source, 32) {
+        return unsupported("invalid Block literal header");
+    }
+    let flags = mem.read_u32(source + 8).ok()?;
+    let invoke = mem.read_u64(source + 16).ok()?;
+    let desc = mem.read_u64(source + 24).ok()?;
+    if !mem.is_image_executable(invoke) || !mem.is_mapped(desc, 16) {
+        return unsupported("invalid Block invoke or descriptor");
+    }
+    let size = mem.read_u64(desc + 8).ok()?;
+    if !(32..=MAX_BLOCK_BYTES).contains(&size) || !mem.is_mapped(source, size) {
+        return unsupported("invalid Block copy size");
+    }
+    if owned {
+        if flags & BLOCK_NEEDS_FREE == 0 || flags & BLOCK_IS_GLOBAL != 0 {
+            return unsupported("invalid owned Block flags");
+        }
+    } else {
+        match kind {
+            Some("global") if flags & BLOCK_IS_GLOBAL != 0 && flags & BLOCK_NEEDS_FREE == 0 => {}
+            Some("stack") if flags & (BLOCK_IS_GLOBAL | BLOCK_NEEDS_FREE) == 0 => {}
+            Some("malloc") => return unsupported("foreign malloc Block ownership is unavailable"),
+            _ => return unsupported("Block ISA/flags disagree"),
+        }
+    }
+    if flags & BLOCK_HAS_COPY_DISPOSE != 0 {
+        if !mem.is_mapped(desc, 32)
+            || !mem
+                .read_u64(desc + 16)
+                .ok()
+                .is_some_and(|p| mem.is_image_executable(p))
+            || !mem
+                .read_u64(desc + 24)
+                .ok()
+                .is_some_and(|p| mem.is_image_executable(p))
+        {
+            return unsupported("invalid Block copy/dispose helper");
+        }
+    }
+    match copy_block(mem, &a.addr_names, &g.block_copies, source) {
+        Ok(Some(c)) => Some(if let Some(helper) = c.helper {
+            StubOutcome::GuestCallback(GuestCallback::new(
+                helper,
+                [c.object, source, 0, 0, 0, 0, 0, 0],
+                move |_, _| GuestCallbackResult::Return(c.object),
+            ))
+        } else {
+            StubOutcome::Return(c.object)
+        }),
+        Ok(None) => unsupported("unrecognized verified Block copy"),
+        Err(reason) => unsupported(reason),
+    }
+}
+
 // Blocks ABI __block record: isa, forwarding pointer, flags, size, optional
 // keep/destroy helpers, captured payload. Promote the actual record and keep
 // both stack and heap forwarding pointers consistent for every capture.
@@ -600,6 +676,97 @@ mod tests {
         a: [u64; 4],
     ) -> Option<StubOutcome> {
         r.dispatch(symbol, [a[0], a[1], a[2], a[3], 0, 0, 0, 0], 0, 0, 0, m)
+    }
+
+    #[test]
+    fn objc_copy_dispatch_returns_global_block_identity_and_copies_actual_stack_capture() {
+        let (s, mut r, mut m) = fixture();
+        let (global, stack, gisa, sisa, invoke, desc, stackdesc, helper, dispose, send) = (
+            0x1100, 0x1140, 0x1200, 0x1210, 0x1300, 0x1400, 0x1440, 0x1500, 0x1510, 0x1800,
+        );
+        let (copy, zone) = {
+            let mut g = s.lock().unwrap();
+            (
+                g.objc.intern_selector("copy"),
+                g.objc.intern_selector("copyWithZone:"),
+            )
+        };
+        m.write_u64(global, gisa).unwrap();
+        m.write_u32(global + 8, 0x50000000).unwrap();
+        m.write_u64(global + 16, invoke).unwrap();
+        m.write_u64(global + 24, desc).unwrap();
+        m.write_u64(desc + 8, 32).unwrap();
+        m.write_u64(stack, sisa).unwrap();
+        m.write_u32(stack + 8, 0x42000000).unwrap();
+        m.write_u64(stack + 16, invoke).unwrap();
+        m.write_u64(stack + 24, stackdesc).unwrap();
+        m.write_u64(stack + 32, 0xcafe).unwrap();
+        m.write_u64(stackdesc + 8, 40).unwrap();
+        m.write_u64(stackdesc + 16, helper).unwrap();
+        m.write_u64(stackdesc + 24, dispose).unwrap();
+        // Real copy helper writes a distinctive retained capture payload at +32.
+        for (i, w) in [0xf9401022, 0x91000442, 0xf9001002, 0xd65f03c0]
+            .into_iter()
+            .enumerate()
+        {
+            m.write_u32(helper + i as u64 * 4, w).unwrap();
+        }
+        m.write_u32(invoke, 0xd65f03c0).unwrap();
+        m.write_u32(dispose, 0xd65f03c0).unwrap();
+        m.mark_image_executable(0x1300, 0x300);
+        let resolved = vec![
+            ResolvedImport {
+                name: "_objc_msgSend".into(),
+                library: None,
+                stub_addr: send,
+                known: true,
+            },
+            ResolvedImport {
+                name: "__NSConcreteGlobalBlock".into(),
+                library: None,
+                stub_addr: gisa,
+                known: true,
+            },
+            ResolvedImport {
+                name: "__NSConcreteStackBlock".into(),
+                library: None,
+                stub_addr: sisa,
+                known: true,
+            },
+        ];
+        // The real loader installs the address-to-import-name bindings in
+        // the registry separately from the Machine's executable stub map.
+        r.set_resolved_imports(&resolved);
+        let mut machine = Machine::new(CpuState::new(send, 0x1f00), m, r, resolved);
+        assert_eq!(
+            machine.call_guest_callback(send, &[global, copy], &[], 256),
+            Ok(i64::try_from(global).unwrap())
+        );
+        assert_eq!(
+            machine.call_guest_callback(send, &[global, zone, 0], &[], 256),
+            Ok(i64::try_from(global).unwrap())
+        );
+        let copied = u64::try_from(
+            machine
+                .call_guest_callback(send, &[stack, copy], &[], 256)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_ne!(copied, stack);
+        assert_eq!(machine.memory.read_u64(copied + 32).unwrap(), 0xcaff);
+        machine.memory.write_u64(stack + 32, 0).unwrap();
+        assert_eq!(machine.memory.read_u64(copied + 32).unwrap(), 0xcaff);
+        assert_eq!(
+            machine.call_guest_callback(send, &[copied, zone, 0], &[], 256),
+            Ok(i64::try_from(copied).unwrap())
+        );
+        assert!(s
+            .lock()
+            .unwrap()
+            .block_copies
+            .lock()
+            .unwrap()
+            .contains(&copied));
     }
 
     #[test]

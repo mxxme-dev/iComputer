@@ -3661,8 +3661,11 @@ name = "wineglass-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "crc32fast",
  "directories",
+ "flate2",
  "plist",
+ "png",
  "rfd",
  "wineglass-frameworks",
  "wineglass-graphics",
@@ -3682,6 +3685,8 @@ dependencies = [
  "crc32fast",
  "flate2",
  "getrandom 0.4.4",
+ "icu_normalizer",
+ "icu_properties",
  "image",
  "lewton",
  "plist",

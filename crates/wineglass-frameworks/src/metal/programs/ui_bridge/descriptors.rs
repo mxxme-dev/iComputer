@@ -178,11 +178,19 @@ impl Properties {
         })
     }
     pub fn attributes(&self, id: u64, count: usize) -> Option<Vec<Attribute>> {
+        self.attributes_selected(id, 0..count)
+    }
+    pub fn attributes_selected(
+        &self,
+        id: u64,
+        indices: impl IntoIterator<Item = usize>,
+    ) -> Option<Vec<Attribute>> {
         let d = self.vds.get(&id)?;
         let ids = &self.arrays.get(&d.attrs)?.1;
         let layouts = &self.arrays.get(&d.layouts)?.1;
         let mut out = Vec::new();
-        for id in ids.get(..count)? {
+        for index in indices {
+            let id = ids.get(index)?;
             let &[format, offset, slot] = self.attr.get(id)?;
             let l = self.layout.get(layouts.get(usize::try_from(slot).ok()?)?)?;
             let (n, w) = attr_format(format)?;

@@ -220,6 +220,58 @@ pub(super) fn encode_string(
     data
 }
 
+/// Copy actual bytes to an ARM64 guest buffer. For NSData getBytes:length:
+/// the length is an upper bound; getBytes:range: takes an NSRange pair and
+/// raises NSRangeException if the range does not fit. No zero padding.
+pub(super) fn get_bytes(
+    state: &mut FrameworkState,
+    args: &StubArgs,
+    memory: &mut GuestMemory,
+    sel: &str,
+) -> super::StubOutcome {
+    use super::StubOutcome;
+    let (object, dest) = (args.args[0], args.args[2]);
+    let Some(bytes) = state.data_blobs.get(&object) else {
+        eprintln!("[foundation] NSData byte copy from unknown backing");
+        return StubOutcome::Exit(134);
+    };
+    let size = bytes.len() as u64;
+    let (start, len) = match sel {
+        "getBytes:" => (0, size),
+        "getBytes:length:" => (0, args.args[3].min(size)),
+        "getBytes:range:" => {
+            let (start, len) = (args.args[3], args.args[4]);
+            if start > size || len > size - start {
+                let name = state.ns_string("NSRangeException".into());
+                let reason = state.ns_string(format!(
+                    "NSData range ({start}, {len}) exceeds length {size}"
+                ));
+                let object = state.objc.alloc_object("NSException");
+                state.exceptions.insert(object, (name, reason, 0));
+                return StubOutcome::ObjcThrow {
+                    object,
+                    class: "NSException".into(),
+                };
+            }
+            (start, len)
+        }
+        _ => return StubOutcome::Exit(134),
+    };
+    if len == 0 {
+        return StubOutcome::Return(0);
+    }
+    if dest == 0
+        || !memory.is_mapped(dest, len)
+        || memory
+            .write_bytes(dest, &bytes[start as usize..(start + len) as usize])
+            .is_err()
+    {
+        eprintln!("[foundation] NSData byte copy invalid guest destination (length={len})");
+        return StubOutcome::Exit(134);
+    }
+    StubOutcome::Return(0)
+}
+
 /// Stable guest addresses for immutable NSData values. Objects currently live
 /// until the guest closes; releasing or reusing addresses early would break
 /// the public bytes pointer contract. Runtime memory and mappings are capped.
@@ -299,6 +351,82 @@ pub(super) fn constant_utf8_string(
 #[cfg(test)]
 mod cstring_tests {
     use super::*;
+    #[test]
+    fn nsdata_get_bytes_copies_actual_data_and_preflights_ranges() {
+        use super::super::StubOutcome;
+        let mut g = FrameworkState::new();
+        let mut m = GuestMemory::new();
+        m.map_region(0x1000, 0x1000);
+        let obj = g.objc.alloc_object("NSData");
+        g.data_blobs.insert(obj, vec![0, 0xff, 0x80, 0x7f]);
+        let mut a = StubArgs {
+            name: "objc_msgSend",
+            args: [obj, 0, 0x1100, 2, 0, 0, 0, 0],
+            fp: [0; 8],
+            call_site: 0,
+            guest_pc: 0,
+            on_main_thread: true,
+            sp: 0,
+            all_regs: [0; 31],
+            addr_names: Default::default(),
+        };
+        m.write_bytes(0x1100, &[0x55; 8]).unwrap();
+        assert_eq!(
+            get_bytes(&mut g, &a, &mut m, "getBytes:length:"),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(
+            m.read_bytes(0x1100, 8).unwrap(),
+            [0, 0xff, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55]
+        );
+        a.args[3] = u64::MAX;
+        assert_eq!(
+            get_bytes(&mut g, &a, &mut m, "getBytes:length:"),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(
+            m.read_bytes(0x1100, 8).unwrap(),
+            [0, 0xff, 0x80, 0x7f, 0x55, 0x55, 0x55, 0x55]
+        );
+        a.args[2] = 0x1104;
+        a.args[3] = 1;
+        a.args[4] = 2;
+        assert_eq!(
+            get_bytes(&mut g, &a, &mut m, "getBytes:range:"),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(m.read_bytes(0x1104, 4).unwrap(), [0xff, 0x80, 0x55, 0x55]);
+        let snapshot = m.read_bytes(0x1100, 8).unwrap();
+        a.args[3] = u64::MAX;
+        a.args[4] = 4;
+        let StubOutcome::ObjcThrow { object, class } =
+            get_bytes(&mut g, &a, &mut m, "getBytes:range:")
+        else {
+            panic!("expected NSRangeException");
+        };
+        assert_eq!(class, "NSException");
+        assert_eq!(
+            g.get_string(g.exceptions[&object].0),
+            Some("NSRangeException")
+        );
+        assert_eq!(m.read_bytes(0x1100, 8).unwrap(), snapshot);
+        a.args[2] = 0;
+        a.args[3] = 4;
+        a.args[4] = 0;
+        assert_eq!(
+            get_bytes(&mut g, &a, &mut m, "getBytes:range:"),
+            StubOutcome::Return(0)
+        );
+        a.args[2] = 0x1fff;
+        a.args[3] = 4;
+        m.write_bytes(0x1fff, &[0x99]).unwrap();
+        assert_eq!(
+            get_bytes(&mut g, &a, &mut m, "getBytes:length:"),
+            StubOutcome::Exit(134)
+        );
+        assert_eq!(m.read_u8(0x1fff).unwrap(), 0x99);
+    }
+
     #[test]
     fn cstring_decoding_is_bounded_strict_and_encoding_aware() {
         let mut m = GuestMemory::new();

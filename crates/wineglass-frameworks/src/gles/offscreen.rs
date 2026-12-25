@@ -472,9 +472,7 @@ pub(super) fn render(
     scissor: Option<[i32; 4]>,
     cull: bool,
 ) -> Result<bool, DrawError> {
-    render_with_alpha(
-        target, opaque, vertices, sampler, blend, None, scissor, cull,
-    )
+    render_with_alpha(target, opaque, vertices, sampler, blend, None, scissor, cull)
 }
 
 pub(super) fn render_with_alpha(
@@ -487,16 +485,14 @@ pub(super) fn render_with_alpha(
     scissor: Option<[i32; 4]>,
     cull: bool,
 ) -> Result<bool, DrawError> {
-    if alpha_blend.is_some_and(|(s, d)| !valid_factor(s) || !valid_factor(d)) {
+    if alpha_blend.is_some_and(|(s,d)| !valid_factor(s) || !valid_factor(d)) {
         return Err((OP, "offscreen alpha blend function is unsupported"));
     }
     let [w, h] = target.size;
     let (clip_lo, clip_hi) = clipped(target.size, scissor);
     let triangles = prepare(target.size, vertices, sampler, blend, scissor, cull)?;
     if let Some(s) = sampler {
-        if (alpha_blend.is_none() || opaque)
-            && try_full_blit(target, opaque, &triangles, s, blend, clip_lo, clip_hi)
-        {
+        if (alpha_blend.is_none() || opaque) && try_full_blit(target, opaque, &triangles, s, blend, clip_lo, clip_hi) {
             return Ok(true);
         }
     }
@@ -542,11 +538,7 @@ pub(super) fn render_with_alpha(
                 if let Some((s, d)) = blend {
                     let old = std::array::from_fn(|i| f32::from(dst[i]) / 255.);
                     rgba = std::array::from_fn(|i| {
-                        let (s, d) = if i == 3 {
-                            alpha_blend.unwrap_or((s, d))
-                        } else {
-                            (s, d)
-                        };
+                        let (s,d) = if i == 3 { alpha_blend.unwrap_or((s,d)) } else { (s,d) };
                         rgba[i] * factor(s, i, rgba, old) + old[i] * factor(d, i, rgba, old)
                     });
                 }
@@ -1027,28 +1019,11 @@ mod tests {
 
     #[test]
     fn separate_alpha_factors_do_not_overwrite_rgb_or_square_source_alpha() {
-        let corners = [[0., 0.], [1., 0.], [1., 1.], [0., 0.], [1., 1.], [0., 1.]];
-        let vertices = corners.map(|pos| Vertex {
-            pos,
-            uv: [0., 0.],
-            color: [255, 0, 0, 128],
-        });
-        let mut target = Texture {
-            size: [2, 2],
-            rgba: [0, 0, 255, 64].repeat(4),
-        };
-        render_with_alpha(
-            &mut target,
-            false,
-            &vertices,
-            None,
-            Some((0x302, 0x303)),
-            Some((1, 0x303)),
-            None,
-            false,
-        )
-        .unwrap();
-        assert!(target.rgba.chunks_exact(4).all(|p| p == [128, 0, 127, 160]));
+        let corners = [[0.,0.],[1.,0.],[1.,1.],[0.,0.],[1.,1.],[0.,1.]];
+        let vertices = corners.map(|pos| Vertex { pos, uv:[0.,0.], color:[255,0,0,128] });
+        let mut target=Texture { size:[2,2], rgba: [0,0,255,64].repeat(4) };
+        render_with_alpha(&mut target,false,&vertices,None,Some((0x302,0x303)),Some((1,0x303)),None,false).unwrap();
+        assert!(target.rgba.chunks_exact(4).all(|p| p == [128,0,127,160]));
     }
 
     #[test]

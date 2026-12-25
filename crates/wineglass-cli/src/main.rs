@@ -15,6 +15,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
+#[cfg(windows)]
+mod game_icon;
 mod guest_shutdown;
 
 type GuestCloseResult =
@@ -314,8 +316,14 @@ fn service_main_queue(
     }
     let sessions = state.lock().unwrap().take_session_work();
     for (imp, block, error) in sessions {
-        if let Err(e) = machine.call_guest_callback(imp, &[block, 0, 0, error], &[], 12_000_000) {
+        if let Err(e)=machine.call_guest_callback(imp,&[block,0,0,error],&[],12_000_000){
             eprintln!("[compatibility] offline session completion: {e}");
+        }
+    }
+    let paths = state.lock().unwrap().take_swift_path_work(&mut machine.memory);
+    for (imp,args) in paths {
+        if let Err(e) = machine.call_guest_callback(imp,&args,&[],12_000_000) {
+            eprintln!("[compatibility] offline path update callback: {e}");
         }
     }
     let storekit = state.lock().unwrap().take_storekit_work();
@@ -682,13 +690,27 @@ fn run_cmd(args: &[String]) -> ExitCode {
         eprintln!("usage: wineglass run <binary|App.app|App.ipa> [--headless]");
         return ExitCode::from(2);
     };
-    let (mut data, container) = match bundle::load(&path) {
+    let test_profile = match std::env::var("WINEGLASS_TEST_PROFILE") {
+        Ok(name) if headless => Some(name),
+        Ok(_) | Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!("[compatibility] diagnostic profile requires headless mode and an ASCII name");
+            return ExitCode::from(2);
+        }
+        Err(std::env::VarError::NotPresent) => None,
+    };
+    let (mut data, container) = match bundle::load(&path, test_profile.as_deref()) {
         Ok(input) => input,
         Err(e) => {
             eprintln!("[compatibility] {} blocked: {e:#}", path.display());
             return ExitCode::from(2);
         }
     };
+    #[cfg(windows)]
+    if !headless {
+        if let Some(app) = &container {
+            game_icon::configure(app);
+        }
+    }
     let bundled = container.is_some();
     let trace_resource_phases =
         std::env::var_os("WINEGLASS_RESOURCE_PHASE_TRACE").is_some_and(|value| value == "1");
@@ -917,7 +939,9 @@ fn run_cmd(args: &[String]) -> ExitCode {
             .container
             .as_ref()
             .is_some_and(|c| c.id == "com.hipsterwhale.crossy");
-    if crossy_bundle && std::env::var_os("WINEGLASS_ASTC_CACHE").is_some() {
+    if (crossy_bundle && std::env::var_os("WINEGLASS_ASTC_CACHE").is_some())
+        || (engine && std::env::var_os("WINEGLASS_SUBWAY_ASTC_CACHE").is_some()) {
+        // Module independently checks exact UnityFramework UUID and code spans.
         if let Some(paths) = directories::ProjectDirs::from("", "Wineglass", "Wineglass") {
             wineglass_frameworks::install_astc_memo(&mut machine, paths.cache_dir());
         }
@@ -926,6 +950,8 @@ fn run_cmd(args: &[String]) -> ExitCode {
         wineglass_frameworks::install_warmup_scan(&mut machine);
     }
     wineglass_frameworks::install_record_sort(&mut machine);
+    wineglass_frameworks::install_json_input_trace(&mut machine);
+    wineglass_frameworks::install_bootstrap_trace(&mut machine);
     // Diagnostic headless runs may need several billion guest instructions in
     // a single GLKit startup callback (e.g. loading the initial UI graph).
     // Keep diagnostic headless runs bounded; live callbacks have no fixed step cap.
@@ -986,16 +1012,42 @@ fn run_cmd(args: &[String]) -> ExitCode {
             started.elapsed().as_secs_f64(),
         );
     }
-    let activation_window = if outcome.is_ok() {
-        let mut state = fw_state.lock().unwrap();
-        if state.observe_uikit_launch_return(&mut machine.memory) {
-            state.key_window
-        } else {
-            None
+    let launch_completed = outcome.is_ok() && fw_state.lock().unwrap().observe_uikit_launch_return(&mut machine.memory);
+    eprintln!("[wineglass:uikit] observed launch completion={launch_completed}");
+    if launch_completed {
+        let scene = fw_state.lock().unwrap().prepare_scene_connection(&mut machine.memory);
+        if let Some(scene)=scene {
+            if let Some(init)=scene.init {
+                if let Err(e)=machine.call_guest_callback_with_budget(init.imp,&init.args,&[],startup_budget.limit,None) {
+                    eprintln!("[compatibility] scene delegate init: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            eprintln!("[wineglass:uikit] connecting declared window scene");
+            if let Err(e)=machine.call_guest_callback_with_budget(scene.imp,&scene.args,&[],startup_budget.limit,None){
+                eprintln!("[compatibility] scene connection: {e}");
+                return ExitCode::FAILURE;
+            }
+            let foreground=fw_state.lock().unwrap().complete_scene_connection();
+            if let Some(call)=foreground {
+                if let Err(e)=machine.call_guest_callback_with_budget(call.imp,&call.args,&[],startup_budget.limit,None){
+                    eprintln!("[compatibility] scene foreground: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            fw_state.lock().unwrap().refresh_scene_key_window();
+            let foreground=!headless || std::env::var_os("WINEGLASS_HEADLESS_ACTIVATE").as_deref()==Some(OsStr::new("1"));
+            let active=fw_state.lock().unwrap().prepare_scene_initial_activation(foreground);
+            if let Some(call)=active {
+                eprintln!("[wineglass:uikit] activating foreground scene");
+                if let Err(e)=machine.call_guest_callback_with_budget(call.imp,&call.args,&[],startup_budget.limit,None){
+                    eprintln!("[compatibility] scene activation: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
         }
-    } else {
-        None
-    };
+    }
+    let activation_window = if launch_completed {fw_state.lock().unwrap().key_window} else {None};
     if outcome.is_ok() {
         let init = fw_state.lock().unwrap().storyboard_init.take();
         if let Some(action) = init {
@@ -1191,11 +1243,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
                 machine.begin_display_callback_profile();
                 std::time::Instant::now()
             });
-            let bins_start = (headless
-                && std::env::var_os("WINEGLASS_CALLBACK_PC_BINS").as_deref()
-                    == Some(OsStr::new("1"))
-                && !callbacks.is_empty())
-            .then(|| {
+            let bins_start = (headless && std::env::var_os("WINEGLASS_CALLBACK_PC_BINS").as_deref()==Some(OsStr::new("1")) && !callbacks.is_empty()).then(|| {
                 machine.begin_callback_pc_bins();
                 std::time::Instant::now()
             });
@@ -1252,8 +1300,8 @@ fn run_cmd(args: &[String]) -> ExitCode {
                     started.elapsed(),
                 );
             }
-            if let Some(started) = bins_start {
-                if let Some(line) = machine.finish_callback_pc_bins(started.elapsed()) {
+            if let Some(started)=bins_start {
+                if let Some(line)=machine.finish_callback_pc_bins(started.elapsed()) {
                     eprintln!("[wineglass:callback-pc-bins] headless_tick={tick} {line}");
                 }
             }

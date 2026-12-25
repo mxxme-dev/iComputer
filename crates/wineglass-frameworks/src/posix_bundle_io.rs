@@ -1,6 +1,7 @@
-//! Read-only Darwin POSIX descriptors backed only by AppContainer.files.
+//! Read-only Darwin POSIX descriptors backed by AppContainer.files and virtual entropy devices.
 //! No host path is opened, canonicalized, or used to resolve guest input.
 pub(super) mod temporary;
+pub(super) mod persistent_home;
 use super::{AppContainer, FrameworkState};
 use std::sync::{Arc, Mutex};
 use wineglass_runtime::stubs::{stub_handler, StubHandler, StubOutcome, StubRegistry};
@@ -8,6 +9,8 @@ use wineglass_runtime::GuestMemory;
 
 // Darwin values, not the host CRT flags or errno namespace.
 const ENOENT: u32 = 2;
+const EIO: u32 = 5;
+const ESPIPE: u32 = 29;
 const EBADF: u32 = 9;
 const EACCES: u32 = 13;
 const EFAULT: u32 = 14;
@@ -36,6 +39,24 @@ const W_OK: u32 = 2;
 const R_OK: u32 = 4;
 const PATH_MAX: usize = 1024;
 const MAX_READ: u64 = 4 * 1024 * 1024;
+fn trace_io() -> bool {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    std::env::var_os("WINEGLASS_TRACE_FILES").is_some() && N.fetch_add(1, Ordering::Relaxed) < 1200
+}
+
+// Keep a separate small budget for actual asset bundles so a large catalog
+// cannot exhaust all diagnostics before local scenes start loading.
+fn trace_resource_io(path: &str) -> bool {
+    if path.ends_with(".bundle") {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        std::env::var_os("WINEGLASS_TRACE_FILES").is_some()
+            && N.fetch_add(1, Ordering::Relaxed) < 512
+    } else {
+        trace_io()
+    }
+}
 
 // Separate from standard streams, FILE* handles, and the SocketTable's normal
 // descriptor sequence. This range belongs only to the per-registry provider.
@@ -57,6 +78,54 @@ struct Entry {
 
 #[derive(Clone)]
 pub(super) struct BundleDescriptors(Arc<Mutex<[Option<Entry>; FD_COUNT]>>);
+
+fn random_device(path: &str) -> bool {
+    matches!(path, "/dev/urandom" | "/dev/random")
+}
+
+fn entropy_read(mem: &mut GuestMemory, output: u64, count: u64) -> StubOutcome {
+    if count > i64::MAX as u64 {
+        return fail(EINVAL);
+    }
+    let n = count.min(MAX_READ);
+    if n == 0 {
+        return StubOutcome::Return(0);
+    }
+    if output == 0 || !mem.is_mapped(output, n) {
+        return fail(EFAULT);
+    }
+    let mut buffer = [0u8; 4096];
+    let mut filled = 0u64;
+    while filled < n {
+        let chunk = (n - filled).min(buffer.len() as u64) as usize;
+        if getrandom::fill(&mut buffer[..chunk]).is_err() {
+            return if filled == 0 {
+                fail(EIO)
+            } else {
+                StubOutcome::Return(filled)
+            };
+        }
+        if mem.write_bytes(output + filled, &buffer[..chunk]).is_err() {
+            return if filled == 0 {
+                fail(EFAULT)
+            } else {
+                StubOutcome::Return(filled)
+            };
+        }
+        filled += chunk as u64;
+    }
+    StubOutcome::Return(filled)
+}
+
+fn device_stat(mem: &mut GuestMemory, dst: u64) -> StubOutcome {
+    let mut stat = [0u8; 144];
+    stat[4..6].copy_from_slice(&0o020444u16.to_le_bytes());
+    stat[6..8].copy_from_slice(&1u16.to_le_bytes());
+    if mem.write_bytes(dst, &stat).is_err() {
+        return fail(EFAULT);
+    }
+    StubOutcome::Return(0)
+}
 
 fn slot(fd: i32) -> Option<usize> {
     let index = fd.checked_sub(FIRST_FD)?;
@@ -102,6 +171,7 @@ pub(super) fn install(
     reg: &mut StubRegistry,
     state: Arc<Mutex<FrameworkState>>,
 ) -> BundleDescriptors {
+    temporary::install_bundle(reg, state.clone());
     let descriptors = BundleDescriptors::new();
     let files = descriptors.clone();
     let fw = state.clone();
@@ -113,9 +183,14 @@ pub(super) fn install(
         if std::env::var_os("WINEGLASS_TRACE_FILES").is_some() {
             eprintln!("[bundle-io] {} {raw:?} flags={:#x}", a.name, a.args[1]);
         }
-        let path = match bundle_path(&raw) {
-            Ok(path) => path,
-            Err(error) => return fail(error),
+        let device = random_device(&raw);
+        let path = if device {
+            raw.as_str()
+        } else {
+            match bundle_path(&raw) {
+                Ok(path) => path,
+                Err(error) => return fail(error),
+            }
         };
         let flags = a.args[1] as u32;
         let mode = flags & O_ACCMODE;
@@ -128,15 +203,21 @@ pub(super) fn install(
         if flags & !OPEN_ALLOWED != 0 {
             return fail(EINVAL);
         }
-        let fw = fw.lock().unwrap();
-        let Some(container) = &fw.container else {
-            return fail(ENOENT);
-        };
-        match path_kind(container, path) {
-            Some(PathKind::Directory) => return fail(EISDIR),
-            None => return fail(ENOENT),
-            Some(PathKind::File) if flags & O_DIRECTORY != 0 => return fail(ENOTDIR),
-            Some(PathKind::File) => {}
+        if device {
+            if flags & O_DIRECTORY != 0 {
+                return fail(ENOTDIR);
+            }
+        } else {
+            let fw = fw.lock().unwrap();
+            let Some(container) = &fw.container else {
+                return fail(ENOENT);
+            };
+            match path_kind(container, path) {
+                Some(PathKind::Directory) => return fail(EISDIR),
+                None => return fail(ENOENT),
+                Some(PathKind::File) if flags & O_DIRECTORY != 0 => return fail(ENOTDIR),
+                Some(PathKind::File) => {}
+            }
         }
         let mut table = files.0.lock().unwrap();
         let Some(index) = table.iter().position(Option::is_none) else {
@@ -146,6 +227,9 @@ pub(super) fn install(
             path: path.to_owned(),
             offset: Arc::default(),
         });
+        if device {
+            eprintln!("[entropy] opened virtual random device");
+        }
         StubOutcome::Return((FIRST_FD as usize + index) as u64)
     });
     reg.register("open", open.clone());
@@ -214,6 +298,12 @@ pub(super) fn install(
                 let mut request = a.clone();
                 request.args = [0, len, prot, 0x1002, u64::MAX, 0, 0, 0];
                 let result = prior.lock().unwrap()(&request, mem, out);
+                if trace_io() {
+                    eprintln!(
+                        "[bundle-io] mmap fd={fd} offset={offset} len={len} total={}",
+                        bytes.len()
+                    );
+                }
                 if let StubOutcome::Return(base) = result {
                     let end = offset.saturating_add(len).min(bytes.len() as u64);
                     if mem
@@ -239,6 +329,9 @@ pub(super) fn install(
                 };
                 if std::env::var_os("WINEGLASS_TRACE_FILES").is_some() {
                     eprintln!("[bundle-io] {} {raw:?}", a.name);
+                }
+                if random_device(&raw) {
+                    return device_stat(mem, a.args[1]);
                 }
                 let fw = fw.lock().unwrap();
                 let Some(container) = &fw.container else {
@@ -287,6 +380,9 @@ pub(super) fn install(
             let Some(entry) = table[index].as_ref() else {
                 return fail(EBADF);
             };
+            if random_device(&entry.path) {
+                return device_stat(mem, a.args[1]);
+            }
             let Some(bytes) = fw.container.as_ref().and_then(|c| c.files.get(&entry.path)) else {
                 return fail(EBADF);
             };
@@ -325,6 +421,9 @@ pub(super) fn install(
                 let Some(entry) = table[index].as_mut() else {
                     return fail(EBADF);
                 };
+                if random_device(&entry.path) {
+                    return entropy_read(mem, a.args[1], a.args[2]);
+                }
                 let Some(bytes) = fw.container.as_ref().and_then(|c| c.files.get(&entry.path))
                 else {
                     return fail(EBADF);
@@ -344,6 +443,12 @@ pub(super) fn install(
                     return fail(EFAULT);
                 }
                 *cursor += n as u64;
+                if trace_resource_io(&entry.path) {
+                    eprintln!(
+                        "[bundle-io] read {:?} offset={start} requested={count} returned={n}",
+                        entry.path
+                    );
+                }
                 StubOutcome::Return(n as u64)
             }),
         );
@@ -362,6 +467,9 @@ pub(super) fn install(
             let Some(entry) = table[index].as_mut() else {
                 return fail(EBADF);
             };
+            if random_device(&entry.path) {
+                return fail(ESPIPE);
+            }
             let Some(bytes) = fw.container.as_ref().and_then(|c| c.files.get(&entry.path)) else {
                 return fail(EBADF);
             };
@@ -381,6 +489,9 @@ pub(super) fn install(
             }
             // POSIX allows seeking beyond EOF without extending a file.
             *cursor = offset as u64;
+            if trace_resource_io(&entry.path) {
+                eprintln!("[bundle-io] seek {:?} offset={offset}", entry.path);
+            }
             StubOutcome::Return(*cursor)
         }),
     );
@@ -398,6 +509,13 @@ pub(super) fn install(
             };
             if std::env::var_os("WINEGLASS_TRACE_FILES").is_some() {
                 eprintln!("[bundle-io] {} {raw:?} flags={:#x}", a.name, a.args[1]);
+            }
+            if random_device(&raw) {
+                return if mode & (X_OK | W_OK) != 0 {
+                    fail(EACCES)
+                } else {
+                    StubOutcome::Return(0)
+                };
             }
             if home_directory(&raw) && state.lock().unwrap().container.is_some() {
                 return StubOutcome::Return(0);
@@ -500,7 +618,18 @@ mod tests {
             hidden: false,
             id: "fixture".into(),
             root: "<unused synthetic root>".into(),
-            files: BTreeMap::from([("levels/one.bin".into(), Arc::new(b"abcdef".to_vec()))]),
+            files: BTreeMap::from([
+                ("levels/one.bin".into(), Arc::new(b"abcdef".to_vec())),
+                (
+                    "levels/nested/child.bin".into(),
+                    Arc::new(b"child".to_vec()),
+                ),
+                (
+                    "levels/nested/deep/leaf.bin".into(),
+                    Arc::new(b"leaf".to_vec()),
+                ),
+                ("levels/second.bin".into(), Arc::new(b"second".to_vec())),
+            ]),
         });
         let mut registry = StubRegistry::with_builtins();
 
@@ -532,6 +661,47 @@ mod tests {
     ) -> StubOutcome {
         r.dispatch(symbol, [a, b, c, 0, 0, 0, 0, 0], 0, 0, 0, m)
             .unwrap()
+    }
+
+    #[test]
+    fn virtual_random_device_reads_secure_entropy_and_preserves_fd_semantics() {
+        let (mut r, mut m, _) = fixture();
+        temporary::install(&mut r);
+        m.write_bytes(0x1000, b"/dev/urandom\0").unwrap();
+        m.write_bytes(0x1100, b"/dev/urandom/extra\0").unwrap();
+        assert_eq!(call(&mut r, &mut m, "open", 0x1100, 0, 0), fail(ENOENT));
+        assert_eq!(call(&mut r, &mut m, "open", 0x1000, 2, 0), fail(EROFS));
+        let StubOutcome::Return(fd) = call(&mut r, &mut m, "open", 0x1000, 0, 0) else {
+            panic!("entropy device open failed")
+        };
+        assert!(fd > 0);
+        assert_eq!(
+            call(&mut r, &mut m, "read", fd, 0x1500, 32),
+            StubOutcome::Return(32)
+        );
+        assert_eq!(call(&mut r, &mut m, "read", fd, 0x1ff0, 32), fail(EFAULT));
+        assert_eq!(call(&mut r, &mut m, "lseek", fd, 0, 0), fail(ESPIPE));
+        assert_eq!(
+            call(&mut r, &mut m, "fstat", fd, 0x1800, 0),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(m.read_u32(0x1804).unwrap() & 0xf000, 0x2000);
+        let StubOutcome::Return(dup) = call(&mut r, &mut m, "dup", fd, 0, 0) else {
+            panic!("dup")
+        };
+        assert_eq!(
+            call(&mut r, &mut m, "close", fd, 0, 0),
+            StubOutcome::Return(0)
+        );
+        assert_eq!(call(&mut r, &mut m, "read", fd, 0x1500, 32), fail(EBADF));
+        assert_eq!(
+            call(&mut r, &mut m, "read", dup, 0x1500, 32),
+            StubOutcome::Return(32)
+        );
+        assert_eq!(
+            call(&mut r, &mut m, "close", dup, 0, 0),
+            StubOutcome::Return(0)
+        );
     }
 
     #[test]
@@ -670,6 +840,84 @@ mod tests {
             StubOutcome::Return(0)
         );
     }
+    #[test]
+    fn bundle_dir_stream_lists_real_direct_children_and_preserves_home_overlay() {
+        let (mut r, mut m, _) = fixture();
+        temporary::install(&mut r);
+        for (addr, path) in [
+            (0x1000, "/app/levels/"),
+            (0x1100, "/app/levels/nested"),
+            (0x1200, "/app/levels/one.bin"),
+            (0x1300, "/app/levels/missing"),
+            (0x1400, "/app/levels/../levels"),
+            (0x1500, "/home/Documents"),
+            (0x1600, "/app"),
+        ] {
+            m.write_bytes(addr, format!("{path}\0").as_bytes()).unwrap();
+        }
+        for (addr, errno) in [(0x1200, ENOTDIR), (0x1300, ENOENT), (0x1400, EACCES)] {
+            assert_eq!(
+                call(&mut r, &mut m, "_opendir", addr, 0, 0),
+                StubOutcome::ReturnWithErrno { value: 0, errno }
+            );
+        }
+        for (path, expected) in [
+            (
+                0x1000,
+                vec![
+                    (".", 4),
+                    ("..", 4),
+                    ("nested", 4),
+                    ("one.bin", 8),
+                    ("second.bin", 8),
+                ],
+            ),
+            (
+                0x1100,
+                vec![(".", 4), ("..", 4), ("child.bin", 8), ("deep", 4)],
+            ),
+            (0x1500, vec![(".", 4), ("..", 4)]),
+            (0x1600, vec![(".", 4), ("..", 4), ("levels", 4)]),
+        ] {
+            let StubOutcome::Return(dir) = call(&mut r, &mut m, "_opendir", path, 0, 0) else {
+                panic!("opendir");
+            };
+            assert_ne!(dir, 0);
+            for (name, dtype) in expected {
+                assert_eq!(
+                    call(&mut r, &mut m, "_readdir", dir, 0, 0),
+                    StubOutcome::Return(dir)
+                );
+                let bytes = m.read_bytes(dir, 1048).unwrap();
+                assert_eq!(
+                    u16::from_le_bytes(bytes[18..20].try_into().unwrap()) as usize,
+                    name.len()
+                );
+                assert_eq!(bytes[20], dtype);
+                assert_eq!(&bytes[21..21 + name.len()], name.as_bytes());
+                assert_eq!(bytes[21 + name.len()], 0);
+            }
+            assert_eq!(
+                call(&mut r, &mut m, "_readdir", dir, 0, 0),
+                StubOutcome::Return(0)
+            );
+            assert_eq!(
+                call(&mut r, &mut m, "_rewinddir", dir, 0, 0),
+                StubOutcome::Return(0)
+            );
+            assert_eq!(
+                call(&mut r, &mut m, "_readdir", dir, 0, 0),
+                StubOutcome::Return(dir)
+            );
+            assert_eq!(m.read_bytes(dir + 21, 2).unwrap(), b".\0");
+            assert_eq!(
+                call(&mut r, &mut m, "_closedir", dir, 0, 0),
+                StubOutcome::Return(0)
+            );
+            assert_eq!(call(&mut r, &mut m, "_closedir", dir, 0, 0), fail(EBADF));
+        }
+    }
+
     #[test]
     fn home_dir_stream_lists_immediate_entries_with_darwin_dirent_layout() {
         let (mut r, mut m, _) = fixture();

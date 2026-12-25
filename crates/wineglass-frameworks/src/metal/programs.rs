@@ -15,7 +15,7 @@ pub(super) struct Programs {
     rejected_trace: RejectedTrace,
     ui_remaps: HashMap<u64, u32>,
     base_instance_constants: HashMap<u64, bool>,
-    ui_attribute_arrays: [u64; 28],
+    ui_attribute_arrays: [u64; 32],
     ui_attribute_indices: HashMap<u64, usize>,
     ui_trace_seen: u128,
 }
@@ -116,9 +116,16 @@ enum Stage {
     Vertex,
     Fragment(usize, bool, BlitSampler),
     UiVertex,
+    MergedCanvasVertex,
+    MergedSdfVertex(sdf_merged::Variant),
+    MergedSdfFragment(sdf_merged::Fragment),
+    MergedCanvasFragment(super::ui_shader::Fragment),
     UiFragment(super::ui_shader::Fragment),
     SplashVertex,
     SplashFragment,
+    ClearLibrary,
+    ClearVertex,
+    ClearFragment,
     LerpVertex,
     LerpFragment,
     MeshVertex(mesh::Layout),
@@ -164,10 +171,12 @@ enum Stage {
     BitmapFragment(bitmap::Variant, bool),
 }
 pub(super) mod bitmap;
+pub(super) mod canvas_merged;
 pub(super) mod diffuse_2d;
 pub(super) mod mesh;
 pub(super) mod particles;
 pub(super) mod sdf;
+pub(super) mod sdf_merged;
 pub(super) mod shadow;
 pub(super) mod simple_lit;
 pub(super) mod world_graph;
@@ -178,7 +187,10 @@ impl Stage {
             Self::LerpVertex
                 | Self::Vertex
                 | Self::UiVertex
+                | Self::MergedCanvasVertex
+                | Self::MergedSdfVertex(_)
                 | Self::SplashVertex
+                | Self::ClearVertex
                 | Self::MeshVertex(_)
                 | Self::Diffuse2dVertex
                 | Self::SimpleLitVertex
@@ -258,7 +270,10 @@ impl Stage {
             Self::UiVertex => 1,
             Self::SplashVertex => 1 << 9,
             Self::SplashFragment => 1 << 10,
-            Self::UiFragment(f) => {
+            Self::ClearLibrary => 1 << 71,
+            Self::ClearVertex => 1 << 72,
+            Self::ClearFragment => 1 << 73,
+            Self::UiFragment(f) | Self::MergedCanvasFragment(f) => {
                 1 << (1 + 4 * (f.premultiply as u16) + 2 * (f.mask as u16) + f.cutout as u16)
             }
             _ => 0,
@@ -542,7 +557,10 @@ pub(super) fn send(
             matches!(
                 s,
                 Stage::UiVertex
+                    | Stage::MergedCanvasVertex
+                    | Stage::MergedSdfVertex(_)
                     | Stage::SplashVertex
+                    | Stage::ClearVertex
                     | Stage::MeshVertex(_)
                     | Stage::Diffuse2dVertex
                     | Stage::SimpleLitVertex
@@ -563,6 +581,8 @@ pub(super) fn send(
         })
     {
         let family = match g.metal.programs.functions[&id].1 {
+            Stage::ClearVertex => 14,
+            Stage::MergedSdfVertex(_) => 15,
             Stage::SplashVertex => 1,
             Stage::MeshVertex(_) => 2,
             Stage::Diffuse2dVertex => 3,
@@ -589,11 +609,11 @@ pub(super) fn send(
         if array == 0 {
             array = g.objc.alloc_object("NSArray");
             let mut ids = Vec::with_capacity(3);
-            for i in 0..if family == 10 {
+            for i in 0..if family == 10 || family == 15 {
                 5
             } else if family == 9 || family == 11 || family == 13 {
                 4
-            } else if matches!(family, 2 | 3 | 5 | 6 | 12) {
+            } else if matches!(family, 2 | 3 | 5 | 6 | 12 | 14) {
                 2
             } else {
                 3
@@ -605,7 +625,11 @@ pub(super) fn send(
                 });
                 g.metal.programs.ui_attribute_indices.insert(
                     attr,
-                    if family == 13 {
+                    if family == 15 {
+                        48 + i
+                    } else if family == 14 {
+                        46 + i
+                    } else if family == 13 {
                         42 + i
                     } else if family == 12 {
                         40 + i
@@ -625,6 +649,31 @@ pub(super) fn send(
         return ret(array);
     }
     if let Some(&i) = g.metal.programs.ui_attribute_indices.get(&id) {
+        if (48..53).contains(&i) {
+            let index = i - 48;
+            return match sel {
+                "name" => ret(g.ns_string(
+                    ["POSITION0", "NORMAL0", "COLOR0", "TEXCOORD0", "TEXCOORD1"][index].into(),
+                )),
+                "attributeIndex" => ret(index as u64),
+                "attributeType" => ret([6, 5, 19, 4, 4][index]),
+                "isActive" => ret(1),
+                "isPatchData" | "isPatchControlPointData" => ret(0),
+                _ => None,
+            };
+        }
+        if (46..48).contains(&i) {
+            // Reflection matches the exact stage-in declaration: attribute 0
+            // float4 position and non-consecutive attribute 3 half4 color.
+            return match sel {
+                "name" => ret(g.ns_string(if i == 46 { "pos" } else { "color" }.into())),
+                "attributeIndex" => ret(if i == 46 { 0 } else { 3 }),
+                "attributeType" => ret(if i == 46 { 6 } else { 19 }),
+                "isActive" => ret(1),
+                "isPatchData" | "isPatchControlPointData" => ret(0),
+                _ => None,
+            };
+        }
         return match sel {
             "name" => ret(g.ns_string(
                 [
@@ -703,6 +752,18 @@ pub(super) fn send(
     if let Some((entry, stage)) = p.libraries.get(&id) {
         return match sel {
             "newFunctionWithName:" | "newFunctionWithName:constantValues:error:" => {
+                if *stage == Stage::ClearLibrary {
+                    let function = match name.as_deref() {
+                        Some("clear_vprog") => Stage::ClearVertex,
+                        Some("clear_fshader") => Stage::ClearFragment,
+                        _ => return ret(0),
+                    };
+                    // Both real functions belong to the same compiled source.
+                    // Neither declares function constants or output remaps.
+                    let obj = g.objc.alloc_object("MTLFunction");
+                    p.functions.insert(obj, (name.unwrap(), function));
+                    return ret(obj);
+                }
                 let trace = stage.ui_trace_bit() != 0 && super::ui_probe::take(0, 24);
                 if trace {
                     eprintln!("[ui-trace] specialize stage={stage:?} selector={sel} entry_matches={} remap={:?}",name.as_ref()==Some(entry),p.ui_remaps.get(&b));
@@ -713,6 +774,8 @@ pub(super) fn send(
                 if matches!(
                     stage,
                     Stage::UiFragment(_)
+                        | Stage::MergedCanvasFragment(_)
+                        | Stage::MergedSdfFragment(_)
                         | Stage::SplashFragment
                         | Stage::MeshFragment(_)
                         | Stage::LerpFragment
@@ -1026,7 +1089,33 @@ mod tests {
         assert!(!store.fullscreen(98, 2, [1., 1., 0., 0.], false));
     }
 }
+// Unity's exact clear shader source contains both stages in one library.
+// Match its complete semantic source modulo whitespace and terminal NULs;
+// do not accept a matching name with a different shader body.
+const CLEAR_SOURCE: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct ApplicationData { float4 pos [[attribute(0)]]; half4 color [[attribute(3)]]; };
+struct RasterizerData { float4 pos [[position]]; half4 color; };
+vertex RasterizerData clear_vprog(ApplicationData input [[stage_in]]) {
+    return (RasterizerData) { .pos = input.pos, .color = input.color };
+}
+fragment half4 clear_fshader(RasterizerData input [[stage_in]]) {
+    return input.color;
+}
+"#;
+
 fn compile(source: &str) -> Option<(String, Stage)> {
+    if source.len() <= 4096 && source.contains("clear_vprog(") {
+        let compact = |text: &str| {
+            text.trim_matches(|c: char| c == '\0' || c.is_whitespace())
+                .split_whitespace()
+                .collect::<String>()
+        };
+        if compact(source) == compact(CLEAR_SOURCE) {
+            return Some(("clear_vprog".into(), Stage::ClearLibrary));
+        }
+    }
     // Exact world fragment sources are larger than the canvas family; keep
     // a separate bounded fingerprint path, never a partial-source match.
     if source.len() <= 32768 && source.contains("xlatMtlMain(") {
@@ -1079,6 +1168,18 @@ fn compile(source: &str) -> Option<(String, Stage)> {
                 },
             ));
         }
+    }
+    if let Some(variant) = sdf_merged::classify(source) {
+        return Some(("xlatMtlMain".into(), Stage::MergedSdfVertex(variant)));
+    }
+    if let Some(fragment) = sdf_merged::classify_fragment(source) {
+        return Some(("xlatMtlMain".into(), Stage::MergedSdfFragment(fragment)));
+    }
+    if canvas_merged::classify(source) {
+        return Some(("xlatMtlMain".into(), Stage::MergedCanvasVertex));
+    }
+    if let Some(fragment) = canvas_merged::classify_fragment(source) {
+        return Some(("xlatMtlMain".into(), Stage::MergedCanvasFragment(fragment)));
     }
     if let Some(ui) = super::ui_shader::classify(source) {
         let stage = match ui {
