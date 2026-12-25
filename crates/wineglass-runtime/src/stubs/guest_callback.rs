@@ -14,6 +14,8 @@ pub struct GuestCallbackReturn {
 pub enum GuestCallbackResult {
     /// Complete the original native call, returning x0.
     Return(u64),
+    /// Complete the original native call, returning the ABI pair x0, x1.
+    Return2(u64, u64),
     /// Run another callback in the same bounded native invocation.
     Call(GuestCallback),
     /// Stop the guest operation and unwind its callback frames.
@@ -30,6 +32,7 @@ pub struct GuestCallback {
     pub(crate) addr: u64,
     pub(crate) args: [u64; 8],
     pub(crate) fp_args: [u64; 8],
+    pub(crate) swift_context: Option<u64>,
     pub(crate) resume: Arc<Resume>,
     pub(crate) scratch: Vec<u64>,
 }
@@ -43,9 +46,17 @@ impl GuestCallback {
             addr,
             args,
             fp_args: [0; 8],
+            swift_context: None,
             resume: Arc::new(resume),
             scratch: Vec::new(),
         }
+    }
+
+    /// Swift arm64 context/self argument is in x20, not the C argument registers.
+    /// The callback frame restores the caller's full register file on return.
+    pub fn with_swift_context(mut self, arg: u64) -> Self {
+        self.swift_context = Some(arg);
+        self
     }
 
     pub fn with_fp_args(mut self, args: [u64; 8]) -> Self {
@@ -76,6 +87,7 @@ impl PartialEq for GuestCallback {
         self.addr == other.addr
             && self.args == other.args
             && self.fp_args == other.fp_args
+            && self.swift_context == other.swift_context
             && self.scratch == other.scratch
             && Arc::ptr_eq(&self.resume, &other.resume)
     }

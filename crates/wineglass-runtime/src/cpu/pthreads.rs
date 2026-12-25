@@ -4,11 +4,12 @@
 mod guest_wait;
 mod mach_semaphore;
 mod sleep;
+mod unfair_lock;
 #[cfg(test)]
 mod worker_slice_tests;
 
 use super::{CpuState, ExecError, Machine, EXIT_SENTINEL};
-use crate::stubs::{pthread_attrs, StubOutcome};
+use crate::stubs::{pthread_attrs, GuestAsyncJob, StubOutcome};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const MAIN: u64 = 1;
@@ -36,7 +37,10 @@ struct Lock {
 #[derive(Clone, Copy)]
 enum Wait {
     Mutex(u64),
+    ObjcMonitor(u64),
+    UnfairLock(u64),
     Semaphore(u32),
+    TimedSemaphore { name:u32, deadline:u64 },
     Sleep(std::time::Instant),
     Stub,
     Condition {
@@ -47,6 +51,10 @@ enum Wait {
         thread: u64,
         completion: JoinCompletion,
     },
+}
+
+impl Wait {
+    fn semaphore_name(self)->Option<u32>{ match self {Wait::Semaphore(name)|Wait::TimedSemaphore{name,..}=>Some(name),_=>None} }
 }
 
 #[derive(Clone, Copy)]
@@ -154,12 +162,19 @@ pub(super) struct Threads {
     next_id: u64,
     addressable: bool,
     workers: BTreeMap<u64, Worker>,
+    dispatch_workers: BTreeMap<u64, GuestAsyncJob>,
     ready: VecDeque<u64>,
     stub_waits: BTreeMap<u64, guest_wait::ActiveWait>,
     priority_burst: u8,
     blocked: wait_queue::WaitQueue,
     semaphores: mach_semaphore::Semaphores,
     locks: BTreeMap<u64, Lock>,
+    objc_monitors: BTreeMap<u64, Lock>,
+    unfair_locks: unfair_lock::UnfairLocks,
+    // Guest-only send-right names below the semaphore namespace (0x1000+).
+    thread_ports: BTreeMap<u32, (Option<u64>, u32)>,
+    worker_yield_requested: bool,
+    legacy_sched_yield: bool,
     destroyed_locks: BTreeSet<u64>,
     conditions: BTreeSet<u64>,
     names: BTreeMap<u64, String>,
@@ -179,12 +194,18 @@ impl Default for Threads {
             next_id: MAIN + 1,
             addressable: false,
             workers: BTreeMap::new(),
+            dispatch_workers: BTreeMap::new(),
             ready: VecDeque::new(),
             stub_waits: BTreeMap::new(),
             priority_burst: 0,
             blocked: wait_queue::WaitQueue::default(),
             semaphores: mach_semaphore::Semaphores::default(),
             locks: BTreeMap::new(),
+            objc_monitors: BTreeMap::new(),
+            unfair_locks: unfair_lock::UnfairLocks::default(),
+            thread_ports: BTreeMap::new(),
+            worker_yield_requested: false,
+            legacy_sched_yield: std::env::var_os("WINEGLASS_LEGACY_SCHED_YIELD").as_deref() == Some(std::ffi::OsStr::new("1")),
             destroyed_locks: BTreeSet::new(),
             conditions: BTreeSet::new(),
             names: BTreeMap::new(),
@@ -317,6 +338,71 @@ impl Threads {
         0
     }
 
+    fn mach_thread_self(&mut self) -> u64 {
+        if let Some((&name, (_, refs))) = self.thread_ports.iter_mut().find(|(_, (id, _))| *id == Some(self.active)) {
+            let Some(next) = refs.checked_add(1) else { return 0; };
+            *refs = next;
+            return u64::from(name);
+        }
+        let Some(name) = (0x200..0x1000).find(|name| !self.thread_ports.contains_key(name)) else { return 0; };
+        self.thread_ports.insert(name, (Some(self.active), 1));
+        u64::from(name)
+    }
+
+    fn retire_thread_identity(&mut self, id: u64) {
+        // Outstanding send rights become dead names; a recycled pthread address
+        // must never inherit an earlier thread's rights or monitor ownership.
+        for (owner, _) in self.thread_ports.values_mut() {
+            if *owner == Some(id) { *owner = None; }
+        }
+        for lock in self.objc_monitors.values_mut() {
+            if lock.owner == id { lock.owner = u64::MAX; }
+        }
+        self.unfair_locks.retire_owner(id);
+    }
+
+    fn mach_port_deallocate(&mut self, task: u64, name: u64) -> u64 {
+        if task != u64::from(crate::stubs::MACH_TASK_SELF_PORT) { return 4; } // KERN_INVALID_ARGUMENT
+        let Ok(name) = u32::try_from(name) else { return 15; };
+        // Only send rights acquired with mach_thread_self are modeled here.
+        let Some((_, refs)) = self.thread_ports.get_mut(&name) else { return 15; }; // KERN_INVALID_NAME
+        *refs -= 1;
+        if *refs == 0 { self.thread_ports.remove(&name); }
+        0
+    }
+
+    fn objc_sync_enter(&mut self, object: u64) -> Result<u64, ExecError> {
+        if object == 0 { return Ok(0); } // @synchronized(nil) is a no-op.
+        let lock = self.objc_monitors.entry(object).or_default();
+        if lock.owner == 0 {
+            lock.owner = self.active;
+            lock.depth = 1;
+        } else if lock.owner == self.active {
+            lock.depth = lock.depth.checked_add(1).ok_or(ExecError::Pthread("Objective-C monitor recursion overflow"))?;
+        } else {
+            self.park(Wait::ObjcMonitor(object));
+        }
+        Ok(0)
+    }
+
+    fn objc_sync_exit(&mut self, object: u64) -> u64 {
+        if object == 0 { return 0; }
+        let Some(lock) = self.objc_monitors.get_mut(&object) else { return u64::MAX; };
+        if lock.owner != self.active { return u64::MAX; } // OBJC_SYNC_NOT_OWNING_THREAD_ERROR
+        lock.depth -= 1;
+        if lock.depth == 0 {
+            if let Some(index) = self.blocked.iter().position(|&(_, wait)| matches!(wait, Wait::ObjcMonitor(addr) if addr == object)) {
+                let (id, _) = self.blocked.remove(index).unwrap();
+                lock.owner = id;
+                lock.depth = 1;
+                self.resume(id, None);
+            } else {
+                self.objc_monitors.remove(&object);
+            }
+        }
+        0
+    }
+
     fn signal(&mut self, condition: u64, broadcast: bool) {
         while let Some(index) = self.blocked.iter().position(|&(_, wait)| {
             matches!(wait, Wait::Condition { condition: address, .. } if address == condition)
@@ -398,8 +484,30 @@ impl Machine {
         };
         let active = self.threads.active;
         let status = match op {
+            "sched_yield" => {
+                if !self.threads.legacy_sched_yield {
+                    if active == MAIN {
+                        self.next_thread_slice = self.steps;
+                    } else {
+                        self.threads.worker_yield_requested = true;
+                    }
+                }
+                0
+            }
+            "mach_thread_self" => self.threads.mach_thread_self(),
+            "mach_port_deallocate" => self.threads.mach_port_deallocate(a, b),
+            "objc_sync_enter" => self.threads.objc_sync_enter(a)?,
+            "objc_sync_exit" => self.threads.objc_sync_exit(a),
+            "os_unfair_lock_lock" | "os_unfair_lock_trylock" | "os_unfair_lock_unlock"
+                | "wineglass_nslock_lock" | "wineglass_nslock_trylock" | "wineglass_nslock_unlock" => self.unfair_lock_call(op, a)?,
             "dispatch_retain" | "dispatch_release" => {
                 self.dispatch_object_ref(a, op == "dispatch_retain")?
+            }
+            "$sSo21OS_dispatch_semaphoreC8DispatchE4waityyF" => {
+                self.swift_dispatch_semaphore_call(true, self.cpu.x[20])?
+            }
+            "$sSo21OS_dispatch_semaphoreC8DispatchE6signalSiyF" => {
+                self.swift_dispatch_semaphore_call(false, self.cpu.x[20])?
             }
             "dispatch_semaphore_create"
             | "dispatch_semaphore_wait"
@@ -992,7 +1100,59 @@ impl Machine {
         Ok(true)
     }
 
+    /// Start a bounded number of due serial queue jobs as real detached guest
+    /// pthread contexts. Their entries are ordinary ARM64 callbacks; submitters
+    /// never execute asynchronous work inline on their own CPU context.
+    fn service_dispatch_workers(&mut self) -> Result<(), ExecError> {
+        let mailbox = self.stubs.guest_async_mailbox();
+        for _ in 0..(MAX_THREADS-self.threads.workers.len().min(MAX_THREADS)).min(8) {
+            let job = mailbox.lock().unwrap().take_ready();
+            let Some(job)=job else { break; };
+            if job.scratch.is_some_and(|p| p!=job.argument || !self.memory.is_scratch_base(p)) {
+                self.fail_dispatch_job(job);
+                return Err(ExecError::Pthread("invalid owned guest dispatch scratch"));
+            }
+            // Reuse the normal pthread stack, CPU setup, TLS, wait and cleanup
+            // mechanisms rather than creating a second scheduler.
+            let Some(out)=self.memory.allocate_scratch(8) else {
+                self.fail_dispatch_job(job);
+                return Err(ExecError::Pthread("guest dispatch worker allocation failed"));
+            };
+            let status=self.pthread_create(out,0,job.entry,job.argument);
+            let id=self.memory.read_u64(out).unwrap_or(0);
+            self.memory.release_scratch(out);
+            if status!=0 || id==0 {
+                self.fail_dispatch_job(job);
+                return Err(ExecError::Pthread("guest dispatch worker creation failed"));
+            }
+            let worker=self.threads.workers.get_mut(&id).unwrap();
+            worker.detached=true;
+            if let Some(priority)=mailbox.lock().unwrap().concurrent_priority(job.queue) {
+                // Cooperative relative QoS preference, no OS realtime priority.
+                worker.schedule.priority=priority;
+            }
+            self.threads.dispatch_workers.insert(id,job);
+        }
+        Ok(())
+    }
+
+    fn fail_dispatch_job(&mut self, job:GuestAsyncJob) {
+        let others=self.stubs.guest_async_mailbox().lock().unwrap().abort_queue(job.queue);
+        for work in std::iter::once(job).chain(others) {
+            if let Some(ptr)=work.scratch { self.memory.release_scratch(ptr); }
+        }
+    }
+
+    fn complete_dispatch_worker(&mut self,id:u64,faulted:bool) {
+        let Some(job)=self.threads.dispatch_workers.remove(&id)else{return;};
+        if faulted { self.fail_dispatch_job(job); return; }
+        if let Some(ptr)=job.scratch { self.memory.release_scratch(ptr); }
+        self.stubs.guest_async_mailbox().lock().unwrap().complete(job.queue);
+    }
+
     fn pthread_finish_worker(&mut self, id: u64, value: u64) -> Result<(), ExecError> {
+        self.complete_dispatch_worker(id,false);
+        self.threads.retire_thread_identity(id);
         self.threads.stub_waits.remove(&id);
         self.discard_macho_tlv(id);
         self.threads.cancellation_disabled.remove(&id);
@@ -1032,6 +1192,8 @@ impl Machine {
         // A fault has no successful exit value. No guest destructors run
         // on the bad context, and non-robust mutex ownership isn't faked.
         while let Some(worker) = self.threads.workers.remove(&id) {
+            self.complete_dispatch_worker(id,true);
+            self.threads.retire_thread_identity(id);
             self.threads.ready.retain(|&other| other != id);
             self.threads.blocked.discard_thread(id);
             self.threads.stub_waits.remove(&id);
@@ -1096,7 +1258,10 @@ impl Machine {
                         .find(|&&(thread, _)| thread == id)
                         .map_or("idle", |&(_, wait)| match wait {
                             Wait::Mutex(_) => "mutex",
+                            Wait::ObjcMonitor(_) => "objc-monitor",
+                            Wait::UnfairLock(_) => "unfair-lock",
                             Wait::Semaphore(_) => "semaphore",
+                            Wait::TimedSemaphore {..} => "timed-semaphore",
                             Wait::Sleep(_) => "sleep",
                             Wait::Stub => "stub",
                             Wait::Condition { .. } => "condition",
@@ -1141,7 +1306,12 @@ impl Machine {
         }
         self.service_guest_stub_waiters()?;
         self.service_thread_sleepers();
-        if let Some(id) = self.threads.next_ready() {
+        self.service_dispatch_workers()?;
+        let mut next_worker = self.threads.next_ready();
+        let mut left = SLICE;
+        let mut yield_switches = 0;
+        let main_was_waiting = self.threads.main_waiting();
+        while let Some(id) = next_worker.take() {
             let mut main = self
                 .threads
                 .workers
@@ -1158,8 +1328,10 @@ impl Machine {
             // wait-queue mutation; unrelated parked threads are common.
             let mut observed = self.threads.blocked.generation.wrapping_sub(1);
             let batch = self.fast_instruction_slice && self.fast_worker_slice;
-            let mut left = SLICE;
             while left != 0 {
+                if self.threads.worker_yield_requested {
+                    break;
+                }
                 // One original scheduler slot, even for an import or TLS destructor
                 // which retires zero ARM instructions. No quantum or park/wake change.
                 left -= 1;
@@ -1211,6 +1383,7 @@ impl Machine {
             if result.is_err() {
                 self.unwind_active_guest_callbacks();
             }
+            let yielded = std::mem::take(&mut self.threads.worker_yield_requested);
             self.threads.active = MAIN;
             std::mem::swap(&mut self.cpu, &mut main);
             self.memory.reservation = None;
@@ -1244,8 +1417,25 @@ impl Machine {
             if let Some(status) = self.threads.main_status.take() {
                 self.cpu.x[0] = status;
             }
+            // A yield returns the worker's context to the ready queue but not
+            // the rest of its budget to the main thread if a peer is runnable.
+            // In that case run the oldest peer for at most the remaining slots.
+            // A blocked/finished worker retains the previous pump behavior.
+            // Cap switches as well as instruction slots to bound host overhead.
+            if yielded && left != 0 && yield_switches < 32
+                && !(main_was_waiting && !self.threads.main_waiting())
+                && self.threads.ready.len() > 1
+            {
+                debug_assert_eq!(self.threads.ready.back(), Some(&id));
+                next_worker = self.threads.ready.pop_front();
+                yield_switches += 1;
+            }
         }
         self.service_guest_stub_waiters()?;
+        // A worker may have finished the first FIFO job or queued a peer
+        // while main waits. Prepare subsequent ready jobs before deadlock and
+        // idle-readiness checks; execution still occurs on the next pump.
+        self.service_dispatch_workers()?;
         if self.threads.main_waiting()
             && self.threads.ready.is_empty()
             && self.threads.next_sleep_deadline().is_none()
@@ -1262,6 +1452,109 @@ impl Machine {
 mod tests {
     use super::*;
     use crate::{cpu::CpuState, memory::GuestMemory, stubs::StubRegistry};
+
+    #[test]
+    fn serial_dispatch_jobs_run_in_guest_workers_fifo_and_release_owned_scratch() {
+        let mut memory=GuestMemory::new();memory.map_region(0x1000,0x1000);
+        // x0 points to an owned argument [value,marker]. Update marker =
+        // marker*2 + value. If FIFO is violated, 1 then 2 yields a different
+        // result than 2 then 1. Callback uses a separate guest worker stack.
+        // ldp x1,x2,[x0]; ldr x3,[x2]; lsl x3,x3,#1; add x3,x3,x1; str x3,[x2]; ret.
+        for (i,w) in [0xa9400801,0xf9400043,0xd37ff863,0x8b010063,0xf9000043,0xd65f03c0].into_iter().enumerate(){memory.write_u32(0x1000+4*i as u64,w).unwrap();}
+        let a=memory.allocate_scratch(16).unwrap();let b=memory.allocate_scratch(16).unwrap();
+        for (ptr,value) in [(a,1),(b,2)]{memory.write_u64(ptr,value).unwrap();memory.write_u64(ptr+8,0x1100).unwrap();}
+        let mut m=Machine::new(CpuState::new(0x1080,0x1900),memory,StubRegistry::new(),vec![]);
+        let mailbox=m.stubs.guest_async_mailbox();for ptr in [a,b]{mailbox.lock().unwrap().submit(GuestAsyncJob{queue:7,entry:0x1000,argument:ptr,scratch:Some(ptr)}).unwrap();}
+        assert_eq!(m.memory.read_u64(0x1100).unwrap(),0);m.pump_pthreads().unwrap();
+        assert_eq!(m.memory.read_u64(0x1100).unwrap(),1);assert!(!m.memory.is_mapped(a,1));assert!(m.memory.is_mapped(b,1));
+        m.pump_pthreads().unwrap();assert_eq!(m.memory.read_u64(0x1100).unwrap(),4);assert!(!m.memory.is_mapped(b,1));
+        assert_eq!(m.cpu.pc,0x1080);assert_eq!(m.threads.active,MAIN);assert!(m.threads.dispatch_workers.is_empty());assert!(mailbox.lock().unwrap().begin_sync(7));
+        mailbox.lock().unwrap().end_sync(7);
+    }
+    #[test]
+    fn guest_mach_thread_send_rights_are_guest_local_and_counted() {
+        let mut threads = Threads::default();
+        let task = u64::from(crate::stubs::MACH_TASK_SELF_PORT);
+        let main = threads.mach_thread_self();
+        assert_eq!(threads.mach_thread_self(), main);
+        threads.active = 2;
+        let worker = threads.mach_thread_self();
+        assert_ne!(worker, main);
+        assert_eq!(threads.mach_port_deallocate(0, worker), 4);
+        assert_eq!(threads.mach_port_deallocate(task, main), 0);
+        assert_eq!(threads.mach_port_deallocate(task, main), 0);
+        assert_eq!(threads.mach_port_deallocate(task, main), 15);
+        threads.retire_thread_identity(2);
+        assert_ne!(threads.mach_thread_self(), worker);
+        assert_eq!(threads.mach_port_deallocate(task, worker), 0);
+    }
+
+    #[test]
+    fn objc_monitor_is_recursive_and_transfers_to_parked_guest() {
+        let mut threads = Threads::default();
+        let object = 0x1234;
+        assert_eq!(threads.objc_sync_enter(0).unwrap(), 0);
+        assert_eq!(threads.objc_sync_exit(0), 0);
+        threads.active = 2;
+        assert_eq!(threads.objc_sync_enter(object).unwrap(), 0);
+        assert_eq!(threads.objc_sync_enter(object).unwrap(), 0);
+        threads.active = MAIN;
+        assert_eq!(threads.objc_sync_exit(object), u64::MAX);
+        assert_eq!(threads.objc_sync_enter(object).unwrap(), 0);
+        assert!(threads.main_waiting());
+        threads.active = 2;
+        assert_eq!(threads.objc_sync_exit(object), 0);
+        assert!(threads.main_waiting());
+        assert_eq!(threads.objc_sync_exit(object), 0);
+        assert!(!threads.main_waiting());
+        threads.active = MAIN;
+        assert_eq!(threads.objc_sync_exit(object), 0);
+        assert!(!threads.objc_monitors.contains_key(&object));
+    }
+
+    #[test]
+    fn sched_yield_requests_guest_scheduling_boundary() {
+        let mut m = Machine::new(CpuState::new(0x1000, 0), GuestMemory::new(), StubRegistry::with_builtins(), vec![]);
+        m.threads.legacy_sched_yield = false;
+        m.next_thread_slice = 2048;
+        m.pthread_call("sched_yield", [0; 8], 0x1004).unwrap();
+        assert_eq!(m.next_thread_slice, m.steps);
+        assert_eq!(m.cpu.x[0], 0);
+        m.threads.active = 2;
+        m.pthread_call("sched_yield", [0; 8], 0x1004).unwrap();
+        assert!(m.threads.worker_yield_requested);
+    }
+
+    #[test]
+    fn sched_yield_requeues_worker_and_runs_peer_in_same_budget() {
+        let stub = 0x1800;
+        let entry = 0x1000;
+        let marker = 0x1100;
+        for legacy in [false, true] {
+            let mut memory = GuestMemory::new();
+            memory.map_region(0x1000, 0x1000);
+            // Peer increments the shared marker, then returns.
+            for (i, word) in [0xf9400002, 0x91000442, 0xf9000002, 0xd2800000, 0xd65f03c0].into_iter().enumerate() {
+                memory.write_u32(entry + i as u64 * 4, word).unwrap();
+            }
+            let mut m = Machine::new(CpuState::new(entry, 0), memory, StubRegistry::with_builtins(), vec![crate::stubs::ResolvedImport {
+                name: "_sched_yield".into(), library: None, stub_addr: stub, known: true,
+            }]);
+            m.threads.legacy_sched_yield = legacy;
+            m.pthread_call("pthread_create", [0x1120, 0, stub, 0, 0, 0, 0, 0], entry).unwrap();
+            m.pthread_call("pthread_create", [0x1128, 0, entry, marker, 0, 0, 0, 0], entry).unwrap();
+            let yielding = m.memory.read_u64(0x1120).unwrap();
+            m.pump_pthreads().unwrap();
+            if legacy {
+                assert_eq!(m.memory.read_u64(marker).unwrap(), 0);
+                assert!(m.threads.workers[&yielding].result.is_some());
+            } else {
+                assert_eq!(m.memory.read_u64(marker).unwrap(), 1);
+                assert!(m.threads.ready.contains(&yielding));
+                assert!(m.threads.workers[&yielding].result.is_none());
+            }
+        }
+    }
 
     #[test]
     fn fast_main_wait_state_tracks_removal_and_callback_unwind() {

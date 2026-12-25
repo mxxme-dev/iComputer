@@ -276,6 +276,7 @@ fn narrow_branch_stops_at_stub_and_preserves_null_fault_on_both_roles() {
     }
 }
 
+
 #[test]
 fn logical_immediate_table_matches_original_decoder_exhaustively() {
     for n in 0..=1 {

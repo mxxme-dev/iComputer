@@ -30,12 +30,21 @@ impl Threads {
             .iter()
             .filter_map(|&(_, wait)| match wait {
                 Wait::Sleep(deadline) => Some(deadline),
+                Wait::TimedSemaphore { deadline, .. } => {
+                    crate::stubs::dispatch_wait_remaining(deadline)
+                        // A very distant deadline need not fit Instant's entire
+                        // range. Scheduler rechecks the encoded actual deadline.
+                        .and_then(|remaining| {
+                            Instant::now().checked_add(remaining.min(Duration::from_secs(60)))
+                        })
+                }
                 _ => None,
             })
             .min()
     }
 
     fn wake_sleepers(&mut self, now: Instant) {
+        self.expire_timed_semaphore_waiters();
         let mut i = 0;
         while i < self.blocked.len() {
             if matches!(self.blocked[i].1, Wait::Sleep(deadline) if deadline <= now) {

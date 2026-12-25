@@ -145,7 +145,11 @@ impl Machine {
         let caller_pc = frame.caller.pc;
         let result = (frame.request.resume)(returned, &mut self.memory);
         match result {
-            GuestCallbackResult::Return(value) => {
+            GuestCallbackResult::Return(value) | GuestCallbackResult::Return2(value, _) => {
+                let second = match result {
+                    GuestCallbackResult::Return2(_, second) => Some(second),
+                    _ => None,
+                };
                 let frames = self.guest_callbacks.0.get_mut(&thread).unwrap();
                 let frame = frames.pop().unwrap();
                 if frames.is_empty() {
@@ -153,6 +157,9 @@ impl Machine {
                 }
                 self.restore_callback_caller(frame.caller);
                 self.cpu.x[0] = value;
+                if let Some(second) = second {
+                    self.cpu.x[1] = second;
+                }
                 self.cpu.pc = frame.return_pc;
                 for base in frame.scratch {
                     self.memory.release_scratch(base);
@@ -234,6 +241,9 @@ impl Machine {
         self.cpu.pc = request.addr;
         self.cpu.x[30] = CALLBACK_RETURN;
         self.cpu.x[..8].copy_from_slice(&request.args);
+        if let Some(context) = request.swift_context {
+            self.cpu.x[20] = context;
+        }
         self.cpu.fp[..8].copy_from_slice(&request.fp_args);
         self.cpu.fp_hi[..8].fill(0);
         self.memory.reservation = None;
@@ -392,6 +402,47 @@ mod tests {
         assert_eq!(m.cpu.get_q(0), u128::MAX);
         assert_eq!(m.cpu.sp, STACK);
         assert!(!m.memory.is_mapped(m.memory.read_u64(FLAG).unwrap(), 16));
+    }
+
+    #[test]
+    fn stub_callbacks_supply_and_restore_swift_context_x20() {
+        let mut stubs = StubRegistry::with_builtins();
+        stubs.register(
+            "outer",
+            stub_handler(|_, _, _| {
+                StubOutcome::GuestCallback(
+                    GuestCallback::new(ECHO, [0; 8], |ret, _| {
+                        GuestCallbackResult::Return(ret.x[0])
+                    })
+                    .with_swift_context(42),
+                )
+            }),
+        );
+        let mut m = machine(stubs);
+        m.memory.write_u32(ECHO, 0xaa1403e0).unwrap(); // mov x0,x20
+        m.memory.write_u32(ECHO + 4, 0xd65f03c0).unwrap(); // ret
+        m.cpu.x[20] = 1234;
+        assert_eq!(m.run(128).unwrap().exit_code, 42);
+        assert_eq!(m.cpu.x[20], 1234);
+    }
+
+    #[test]
+    fn stub_callbacks_return_a_swift_metadata_response_pair() {
+        let mut stubs = StubRegistry::with_builtins();
+        stubs.register(
+            "outer",
+            stub_handler(|_, _, _| {
+                StubOutcome::GuestCallback(GuestCallback::new(
+                    ECHO,
+                    [17, 0, 0, 0, 0, 0, 0, 0],
+                    |ret, _| GuestCallbackResult::Return2(ret.x[0], 0),
+                ))
+            }),
+        );
+        let mut m = machine(stubs);
+        m.cpu.x[1] = 0xff;
+        assert_eq!(m.run(128).unwrap().exit_code, 17);
+        assert_eq!(m.cpu.x[1], 0);
     }
 
     #[test]

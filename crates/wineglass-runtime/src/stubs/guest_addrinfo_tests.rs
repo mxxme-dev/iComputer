@@ -192,7 +192,10 @@ fn darwin_addrinfo_observer_sees_only_exact_published_named_endpoints() {
 
     let mut exhausted = GuestMemory::new();
     exhausted.map_region(0x1000, 0x1000);
-    exhausted.map_region(0x6000_0000, 0x1000_0000); // Reserve all guest scratch space.
+    // Reserve both bounded runtime scratch windows to exercise actual OOM.
+    use crate::memory::{SCRATCH_HIGH_END, SCRATCH_HIGH_START, SCRATCH_LOW_END, SCRATCH_LOW_START};
+    exhausted.map_region(SCRATCH_LOW_START, SCRATCH_LOW_END - SCRATCH_LOW_START);
+    exhausted.map_region(SCRATCH_HIGH_START, SCRATCH_HIGH_END - SCRATCH_HIGH_START);
     exhausted
         .write_bytes(HOST, b"allocation.example.com\0")
         .unwrap();
@@ -243,4 +246,23 @@ fn darwin_addrinfo_offline_names_and_allocation_pressure_are_bounded() {
         assert!(!memory.is_mapped(head, 48));
     }
     assert_eq!(lookup(&mut registry, &mut memory), StubOutcome::Return(0));
+}
+
+#[test]
+fn darwin_inet_pton_writes_only_valid_numeric_addresses() {
+    let mut m = GuestMemory::new();
+    m.map_region(0x1000, 0x1000);
+    let mut r = StubRegistry::with_builtins();
+    let pton = |r: &mut StubRegistry, m: &mut GuestMemory, af, dst| r.dispatch("_inet_pton", [af, 0x1000, dst, 0, 0, 0, 0, 0], 0, 0, 0, m);
+    m.write_bytes(0x1000, b"192.0.2.9\0").unwrap();
+    assert_eq!(pton(&mut r, &mut m, 2, 0x1100), Some(StubOutcome::Return(1)));
+    assert_eq!(m.read_bytes(0x1100, 4).unwrap(), [192, 0, 2, 9]);
+    m.write_bytes(0x1000, b"192.0.2.999\0").unwrap();
+    assert_eq!(pton(&mut r, &mut m, 2, 0x1100), Some(StubOutcome::Return(0)));
+    assert_eq!(m.read_bytes(0x1100, 4).unwrap(), [192, 0, 2, 9]);
+    m.write_bytes(0x1000, b"2001:db8::9\0").unwrap();
+    assert_eq!(pton(&mut r, &mut m, 30, 0x1100), Some(StubOutcome::Return(1)));
+    assert_eq!(m.read_bytes(0x1100, 16).unwrap(), [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
+    assert_eq!(pton(&mut r, &mut m, 10, 0x1100), Some(StubOutcome::ReturnWithErrno { value: u64::MAX, errno: 47 }));
+    assert_eq!(pton(&mut r, &mut m, 30, 0x3000), Some(StubOutcome::ReturnWithErrno { value: u64::MAX, errno: 14 }));
 }

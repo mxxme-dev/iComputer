@@ -22,6 +22,7 @@ pub(super) struct Sample {
     periodic_reports: usize,
     decoded_begin: Option<[u64; 3]>,
     leaf_begin: Option<[u64; 2]>,
+    inline_bitset_begin: Option<[u64; 2]>,
     last: u64,
     totals: [u64; 2],
     next: [u64; 2],
@@ -126,6 +127,9 @@ impl Machine {
         bins.begin(self.steps);
         bins.decoded_begin = self.decoded_blocks.as_ref().map(|cache| cache.snapshot());
         bins.leaf_begin = self.leaf_mask.as_ref().map(|cache| cache.snapshot());
+        bins.inline_bitset_begin = self
+            .fast_inline_bitset_compare
+            .then_some([self.inline_bitset_calls, self.inline_bitset_steps]);
         bins.periodic
     }
 
@@ -156,6 +160,14 @@ impl Machine {
                 line,
                 " leaf_mask_calls={} leaf_mask_steps={retired} leaf_mask_pct={portion:.1}",
                 end[0].saturating_sub(start[0])
+            );
+        }
+        if let Some(start) = bins.inline_bitset_begin {
+            let calls = self.inline_bitset_calls.saturating_sub(start[0]);
+            let steps = self.inline_bitset_steps.saturating_sub(start[1]);
+            let _ = write!(
+                line,
+                " inline_bitset_calls={calls} inline_bitset_steps={steps}"
             );
         }
         Some(line)

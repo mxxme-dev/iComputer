@@ -1,7 +1,7 @@
 //! Guest-local Mach counting semaphores. The existing cooperative scheduler
 //! owns all waiters; no semaphore operation enters the host kernel.
 
-use super::{Machine, Wait};
+use super::{Machine, Threads, Wait};
 use crate::stubs::MACH_TASK_SELF_PORT;
 use std::collections::BTreeMap;
 
@@ -19,6 +19,7 @@ const FIRST_SEMAPHORE_NAME: u32 = 0x1000;
 // managed wait handles are legitimate. Keep a generous resource bound
 // without artificially failing an otherwise valid zero-count creation.
 const MAX_SEMAPHORES: usize = 65_536;
+const DISPATCH_TIMEOUT: u64 = 1;
 const SEMAPHORE_PRESSURE_THRESHOLD: usize = 4096;
 
 struct DispatchOwners {
@@ -51,6 +52,26 @@ impl Default for Semaphores {
     }
 }
 
+impl Threads {
+    fn expire_timed_semaphore_waiters_with(&mut self, expired: impl Fn(u64) -> bool) {
+        let mut i = 0;
+        while i < self.blocked.len() {
+            if matches!(self.blocked[i].1,Wait::TimedSemaphore{deadline,..} if expired(deadline)) {
+                let (id, _) = self.blocked.remove(i).unwrap();
+                self.resume(id, Some(DISPATCH_TIMEOUT));
+            } else {
+                i += 1;
+            }
+        }
+    }
+    pub(super) fn expire_timed_semaphore_waiters(&mut self) {
+        self.expire_timed_semaphore_waiters_with(|deadline| {
+            crate::stubs::dispatch_wait_remaining(deadline)
+                .is_some_and(|remaining| remaining.is_zero())
+        });
+    }
+}
+
 impl Machine {
     /// Release only explicitly created dispatch objects, never Mach ports.
     /// Keep globally unique guest names even after a table slot is reclaimed.
@@ -59,6 +80,7 @@ impl Machine {
         handle: u64,
         retain: bool,
     ) -> Result<u64, super::ExecError> {
+        self.threads.expire_timed_semaphore_waiters();
         let semaphores = &mut self.threads.semaphores.by_name;
         let found = u32::try_from(handle).ok().and_then(|name| {
             let sem = semaphores.get_mut(&name)?;
@@ -88,7 +110,7 @@ impl Machine {
                     .threads
                     .blocked
                     .iter()
-                    .any(|&(_, wait)| matches!(wait, Wait::Semaphore(port) if port == name))
+                    .any(|&(_, wait)| wait.semaphore_name() == Some(name))
             {
                 return Err(super::ExecError::Pthread(
                     "released dispatch semaphore in use",
@@ -99,7 +121,38 @@ impl Machine {
         Ok(0)
     }
 
+    /// Swift Dispatch overlay methods use swiftself (x20), not x0.  Their
+    /// receiver is the same dispatch-owned handle returned by the C constructor.
+    /// Reject bad identities before the void wait can conceal an invalid handle.
+    pub(super) fn swift_dispatch_semaphore_call(
+        &mut self,
+        wait: bool,
+        handle: u64,
+    ) -> Result<u64, super::ExecError> {
+        let valid = u32::try_from(handle).ok().is_some_and(|name| {
+            self.threads.semaphores.by_name.get(&name).is_some_and(|sem| sem.owners.is_some())
+        });
+        if !valid {
+            return Err(super::ExecError::Pthread("invalid Swift Dispatch semaphore"));
+        }
+        if wait {
+            // wait() has no deadline and no return value. The ordinary scheduler
+            // preserves its parked CPU context and resumes with success.
+            let status = self.dispatch_semaphore_call("dispatch_semaphore_wait", handle, u64::MAX);
+            if status != 0 {
+                return Err(super::ExecError::Pthread("Swift Dispatch semaphore wait failed"));
+            }
+            Ok(0)
+        } else {
+            // signal() returns the libdispatch Int (nonzero if a waiter awakened).
+            Ok(self.dispatch_semaphore_call("dispatch_semaphore_signal", handle, 0))
+        }
+    }
+
     pub(super) fn dispatch_semaphore_call(&mut self, op: &str, handle: u64, timeout: u64) -> u64 {
+        if op != "dispatch_semaphore_create" {
+            self.threads.expire_timed_semaphore_waiters();
+        }
         let sem = &mut self.threads.semaphores;
         if op == "dispatch_semaphore_create" {
             if handle > i32::MAX as u64
@@ -148,11 +201,22 @@ impl Machine {
             return 1;
         };
         if op == "dispatch_semaphore_wait" {
-            // Finite deadlines currently use a nonblocking try-wait.
-            if timeout != u64::MAX && s.value == 0 {
-                return 1;
+            if s.value != 0 || timeout == u64::MAX {
+                return self.mach_semaphore_call("semaphore_wait", handle, 0, 0, 0);
             }
-            return self.mach_semaphore_call("semaphore_wait", handle, 0, 0, 0);
+            if crate::stubs::dispatch_wait_remaining(timeout)
+                .is_none_or(|remaining| remaining.is_zero())
+            {
+                return DISPATCH_TIMEOUT;
+            }
+            self.threads.park(Wait::TimedSemaphore {
+                name,
+                deadline: timeout,
+            });
+            if self.threads.on_main_thread() {
+                self.trace_main_dispatch_semaphore("timed-park", name, super::MAIN);
+            }
+            return KERN_SUCCESS;
         }
         let before = self.threads.blocked.len();
         self.mach_semaphore_call("semaphore_signal", handle, 0, 0, 0);
@@ -184,7 +248,7 @@ impl Machine {
                         }
                     }
                 } else {
-                    let is_waiting = |&(_, wait): &(u64, Wait)| matches!(wait, Wait::Semaphore(port) if port == name);
+                    let is_waiting = |&(_, wait): &(u64, Wait)| wait.semaphore_name() == Some(name);
                     let queue = &mut self.threads.blocked;
                     let index = if semaphore.lifo {
                         queue.iter().rposition(is_waiting)
@@ -306,6 +370,52 @@ mod tests {
     }
 
     #[test]
+    fn swift_dispatch_semaphore_overlay_uses_swiftself_and_real_scheduler() {
+        const WAIT_SWIFT: &str = "_$sSo21OS_dispatch_semaphoreC8DispatchE4waityyF";
+        const SIGNAL_SWIFT: &str = "_$sSo21OS_dispatch_semaphoreC8DispatchE6signalSiyF";
+        let mut mem = GuestMemory::new();
+        mem.map_region(PC, 0x1000);
+        let stubs = StubRegistry::with_builtins();
+        let imports = [(WAIT_SWIFT, WAIT), (SIGNAL_SWIFT, SIGNAL)]
+            .into_iter().map(|(name, stub_addr)| {
+                assert!(stubs.has_handler(name));
+                ResolvedImport { name: name.into(), library: None, stub_addr, known: true }
+            }).collect();
+        let mut m = Machine::new(CpuState::new(PC, 0), mem, stubs, imports);
+        let sem = m.dispatch_semaphore_call("dispatch_semaphore_create", 1, 0);
+        let other = m.dispatch_semaphore_call("dispatch_semaphore_create", 0, 0);
+        m.cpu.x[20] = sem;
+        assert_eq!(call(&mut m, WAIT, [other, 123, 0, 0]), 0);
+        assert!(!m.threads.main_waiting());
+        // Both actual handles are empty: wait consumed only swiftself's permit.
+        assert_eq!(m.dispatch_semaphore_call("dispatch_semaphore_wait", sem, 0), 1);
+        assert_eq!(m.dispatch_semaphore_call("dispatch_semaphore_wait", other, 0), 1);
+        assert_eq!(call(&mut m, SIGNAL, [other, 0, 0, 0]), 0);
+        assert_eq!(call(&mut m, WAIT, [other, 0, 0, 0]), 0);
+        assert!(!m.threads.main_waiting());
+        // Infinite wait parks the active guest thread, regardless of x1/deadline.
+        m.pthread_call(WAIT_SWIFT, [other, 0, 0, 0, 0, 0, 0, 0], PC).unwrap();
+        assert!(m.threads.main_waiting());
+        m.threads.expire_timed_semaphore_waiters_with(|_| true);
+        assert!(m.threads.main_waiting());
+        m.threads.active = 2;
+        m.pthread_call(SIGNAL_SWIFT, [other, 0, 0, 0, 0, 0, 0, 0], PC).unwrap();
+        assert_eq!(m.cpu.x[0], 1); // Int: one actual waiter woken
+        assert!(!m.threads.main_waiting());
+        assert_eq!(m.threads.main_status.take(), Some(0));
+        assert_eq!(m.dispatch_semaphore_call("dispatch_semaphore_wait", sem, 0), 1);
+        assert_eq!(m.dispatch_semaphore_call("dispatch_semaphore_wait", other, 0), 1);
+        // Invalid swiftself cannot silently acquire or signal a valid x0 handle.
+        m.threads.active = super::super::MAIN;
+        m.cpu.x[20] = 0;
+        for op in [WAIT_SWIFT, SIGNAL_SWIFT] {
+            assert!(matches!(m.pthread_call(op, [sem, 0, 0, 0, 0, 0, 0, 0], PC),
+                Err(ExecError::Pthread("invalid Swift Dispatch semaphore"))));
+        }
+        assert!(!m.threads.main_waiting());
+    }
+
+    #[test]
     fn dispatch_semaphore_consumes_one_signal() {
         let mut m = machine();
         let sem = m.dispatch_semaphore_call("dispatch_semaphore_create", 0, 0);
@@ -326,6 +436,123 @@ mod tests {
             m.dispatch_semaphore_call("dispatch_semaphore_wait", sem, 0),
             0
         );
+    }
+
+    #[test]
+    fn dispatch_timed_wait_signal_and_expiry_preserve_permit_count() {
+        let mut m = machine();
+        let sem = m.dispatch_semaphore_call("dispatch_semaphore_create", 0, 0);
+        let far = wineglass_host::monotonic_nanos() + 60_000_000_000;
+        // Main waits with a finite future deadline. Signal from a worker,
+        // direct handoff to waiter (not an extra permit).
+        assert_eq!(
+            m.dispatch_semaphore_call("dispatch_semaphore_wait", sem, far),
+            0
+        );
+        assert!(m.threads.main_waiting());
+        assert!(m.threads.next_sleep_deadline().is_some());
+        m.threads.active = 2;
+        assert_eq!(
+            m.dispatch_semaphore_call("dispatch_semaphore_signal", sem, 0),
+            1
+        );
+        assert!(!m.threads.main_waiting());
+        assert_eq!(m.threads.main_status.take(), Some(0));
+        m.threads.active = super::super::MAIN;
+        assert_eq!(
+            m.dispatch_semaphore_call("dispatch_semaphore_wait", sem, 0),
+            1
+        );
+        // Expire at a deterministic synthetic deadline, no real-time sleep.
+        assert_eq!(
+            m.dispatch_semaphore_call("dispatch_semaphore_wait", sem, far),
+            0
+        );
+        m.threads
+            .expire_timed_semaphore_waiters_with(|deadline| deadline == far);
+        assert!(!m.threads.main_waiting());
+        assert_eq!(m.threads.main_status.take(), Some(1));
+        // Signal after timeout supplies exactly one permit for a later waiter.
+        assert_eq!(
+            m.dispatch_semaphore_call("dispatch_semaphore_signal", sem, 0),
+            0
+        );
+        assert_eq!(
+            m.dispatch_semaphore_call("dispatch_semaphore_wait", sem, 1),
+            0
+        );
+        assert_eq!(
+            m.dispatch_semaphore_call("dispatch_semaphore_wait", sem, 1),
+            1
+        );
+        // Forever still uses ordinary semaphore wait, never taken by expiry.
+        assert_eq!(
+            m.dispatch_semaphore_call("dispatch_semaphore_wait", sem, u64::MAX),
+            0
+        );
+        m.threads.expire_timed_semaphore_waiters_with(|_| true);
+        assert!(m.threads.main_waiting());
+    }
+
+    #[test]
+    fn timed_dispatch_workers_resume_fifo_and_timeout_with_actual_return_register() {
+        let mut mem = GuestMemory::new();
+        mem.map_region(PC, 0x1000);
+        let code = 0x1100;
+        let wait = 0x1830;
+        for (i, w) in [
+            0xaa0003f3,
+            0xaa1e03f4,
+            0xf9400260,
+            0xf9400661,
+            branch(code + 16, wait, true),
+            0xf9000a60,
+            0xaa1403fe,
+            0xd65f03c0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            mem.write_u32(code + 4 * i as u64, w).unwrap();
+        }
+        let mut m = Machine::new(
+            CpuState::new(PC, 0),
+            mem,
+            StubRegistry::with_builtins(),
+            vec![ResolvedImport {
+                name: "_dispatch_semaphore_wait".into(),
+                library: None,
+                stub_addr: wait,
+                known: true,
+            }],
+        );
+        let sem = m.dispatch_semaphore_call("dispatch_semaphore_create", 0, 0);
+        let deadline = wineglass_host::monotonic_nanos() + 60_000_000_000;
+        for block in [0x1400, 0x1440] {
+            m.memory.write_u64(block, sem).unwrap();
+            m.memory.write_u64(block + 8, deadline).unwrap();
+            m.memory.write_u64(block + 16, u64::MAX).unwrap();
+            start_worker(&mut m, code, block, block + 24);
+            m.pump_pthreads().unwrap();
+            assert_eq!(m.memory.read_u64(block + 16).unwrap(), u64::MAX);
+        }
+        assert_eq!(m.threads.blocked.len(), 2);
+        assert_eq!(
+            m.dispatch_semaphore_call("dispatch_semaphore_signal", sem, 0),
+            1
+        );
+        m.pump_pthreads().unwrap();
+        assert_eq!(m.memory.read_u64(0x1410).unwrap(), 0);
+        assert_eq!(m.memory.read_u64(0x1450).unwrap(), u64::MAX);
+        m.threads
+            .expire_timed_semaphore_waiters_with(|when| when == deadline);
+        m.pump_pthreads().unwrap();
+        assert_eq!(m.memory.read_u64(0x1450).unwrap(), 1);
+        assert_eq!(
+            m.dispatch_semaphore_call("dispatch_semaphore_wait", sem, 0),
+            1
+        );
+        assert!(m.threads.blocked.is_empty());
     }
 
     #[test]

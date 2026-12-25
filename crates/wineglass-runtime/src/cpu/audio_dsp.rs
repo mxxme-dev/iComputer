@@ -149,6 +149,142 @@ pub(super) fn try_stereo_loop(cpu: &mut CpuState, memory: &mut GuestMemory, max_
     iterations * WORDS as u32
 }
 
+// Four interleaved stereo pairs with a full 2x2 gain matrix, including
+// the intermediate stores and separate scalar rounding of every FMUL/FADD.
+const MATRIX_WORDS: usize = 72;
+const MATRIX_BYTES: usize = MATRIX_WORDS * 4;
+pub(super) const MATRIX_FIRST_WORD: u32 = ldr_s(4, 19, 0);
+const fn matrix_words() -> [u32; MATRIX_WORDS] {
+    let mut w = [0; MATRIX_WORDS];
+    let mut p = 0;
+    while p < 4 {
+        let o = (p * 8) as u32;
+        let i = p * 17;
+        w[i] = ldr_s(4, 19, o);
+        w[i + 1] = fmul_s(4, 0, 4);
+        w[i + 2] = ldp_s(5, 6, 20, o);
+        w[i + 3] = fadd_s(4, 5, 4);
+        w[i + 4] = str_s(4, 20, o);
+        w[i + 5] = ldr_s(5, 19, o + 4);
+        w[i + 6] = fmul_s(5, 3, 5);
+        w[i + 7] = fadd_s(4, 4, 5);
+        w[i + 8] = str_s(4, 20, o);
+        w[i + 9] = ldr_s(4, 19, o);
+        w[i + 10] = fmul_s(4, 1, 4);
+        w[i + 11] = fadd_s(4, 6, 4);
+        w[i + 12] = str_s(4, 20, o + 4);
+        w[i + 13] = ldr_s(5, 19, o + 4);
+        w[i + 14] = fmul_s(5, 2, 5);
+        w[i + 15] = fadd_s(4, 4, 5);
+        w[i + 16] = str_s(4, 20, o + 4);
+        p += 1;
+    }
+    w[68] = 0x9100_8273;
+    w[69] = 0x9100_8294;
+    w[70] = 0x7100_0508;
+    w[71] = bne_back(71);
+    w
+}
+const MATRIX_EXPECTED: [u8; MATRIX_BYTES] = words_bytes(matrix_words());
+
+fn try_matrix_loop(cpu: &mut CpuState, memory: &mut GuestMemory, max_count: u32) -> u32 {
+    if max_count < MATRIX_WORDS as u32 || cpu.fp_control_register() != 0 {
+        return 0;
+    }
+    let pc = cpu.pc;
+    let Some(end_pc) = pc.checked_add(MATRIX_BYTES as u64) else {
+        return 0;
+    };
+    if memory.page_slice(pc, MATRIX_BYTES) != Some(MATRIX_EXPECTED.as_slice()) {
+        return 0;
+    }
+    let count = cpu.x[8] as u32;
+    if count == 0 {
+        return 0;
+    }
+    let g = [0, 1, 2, 3].map(|i| f32::from_bits(cpu.fp[i] as u32));
+    if !g.iter().all(|v| v.is_finite()) {
+        return 0;
+    }
+    let mut iterations = 0;
+    for _ in 0..(max_count / MATRIX_WORDS as u32).min(count) {
+        let (src, dst) = (cpu.x[19], cpu.x[20]);
+        let (Some(src_end), Some(dst_end)) = (src.checked_add(32), dst.checked_add(32)) else {
+            break;
+        };
+        // Inputs are reread after intermediate output stores in the original.
+        // Reject overlap and writes into the candidate code rather than batch
+        // operations with a different memory ordering.
+        if src < dst_end && dst < src_end || dst < end_pc && pc < dst_end {
+            break;
+        }
+        let (Ok(input), Ok(old)) = (memory.read_array::<32>(src), memory.read_array::<32>(dst))
+        else {
+            break;
+        };
+        let mut output = [0; 32];
+        let mut s5 = 0.0f32;
+        let mut s6 = 0.0f32;
+        let mut valid = true;
+        for i in 0..4 {
+            let at = i * 8;
+            let word = |bytes: &[u8; 32], j: usize| {
+                f32::from_le_bytes(bytes[j..j + 4].try_into().unwrap())
+            };
+            let (left, right) = (word(&input, at), word(&input, at + 4));
+            let (old_l, old_r) = (word(&old, at), word(&old, at + 4));
+            if ![left, right, old_l, old_r].iter().all(|v| v.is_finite()) {
+                valid = false;
+                break;
+            }
+            // Mirror scalar execute_fp's f64 intermediate and f32 rounding
+            // after every operation. No fused multiply/add or reassociation.
+            let mul = |a: f32, b: f32| (f64::from(a) * f64::from(b)) as f32;
+            let add = |a: f32, b: f32| (f64::from(a) + f64::from(b)) as f32;
+            let p0 = mul(g[0], left);
+            let p3 = mul(g[3], right);
+            let t0 = add(old_l, p0);
+            let out_l = add(t0, p3);
+            let p1 = mul(g[1], left);
+            let p2 = mul(g[2], right);
+            let t1 = add(old_r, p1);
+            let out_r = add(t1, p2);
+            if ![p0, p3, t0, out_l, p1, p2, t1, out_r]
+                .iter()
+                .all(|v| v.is_finite())
+            {
+                valid = false;
+                break;
+            }
+            output[at..at + 4].copy_from_slice(&out_l.to_le_bytes());
+            output[at + 4..at + 8].copy_from_slice(&out_r.to_le_bytes());
+            s5 = p2;
+            s6 = old_r;
+        }
+        if !valid {
+            break;
+        }
+        // All reads and arithmetic preflighted; normal write path preserves
+        // exclusive monitor and code-cache invalidation. In a whole admitted
+        // iteration no guest observer or scheduling boundary can intervene.
+        if memory.write_bytes(dst, &output).is_err() {
+            break;
+        }
+        cpu.x[19] = src_end;
+        cpu.x[20] = dst_end;
+        cpu.fp[4] = u32::from_le_bytes(output[28..32].try_into().unwrap()) as u64;
+        cpu.fp[5] = s5.to_bits() as u64;
+        cpu.fp[6] = s6.to_bits() as u64;
+        let before = cpu.x[8] as u32;
+        let after = before.wrapping_sub(1);
+        cpu.x[8] = u64::from(after);
+        cpu.set_flags_sub(u64::from(before), 1, u64::from(after), 32);
+        cpu.pc = if after == 0 { end_pc } else { pc };
+        iterations += 1;
+    }
+    iterations * MATRIX_WORDS as u32
+}
+
 const PCM_WORDS: usize = 36;
 const PCM_BYTES: usize = PCM_WORDS * 4;
 const TAIL_WORDS: usize = 12;
@@ -250,6 +386,7 @@ const TAIL_EXPECTED: [u8; TAIL_BYTES] = words_bytes(pcm_tail_words());
 pub(super) fn span(first: u32) -> Option<usize> {
     match first {
         FIRST_WORD => Some(BYTES),
+        MATRIX_FIRST_WORD => Some(MATRIX_BYTES),
         PCM_FIRST_WORD => Some(PCM_BYTES),
         RMS_FIRST_WORD => Some(RMS_WORDS.len() * 4),
         PEAK_FIRST_WORD => Some(PEAK_WORDS.len() * 4),
@@ -265,6 +402,7 @@ pub(super) fn try_loop(
 ) -> u32 {
     match first {
         FIRST_WORD => try_stereo_loop(cpu, memory, budget),
+        MATRIX_FIRST_WORD => try_matrix_loop(cpu, memory, budget),
         PCM_FIRST_WORD => try_pcm_loop(cpu, memory, budget),
         RMS_FIRST_WORD => try_envelope_loop(cpu, memory, budget, true),
         PEAK_FIRST_WORD => try_envelope_loop(cpu, memory, budget, false),
@@ -784,6 +922,93 @@ mod tests {
         for at in [SRC, DST] {
             assert_eq!(a.memory.read_bytes(at, 128), b.memory.read_bytes(at, 128));
         }
+    }
+
+    fn matrix_fixture(count: u32, fast: bool) -> Machine {
+        let mut m = fixture(count, fast);
+        m.memory.write_bytes(PC, &MATRIX_EXPECTED).unwrap();
+        m.memory
+            .write_u32(PC + MATRIX_BYTES as u64, 0xd65f_03c0)
+            .unwrap();
+        m.cpu.fp[1] = 0x1111_2222_0000_0000 | 0.375f32.to_bits() as u64;
+        m.cpu.fp[3] = 0x3333_4444_0000_0000 | (-0.25f32).to_bits() as u64;
+        m.cpu.fp_hi[4] = 0xabcd_1234_5678_0234;
+        m.cpu.fp_hi[5] = 0x1111_2222_3333_4444;
+        m.cpu.fp_hi[6] = 0x1234_5678_9abc_def0;
+        m
+    }
+
+    #[test]
+    fn stereo_matrix_fusion_matches_scalar_for_partial_budgets_and_registers() {
+        for count in [1, 2, 4, 8] {
+            for budget in [1, 71, 72, 73, 143, 144, 145, 288] {
+                let (mut a, mut b) = (matrix_fixture(count, false), matrix_fixture(count, true));
+                a.memory.reservation = Some((DST + 16, 8));
+                b.memory.reservation = a.memory.reservation;
+                assert_eq!(
+                    a.try_unobserved_core::<true>(budget),
+                    b.try_unobserved_core::<true>(budget)
+                );
+                eq_state(&a, &b);
+                assert_eq!(a.memory.read_bytes(DST, 256), b.memory.read_bytes(DST, 256));
+            }
+        }
+        let mut m = matrix_fixture(4, true);
+        assert_eq!(try_matrix_loop(&mut m.cpu, &mut m.memory, 143), 72);
+        assert_eq!((m.cpu.x[8], m.cpu.pc), (3, PC));
+        assert_eq!(try_matrix_loop(&mut m.cpu, &mut m.memory, 216), 216);
+        assert_eq!((m.cpu.x[8], m.cpu.pc), (0, PC + MATRIX_BYTES as u64));
+    }
+
+    #[test]
+    fn stereo_matrix_guard_refuses_alias_fault_nonfinite_and_nonmatching_code() {
+        for variant in 0..9 {
+            let mut m = matrix_fixture(2, true);
+            match variant {
+                0 => m.cpu.x[20] = SRC + 4,
+                1 => m.cpu.x[20] = PC + 8,
+                2 => m.cpu.x[19] = SRC - 4,
+                3 => m.cpu.x[20] = DST + 0x3ffc,
+                4 => {
+                    m.cpu.x[5] = 1 << 24;
+                    m.cpu.fp_system_register(0xd51b_4405).unwrap();
+                }
+                5 => m.memory.write_u32(PC + 8, 0xd503_201f).unwrap(),
+                6 => m.memory.write_u32(SRC, f32::NAN.to_bits()).unwrap(),
+                7 => m.cpu.fp[3] = f32::INFINITY.to_bits() as u64,
+                _ => {
+                    m.cpu.fp[1] = f32::MAX.to_bits() as u64;
+                    m.memory.write_u32(SRC, 2f32.to_bits()).unwrap();
+                }
+            }
+            let before = format!("{:?}", m.cpu);
+            let dst = m.memory.read_bytes(DST, 128);
+            assert_eq!(try_matrix_loop(&mut m.cpu, &mut m.memory, 72), 0);
+            assert_eq!(format!("{:?}", m.cpu), before);
+            assert_eq!(m.memory.read_bytes(DST, 128), dst);
+        }
+        for bad in [SRC - 4, DST + 0x3ffc] {
+            let (mut a, mut b) = (matrix_fixture(2, false), matrix_fixture(2, true));
+            if bad < SRC {
+                a.cpu.x[19] = bad;
+                b.cpu.x[19] = bad;
+            } else {
+                a.cpu.x[20] = bad;
+                b.cpu.x[20] = bad;
+            }
+            assert_eq!(
+                a.try_unobserved_core::<true>(144),
+                b.try_unobserved_core::<true>(144)
+            );
+            eq_state(&a, &b);
+        }
+        let mut m = matrix_fixture(2, true);
+        m.set_instruction_observer(Some(|_, _| {}));
+        assert_eq!(m.try_unobserved_core::<true>(144).unwrap(), 0);
+        assert_eq!(m.cpu.pc, PC);
+        let mut m = matrix_fixture(2, true);
+        m.native_block = Some((PC + 4, 1, |_, _| None));
+        assert_eq!(m.try_audio_dsp_candidate(MATRIX_FIRST_WORD, 144), 0);
     }
 
     #[test]

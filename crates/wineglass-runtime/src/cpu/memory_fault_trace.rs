@@ -126,6 +126,18 @@ pub(super) fn note(m: &Machine, pc: u64, lr: u64, error: &MemoryError) {
     for (fp, ret) in frames(&m.memory, c.sp, c.x[29]) {
         eprintln!("[memory-fault] fp={fp:#x} return={ret:#x}");
     }
+    // Opt-in structural diagnostics for null managed virtual calls: only
+    // addresses, type metadata names, and a bounded interface index.
+    if pc==0 && std::env::var_os("WINEGLASS_TRACE_NULL_VTABLE").is_some(){
+        let type_name=|ptr:u64|->Option<String>{
+            let name=m.memory.read_u64(ptr.checked_add(16)?).ok()?;
+            let s=m.memory.read_cstring(name,96).ok()?;
+            (!s.is_empty() && s.bytes().all(|b|b.is_ascii_alphanumeric() || b"_`.+[]<>, ".contains(&b))).then_some(s)
+        };
+        let class=m.memory.read_u64(c.x[0]).ok().unwrap_or(0);
+        let interface=m.memory.read_u64(c.x[24]).ok().unwrap_or(0);
+        eprintln!("[memory-fault] virtual receiver={:#x} class={class:#x} type={:?} interface={interface:#x} interface_type={:?} method={:#x} slot={} target={:#x}",c.x[0],type_name(class),type_name(interface),c.x[2],c.x[9] as i64,c.x[8]);
+    }
     if mode != Mode::Target || !is_lower_bound(&m.memory, pc, lr) {
         return;
     }

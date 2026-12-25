@@ -4,6 +4,7 @@ pub mod cpu;
 mod crash_summary;
 pub mod memory;
 pub mod stubs;
+pub mod swift_existential;
 
 pub use cpu::{CpuState, ExecError, Machine, RunOutcome, EXIT_SENTINEL};
 pub use memory::GuestMemory;

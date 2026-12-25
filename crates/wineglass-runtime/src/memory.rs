@@ -11,6 +11,21 @@ use std::collections::HashMap;
 use std::fmt;
 
 pub const PAGE_SIZE: u64 = 4096;
+// The legacy scratch arena remains preferred. The sparse overflow window is
+// above opaque handles, import stubs and main stack, below normal Mach-O
+// images, and within +/-2 GiB of legacy scratch for relative metadata.
+// Ordinary mapped regions remain excluded by common first-fit allocation.
+pub(crate) const SCRATCH_LOW_START: u64 = 0x6000_0000;
+pub(crate) const SCRATCH_LOW_END: u64 = 0x7000_0000;
+pub(crate) const SCRATCH_HIGH_START: u64 = 0x8000_0000;
+pub(crate) const SCRATCH_HIGH_END: u64 = 0xd000_0000;
+// Anonymous guest VM allocations are disjoint from runtime scratch and normal
+// low heap, stack, stub or opaque-handle regions. This 2 GiB VA window also
+// stays within the sparse direct page index's 8 GiB limit. Image mappings at
+// arbitrary addresses are still checked by the common first-fit search.
+pub(crate) const MMAP_ARENA_START:u64=0x1_8000_0000;
+pub(crate) const MMAP_ARENA_END:u64=0x2_0000_0000;
+
 // Below the measured lookup crossover a short linear scan needs no index.
 const REGION_INDEX_FROM: usize = 16;
 
@@ -49,6 +64,15 @@ pub struct GuestMemory {
     // Sorted (start, max end through this start); does not merge or own mappings.
     coverage_prefix: Vec<(u64, u64)>,
     scratch: HashMap<u64, u64>,
+    scratch_overflow_reported: bool,
+    scratch_oom_reported: bool,
+    // Opt-in source-location attribution, never guest bytes or filenames.
+    scratch_sites: Option<HashMap<u64, (&'static str, u32)>>,
+    image_executable: Vec<(u64, u64)>,
+    native_swift_vwt: Option<u64>,
+    inline_swift_existentials: HashMap<u64, Option<u64>>,
+    empty_tuple_metadata: Option<u64>,
+    swift_conformance_descriptors: Vec<u64>,
 }
 
 impl GuestMemory {
@@ -56,6 +80,8 @@ impl GuestMemory {
         Self {
             fast_string_paths: std::env::var_os("WINEGLASS_FAST_STRING_PATHS").as_deref()
                 == Some(std::ffi::OsStr::new("1")),
+            scratch_sites: (std::env::var_os("WINEGLASS_TRACE_SCRATCH_PRESSURE").as_deref()
+                == Some(std::ffi::OsStr::new("1"))).then(HashMap::new),
             ..Self::default()
         }
     }
@@ -73,6 +99,62 @@ impl GuestMemory {
         self.whole_pages.admit_region(start, end);
         self.mapped.sort();
         self.refresh_large_ranges();
+    }
+
+    /// Loader-certified executable bytes from Mach-O segments (not scratch mappings).
+    pub fn mark_image_executable(&mut self, start: u64, size: u64) {
+        if size != 0 && self.is_mapped(start, size) {
+            if let Some(end) = start.checked_add(size) {
+                self.image_executable.push((start,end));
+            }
+        }
+    }
+
+    pub fn is_image_executable(&self, addr: u64) -> bool {
+        addr % 4 == 0 && addr.checked_add(4).is_some_and(|end|
+            self.image_executable.iter().any(|&(lo,hi)| addr >= lo && end <= hi))
+            && self.is_mapped(addr,4)
+    }
+
+    /// Install loader-certified conformance addresses from file-backed image
+    /// __swift5_proto sections. Callers must still validate descriptor contents.
+    pub fn set_swift_conformance_descriptors(&mut self,mut descriptors:Vec<u64>) {
+        descriptors.retain(|&p|p%4==0&&self.is_mapped(p,16));
+        descriptors.sort_unstable();descriptors.dedup();self.swift_conformance_descriptors=descriptors;
+    }
+    pub fn swift_conformance_descriptors(&self)->&[u64] {&self.swift_conformance_descriptors}
+    /// The loader certifies the actual zero-element Tuple metadata address point.
+    pub fn mark_empty_tuple_metadata(&mut self, metadata:u64) {
+        self.empty_tuple_metadata=Some(metadata);
+    }
+    pub fn is_empty_tuple_metadata(&self, metadata:u64)->bool {
+        let Some(base)=metadata.checked_sub(0x100)else{return false;};
+        let vwt=base+0x200;
+        self.empty_tuple_metadata==Some(metadata)&&self.is_scratch_base(base)&&self.is_mapped(base,4096)
+            &&self.read_u64(metadata-8).ok()==Some(vwt)&&self.read_u64(metadata).ok()==Some(0x301)
+            &&self.read_u64(metadata+8).ok()==Some(0)&&self.read_u64(metadata+16).ok()==Some(0)
+            &&self.read_u64(vwt+64).ok()==Some(0)&&self.read_u64(vwt+72).ok()==Some(1)
+            &&self.read_u32(vwt+80).ok()==Some(0)&&self.read_u32(vwt+84).ok()==Some(0)
+            &&[base+0x300,base+0x300,base+0x300,base+0x300,base+0x300,base+0x300,base+0x320,base+0x360]
+                .iter().enumerate().all(|(i,&p)|self.read_u64(vwt+8*i as u64).ok()==Some(p))
+            &&self.read_u32(base+0x300).ok()==Some(0xd65f03c0)
+    }
+    /// Only the shared runtime generator certifies these metadata identities.
+    pub(crate) fn mark_inline_swift_existential(&mut self, metadata:u64, protocol:Option<u64>) {
+        self.inline_swift_existentials.insert(metadata,protocol);
+    }
+    pub(crate) fn inline_swift_existential_protocol(&self, metadata:u64)->Option<Option<u64>> {
+        self.inline_swift_existentials.get(&metadata).copied()
+    }
+    /// The loader can attest to the actual bound Builtin.NativeObject witness table.
+    pub fn mark_native_swift_vwt(&mut self, addr: u64) {
+        if addr != 0 && self.is_mapped(addr, 0x58) {
+            self.native_swift_vwt = Some(addr);
+        }
+    }
+
+    pub fn is_native_swift_vwt(&self, addr: u64) -> bool {
+        self.native_swift_vwt == Some(addr) && self.is_mapped(addr, 0x58)
     }
 
     fn refresh_large_ranges(&mut self) {
@@ -102,16 +184,72 @@ impl GuestMemory {
         }
     }
     /// Allocate sparse, temporary guest storage disjoint from ordinary mappings.
+    #[track_caller]
     pub fn allocate_scratch(&mut self, len: u64) -> Option<u64> {
-        const START: u64 = 0x6000_0000;
-        const END: u64 = 0x7000_0000;
+        let out = if let Some(p) = self.allocate_owned_region(len, SCRATCH_LOW_START, SCRATCH_LOW_END) {
+            Some(p)
+        } else {
+            let p = self.allocate_owned_region(len, SCRATCH_HIGH_START, SCRATCH_HIGH_END);
+            if p.is_some() && !self.scratch_overflow_reported {
+                self.scratch_overflow_reported = true;
+                self.report_scratch_pressure("overflow", len);
+            } else if p.is_none() && !self.scratch_oom_reported {
+                self.scratch_oom_reported = true;
+                self.report_scratch_pressure("exhausted", len);
+            }
+            p
+        };
+        if let (Some(p),Some(sites))=(out,self.scratch_sites.as_mut()) {
+            let loc=std::panic::Location::caller();
+            sites.insert(p,(loc.file(),loc.line()));
+        }
+        out
+    }
+
+    fn report_scratch_pressure(&self, event: &str, requested: u64) {
+        let mut low=(0u64,0usize);
+        let mut high=(0u64,0usize);
+        for (&lo,&hi) in &self.scratch {
+            let bucket=if (SCRATCH_LOW_START..SCRATCH_LOW_END).contains(&lo) {&mut low}
+                else if (SCRATCH_HIGH_START..SCRATCH_HIGH_END).contains(&lo) {&mut high}
+                else {continue};
+            bucket.0+=hi-lo; bucket.1+=1;
+        }
+        eprintln!("[wineglass:vm] scratch {event} request={requested} low_reserved={} low_allocations={} high_reserved={} high_allocations={} mmap_reserved={}",low.0,low.1,high.0,high.1,self.mmap_reserved_bytes());
+        if let Some(sites)=&self.scratch_sites {
+            let mut retained=HashMap::<(&str,u32),(u64,usize)>::new();
+            for (&base,&site) in sites {
+                if let Some(&end)=self.scratch.get(&base) {
+                    let entry=retained.entry(site).or_default();
+                    entry.0+=end-base;entry.1+=1;
+                }
+            }
+            let mut retained=retained.into_iter().collect::<Vec<_>>();
+            retained.sort_unstable_by_key(|(site,(bytes,count))|(std::cmp::Reverse(*bytes),std::cmp::Reverse(*count),*site));
+            for ((file,line),(bytes,count)) in retained.into_iter().take(8) {
+                eprintln!("[wineglass:vm] scratch source={file}:{line} reserved={bytes} allocations={count}");
+            }
+        }
+    }
+
+    /// MAP_ANON uses independent, bounded guest virtual space, not the scratch
+    /// arena used for metadata, callbacks and transient runtime buffers. Only
+    /// actual page writes allocate backing storage. Keep the same ownership
+    /// records and munmap splitting/revocation rules as existing mappings.
+    pub(crate) fn allocate_mmap(&mut self, len:u64)->Option<u64> {
+        if len==0{return None;}
+        self.allocate_owned_region(len,MMAP_ARENA_START,MMAP_ARENA_END)
+    }
+
+    fn allocate_owned_region(&mut self,len:u64,arena_start:u64,arena_end:u64)->Option<u64>{
         let round = |value: u64| {
             value
                 .checked_add(PAGE_SIZE - 1)
                 .map(|v| v & !(PAGE_SIZE - 1))
         };
         let size = round(len.max(1))?;
-        let mut start = START;
+        if size > arena_end.checked_sub(arena_start)? {return None;}
+        let mut start = arena_start;
         for &(lo, hi) in &self.mapped {
             if hi <= start {
                 continue;
@@ -122,7 +260,7 @@ impl GuestMemory {
             start = round(hi)?;
         }
         let end = start.checked_add(size)?;
-        if end > END {
+        if end > arena_end {
             return None;
         }
         self.map_region(start, size);
@@ -141,6 +279,10 @@ impl GuestMemory {
     pub(crate) fn scratch_reserved_bytes(&self) -> u64 {
         self.scratch.iter().map(|(&lo, &hi)| hi - lo).sum()
     }
+    pub(crate) fn mmap_reserved_bytes(&self)->u64 {
+        self.scratch.iter().filter(|(lo,_)| **lo>=MMAP_ARENA_START && **lo<MMAP_ARENA_END).map(|(&lo,&hi)|hi-lo).sum()
+    }
+
 
     /// Revoke only storage allocated by allocate_scratch.
     pub fn release_scratch(&mut self, start: u64) {
@@ -161,7 +303,15 @@ impl GuestMemory {
             .mapped
             .binary_search(&(owner, owner_end))
             .expect("live scratch region");
+        self.inline_swift_existentials.retain(|&meta,_| meta < start || meta >= end);
+        if self.empty_tuple_metadata.is_some_and(|meta|meta>=start&&meta<end){self.empty_tuple_metadata=None;}
         self.scratch.remove(&owner);
+        if let Some(sites)=self.scratch_sites.as_mut() {
+            if let Some(site)=sites.remove(&owner) {
+                if owner<start { sites.insert(owner,site); }
+                if end<owner_end { sites.insert(end,site); }
+            }
+        }
         self.mapped.remove(idx);
         if end < owner_end {
             self.mapped.insert(idx, (end, owner_end));
@@ -296,14 +446,79 @@ impl GuestMemory {
         }
         Ok(())
     }
+    /// Partition a contiguous C memory operation at allocation boundaries
+    /// without merging ownership records. A real hole, including a sub-page
+    /// hole, invalidates the entire span.
+    fn contiguous_copy_spans(&self, start: u64, len: usize) -> Option<Vec<(u64, u64)>> {
+        let end = start.checked_add(len as u64)?;
+        let mut covered = start;
+        let mut spans = Vec::new();
+        for &(lo, hi) in &self.mapped {
+            if lo > covered {
+                break;
+            }
+            if hi > covered {
+                let next = hi.min(end);
+                spans.push((covered, next));
+                covered = next;
+                if covered == end {
+                    return Some(spans);
+                }
+            }
+        }
+        None
+    }
+
+    /// Read a C/API byte span across adjacent mapped allocations without
+    /// weakening generic per-allocation guest reads or crossing real holes.
+    pub fn read_contiguous_bytes(&self, src: u64, len: usize) -> MemResult<Vec<u8>> {
+        let error = match self.read_bytes(src, len) {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) => error,
+        };
+        let Some(spans) = self.contiguous_copy_spans(src, len) else {
+            return Err(error);
+        };
+        let mut out = Vec::with_capacity(len);
+        for (lo, hi) in spans {
+            out.extend(self.read_bytes(lo, (hi - lo) as usize)?);
+        }
+        Ok(out)
+    }
+
+    /// Keep the common single-region write on its existing path. On failure,
+    /// preflight every destination span before modifying any guest bytes.
+    fn write_copy_snapshot(&mut self, dst: u64, data: &[u8]) -> MemResult<()> {
+        let error = match self.write_bytes(dst, data) {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        let Some(spans) = self.contiguous_copy_spans(dst, data.len()) else {
+            return Err(error);
+        };
+        for (lo, hi) in spans {
+            let from = (lo - dst) as usize;
+            let to = (hi - dst) as usize;
+            self.write_bytes(lo, &data[from..to])?;
+        }
+        Ok(())
+    }
+
+    /// Write an API byte span across adjacent mapped allocations. The entire
+    /// destination is preflighted before any byte is modified on a split span.
+    pub fn write_contiguous_bytes(&mut self, dst: u64, data: &[u8]) -> MemResult<()> {
+        self.write_copy_snapshot(dst, data)
+    }
+
     /// Copy like the libc memmove bridge: snapshot overlapping source and
-    /// destination, and preserve its no-op behavior on an invalid source.
+    /// destination, preflight adjacent mappings, and preserve the historical
+    /// no-op on a genuinely invalid source.
     pub(crate) fn move_bytes(&mut self, dst: u64, src: u64, len: usize) -> MemResult<()> {
         const SMALL: usize = 256;
-        if len <= SMALL {
-            if len == 0 || !self.is_mapped(src, len as u64) {
-                return self.write_bytes(dst, &[]);
-            }
+        if len == 0 {
+            return self.write_bytes(dst, &[]);
+        }
+        if len <= SMALL && self.is_mapped(src, len as u64) {
             let mut snapshot = [0; SMALL];
             let mut at = src;
             let mut rest = &mut snapshot[..len];
@@ -317,10 +532,27 @@ impl GuestMemory {
                 at += n as u64;
                 rest = &mut rest[n..];
             }
-            return self.write_bytes(dst, &snapshot[..len]);
+            return self.write_copy_snapshot(dst, &snapshot[..len]);
         }
-        let snapshot = self.read_bytes(src, len).unwrap_or_default();
-        self.write_bytes(dst, &snapshot)
+        // Keep ordinary large copies on the existing snapshot path.
+        if let Ok(snapshot) = self.read_bytes(src, len) {
+            return self.write_copy_snapshot(dst, &snapshot);
+        }
+        // A C memory copy can legitimately span multiple adjacent virtual
+        // allocations, unlike the usual per-allocation guest reads/writes.
+        // Preflight the complete source before taking a snapshot; do not
+        // partially copy a source containing a genuine unmapped hole.
+        let Some(spans) = self.contiguous_copy_spans(src, len) else {
+            return self.write_bytes(dst, &[]);
+        };
+        let mut snapshot = Vec::with_capacity(len);
+        for (lo, hi) in spans {
+            match self.read_bytes(lo, (hi - lo) as usize) {
+                Ok(bytes) => snapshot.extend_from_slice(&bytes),
+                Err(_) => return self.write_bytes(dst, &[]),
+            }
+        }
+        self.write_copy_snapshot(dst, &snapshot)
     }
 
     /// Borrow a mapped attribute directly when it fits in one guest page.
@@ -713,6 +945,114 @@ fn short_memmove_matches_snapshot_with_overlap_sparse_pages_and_faults() {
 }
 
 #[test]
+fn memmove_copies_16000_bytes_across_adjacent_unaligned_mappings() {
+    const LEN: usize = 16_000;
+    const SOURCE: u64 = 0x1003;
+    const DEST: u64 = 0x9005;
+    const SRC_SPLIT: usize = 7_003;
+    const DST_SPLIT: usize = 9_013;
+    let mut m = GuestMemory::new();
+    m.map_region(SOURCE, SRC_SPLIT as u64);
+    m.map_region(SOURCE + SRC_SPLIT as u64, (LEN - SRC_SPLIT) as u64);
+    m.map_region(DEST, DST_SPLIT as u64);
+    m.map_region(DEST + DST_SPLIT as u64, (LEN - DST_SPLIT) as u64);
+    let bytes: Vec<u8> = (0..LEN).map(|i| (i % 251 + 1) as u8).collect();
+    m.write_bytes(SOURCE, &bytes[..SRC_SPLIT]).unwrap();
+    m.write_bytes(SOURCE + SRC_SPLIT as u64, &bytes[SRC_SPLIT..])
+        .unwrap();
+    assert!(!m.is_mapped(SOURCE, LEN as u64));
+    assert!(!m.is_mapped(DEST, LEN as u64));
+    m.move_bytes(DEST, SOURCE, LEN).unwrap();
+    assert_eq!(m.read_bytes(DEST, DST_SPLIT).unwrap(), bytes[..DST_SPLIT]);
+    assert_eq!(
+        m.read_bytes(DEST + DST_SPLIT as u64, LEN - DST_SPLIT)
+            .unwrap(),
+        bytes[DST_SPLIT..]
+    );
+    // Mapping ownership must not change after a spanning copy.
+    assert!(!m.is_mapped(SOURCE, LEN as u64));
+    assert!(!m.is_mapped(DEST, LEN as u64));
+}
+
+#[test]
+fn memmove_spanning_snapshot_preserves_overlap_and_small_copies() {
+    const LEN: usize = 16_000;
+    const BASE: u64 = 0x10003;
+    const SPLIT: usize = 7_007;
+    const SHIFT: usize = 13;
+    let mut m = GuestMemory::new();
+    m.map_region(BASE, SPLIT as u64);
+    m.map_region(BASE + SPLIT as u64, (LEN + SHIFT - SPLIT) as u64);
+    let original: Vec<u8> = (0..LEN + SHIFT).map(|i| (i % 251 + 1) as u8).collect();
+    m.write_bytes(BASE, &original[..SPLIT]).unwrap();
+    m.write_bytes(BASE + SPLIT as u64, &original[SPLIT..])
+        .unwrap();
+    let mut expected = original.clone();
+    expected.copy_within(..LEN, SHIFT);
+    m.move_bytes(BASE + SHIFT as u64, BASE, LEN).unwrap();
+    assert_eq!(m.read_bytes(BASE, SPLIT).unwrap(), expected[..SPLIT]);
+    assert_eq!(
+        m.read_bytes(BASE + SPLIT as u64, LEN + SHIFT - SPLIT)
+            .unwrap(),
+        expected[SPLIT..]
+    );
+    // A small overlapping copy that crosses the same allocation boundary.
+    expected.copy_within(SPLIT - 8..SPLIT + 8, SPLIT - 4);
+    m.move_bytes(BASE + SPLIT as u64 - 4, BASE + SPLIT as u64 - 8, 16)
+        .unwrap();
+    assert_eq!(m.read_bytes(BASE, SPLIT).unwrap(), expected[..SPLIT]);
+    assert_eq!(
+        m.read_bytes(BASE + SPLIT as u64, LEN + SHIFT - SPLIT)
+            .unwrap(),
+        expected[SPLIT..]
+    );
+}
+
+#[test]
+fn memmove_real_holes_do_not_partially_copy() {
+    const LEN: usize = 16_000;
+    const SRC: u64 = 0x1003;
+    const DST: u64 = 0x9005;
+    const SPLIT: usize = 7_003;
+    let payload = vec![0x54; LEN];
+    let untouched = vec![0xa7; LEN];
+    let mut m = GuestMemory::new();
+    // Source contains one genuinely unmapped byte. Even though both spans
+    // are populated, legacy invalid-source behavior is an empty write.
+    m.map_region(SRC, SPLIT as u64);
+    m.map_region(SRC + SPLIT as u64 + 1, (LEN - SPLIT - 1) as u64);
+    m.map_region(DST, LEN as u64);
+    m.write_bytes(SRC, &payload[..SPLIT]).unwrap();
+    m.write_bytes(SRC + SPLIT as u64 + 1, &payload[SPLIT + 1..])
+        .unwrap();
+    m.write_bytes(DST, &untouched).unwrap();
+    m.move_bytes(DST, SRC, LEN).unwrap();
+    assert_eq!(m.read_bytes(DST, LEN).unwrap(), untouched);
+    // Conversely, a dest hole returns an error before writing either span.
+    let mut m = GuestMemory::new();
+    m.map_region(SRC, LEN as u64);
+    m.map_region(DST, SPLIT as u64);
+    m.map_region(DST + SPLIT as u64 + 1, (LEN - SPLIT - 1) as u64);
+    m.write_bytes(SRC, &payload).unwrap();
+    m.write_bytes(DST, &untouched[..SPLIT]).unwrap();
+    m.write_bytes(DST + SPLIT as u64 + 1, &untouched[SPLIT + 1..])
+        .unwrap();
+    assert_eq!(
+        m.move_bytes(DST, SRC, LEN),
+        Err(MemoryError::Unmapped {
+            addr: DST,
+            len: LEN as u64
+        })
+    );
+    assert_eq!(m.read_bytes(DST, SPLIT).unwrap(), untouched[..SPLIT]);
+    assert_eq!(
+        m.read_bytes(DST + SPLIT as u64 + 1, LEN - SPLIT - 1)
+            .unwrap(),
+        untouched[SPLIT + 1..]
+    );
+}
+
+#[test]
 fn code_cache_tracks_writes_and_aliases() {
     let mut m = GuestMemory::new();
     m.map_region(0x1000, 0x22000);
@@ -868,6 +1208,46 @@ fn code_cache_cross_page_writes_do_not_evict_distinct_alias_tags() {
     assert_eq!(m.instruction(a + PAGE_SIZE - 4).unwrap(), 0xbbaa_3344);
     assert_eq!(m.instruction(a + PAGE_SIZE).unwrap(), 0x4455_ddcc);
     assert_eq!(m.code_cache_fill_count(), 6);
+}
+
+#[test]
+fn scratch_overflow_preserves_disjoint_owned_sparse_regions_and_reuses_low() {
+    let mut m=GuestMemory::new();
+    m.scratch_sites=Some(HashMap::new());
+    let low_len=SCRATCH_LOW_END-SCRATCH_LOW_START;
+    let low=m.allocate_scratch(low_len).unwrap();
+    assert_eq!(low,SCRATCH_LOW_START);
+    let legacy_gap=SCRATCH_LOW_END;
+    m.map_region(SCRATCH_HIGH_START,PAGE_SIZE); // ordinary image wins
+    m.write_u64(SCRATCH_HIGH_START,0x1234).unwrap();
+    let high=m.allocate_scratch(4).unwrap();
+    assert_eq!(high,SCRATCH_HIGH_START+PAGE_SIZE);
+    assert!(m.scratch_overflow_reported);
+    assert!(!m.is_mapped(legacy_gap,4));
+    assert_eq!(m.read_u64(SCRATCH_HIGH_START).unwrap(),0x1234);
+    m.write_u32(high,71).unwrap();
+    assert_eq!(m.scratch_sites.as_ref().unwrap().len(),2);
+    m.release_scratch(high);
+    assert!(!m.is_mapped(high,4));
+    assert_eq!(m.scratch_sites.as_ref().unwrap().len(),1);
+    let high2=m.allocate_scratch(2*PAGE_SIZE).unwrap();
+    assert_eq!(high2,high);
+    assert_eq!(m.read_u32(high2).unwrap(),0);
+    m.release_scratch_pages(high2,high2,high2+PAGE_SIZE);
+    assert!(!m.is_mapped(high2,4));
+    assert!(m.is_mapped(high2+PAGE_SIZE,4));
+    assert!(m.scratch_sites.as_ref().unwrap().contains_key(&(high2+PAGE_SIZE)));
+    m.release_scratch(high2+PAGE_SIZE);
+    m.release_scratch(low);
+    assert_eq!(m.allocate_scratch(4),Some(SCRATCH_LOW_START));
+    assert!(!m.is_mapped(high2,4));
+    // Bound the overflow, never map into the image/anonymous mmap arena.
+    m.map_region(SCRATCH_LOW_START+PAGE_SIZE,low_len-PAGE_SIZE);
+    m.map_region(SCRATCH_HIGH_START+PAGE_SIZE,SCRATCH_HIGH_END-SCRATCH_HIGH_START-PAGE_SIZE);
+    assert_eq!(m.allocate_scratch(4),None);
+    assert!(m.scratch_oom_reported);
+    assert_eq!(m.allocate_mmap(PAGE_SIZE),Some(MMAP_ARENA_START));
+    assert_eq!(m.read_u64(SCRATCH_HIGH_START).unwrap(),0x1234);
 }
 
 #[test]

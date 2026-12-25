@@ -3,15 +3,16 @@
 //! see docs/ARCHITECTURE.md for the documented migration path.
 
 mod audio_dsp;
+mod bit_reverse_loop;
 #[cfg(test)]
 mod backend_contract;
-mod bit_reverse_loop;
 mod cxx_unwind;
 mod decoded_blocks;
 mod diagnostic_markers;
 mod fp_environment;
 mod gc_scan;
 mod int_bitops;
+mod inline_bitset;
 mod leaf_mask;
 #[cfg(test)]
 mod memory_perf_tests;
@@ -438,6 +439,9 @@ pub struct Machine {
     fast_audio_dsp_seen: u8,
     fast_gc_scan: bool,
     fast_gc_scan_seen: u8,
+    fast_inline_bitset_compare: bool,
+    inline_bitset_calls: u64,
+    inline_bitset_steps: u64,
     fast_bit_reverse: bool,
     fast_bit_reverse_seen: bool,
     pub auto_stub: bool,
@@ -495,6 +499,9 @@ impl Machine {
             fast_gc_scan: std::env::var_os("WINEGLASS_FAST_GC_SCAN").as_deref()
                 == Some(std::ffi::OsStr::new("1")),
             fast_gc_scan_seen: 0,
+            fast_inline_bitset_compare: std::env::var_os("WINEGLASS_FAST_INLINE_BITSET_COMPARE").as_deref() == Some(std::ffi::OsStr::new("1")),
+            inline_bitset_calls: 0,
+            inline_bitset_steps: 0,
             fast_bit_reverse: std::env::var_os("WINEGLASS_FAST_BIT_REVERSE").as_deref()
                 == Some(std::ffi::OsStr::new("1")),
             fast_bit_reverse_seen: false,
@@ -579,6 +586,22 @@ impl Machine {
         self.cpu.fp[..4].fill(0);
         self.cpu.fp_hi[..4].fill(0);
         self.cpu.pc = call_site;
+    }
+
+    fn resolve_virtual_symbol(&mut self,name:&str)->u64 {
+        // Only registered guest implementations are eligible, never unknown
+        // auto-stubs or host functions.
+        if !self.stubs.has_handler(name) || self.stubs.data_word_u32(name).is_some(){return 0;}
+        if let Some((&addr,_))=self.stub_map.iter().find(|(_,r)|r.name==name || r.name.strip_prefix('_')==Some(name)){
+            return addr;
+        }
+        let Some(addr)=(0..4096u64).map(|i|0x7f70_0000+i*16).find(|a|!self.stub_map.contains_key(a)&&!self.memory.is_mapped(*a,4)) else{return 0;};
+        let library=if name=="MTLCreateSystemDefaultDevice"{"/System/Library/Frameworks/Metal.framework/Metal"}else{"/usr/lib/libSystem.B.dylib"};
+        let import=ResolvedImport{name:format!("_{name}"),library:Some(library.into()),stub_addr:addr,known:true};
+        self.stubs.add_dynamic_import_name(addr,import.name.clone());
+        self.stub_map.insert(addr,std::sync::Arc::new(import));
+        self.stub_range=(*self.stub_range.start()).min(addr)..=(*self.stub_range.end()).max(addr);
+        addr
     }
 
     pub fn stub_for_addr(&self, addr: u64) -> Option<&ResolvedImport> {
@@ -920,6 +943,7 @@ impl Machine {
                 audio_dsp::FIRST_WORD => 1,
                 audio_dsp::PCM_FIRST_WORD => 2,
                 audio_dsp::RMS_FIRST_WORD => 4,
+                audio_dsp::MATRIX_FIRST_WORD => 16,
                 _ => 8,
             };
             if self.fast_audio_dsp_seen & bit == 0 {
@@ -933,6 +957,7 @@ impl Machine {
                             1 => "stereo gain/add",
                             2 => "PCM conversion",
                             4 => "RMS envelope",
+                            16 => "stereo matrix gain/add",
                             _ => "peak envelope",
                         }
                     );
@@ -1064,6 +1089,53 @@ impl Machine {
         }
         cache.calls = cache.calls.saturating_add(1);
         cache.steps = cache.steps.saturating_add(u64::from(n));
+        n
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_inline_bitset_candidate(&mut self, pc: u64, budget: u32) -> u32 {
+        if budget < 7 || !inline_bitset::matches(pc, &self.memory) {
+            return 0;
+        }
+        let Some(end) = pc.checked_add(inline_bitset::SPAN) else { return 0; };
+        let inside = |p: u64| (pc..end).contains(&p);
+        if inside(EXIT_SENTINEL) || inside(stub_callbacks::CALLBACK_RETURN)
+            || (!self.stub_range.is_empty() && *self.stub_range.start() < end && pc <= *self.stub_range.end())
+            || self.native_block.is_some_and(|(entry, _, _)| inside(entry))
+            || self.native_calls.as_ref().is_some_and(|(sites, _)| sites.iter().copied().any(inside))
+            || self.indexed_native_calls.as_ref().is_some_and(|(sites, _)| sites.intersects(pc, end))
+            || self.native_branch_observer.as_ref().is_some_and(|(edges, _)| edges.iter().any(|&(at, _, _)| inside(at)))
+        { return 0; }
+        let Some(n) = inline_bitset::run(&mut self.cpu, &self.memory, budget) else { return 0; };
+        if self.inline_bitset_calls == 0 {
+            eprintln!("[inline-bitset] first verified inline A64 equality leaf pc={pc:#x}, retired {n} guest instructions");
+        }
+        self.inline_bitset_calls = self.inline_bitset_calls.saturating_add(1);
+        self.inline_bitset_steps = self.inline_bitset_steps.saturating_add(u64::from(n));
+        n
+    }
+
+    #[inline(never)]
+    fn try_inner_bitset_candidate(&mut self, pc:u64, budget:u32) -> u32 {
+        if budget < 16 { return 0; }
+        let Some(target)=inline_bitset::inner_target(pc,&self.memory) else { return 0; };
+        for (start,span) in [(pc,inline_bitset::INNER_SPAN),(target,inline_bitset::SPAN)] {
+            let Some(end)=start.checked_add(span) else{return 0;};
+            let inside=|p:u64| (start..end).contains(&p);
+            if inside(EXIT_SENTINEL) || inside(stub_callbacks::CALLBACK_RETURN)
+                || (!self.stub_range.is_empty() && *self.stub_range.start()<end && start<=*self.stub_range.end())
+                || self.native_block.is_some_and(|(entry,_,_)|inside(entry))
+                || self.native_calls.as_ref().is_some_and(|(sites,_)|sites.iter().copied().any(inside))
+                || self.indexed_native_calls.as_ref().is_some_and(|(sites,_)|sites.intersects(start,end))
+                || self.native_branch_observer.as_ref().is_some_and(|(edges,_)|edges.iter().any(|&(at,_,_)|inside(at)))
+            { return 0; }
+        }
+        let n=inline_bitset::run_inner(&mut self.cpu,&self.memory,target,budget);
+        if n!=0 {
+            self.inline_bitset_calls=self.inline_bitset_calls.saturating_add(1);
+            self.inline_bitset_steps=self.inline_bitset_steps.saturating_add(u64::from(n));
+        }
         n
     }
 
@@ -1205,10 +1277,23 @@ impl Machine {
                     }
                 }
             }
+            if word == inline_bitset::INNER_FIRST_WORD && self.fast_inline_bitset_compare {
+                let n=self.try_inner_bitset_candidate(pc,max_count-done);
+                if n!=0 {self.steps+=u64::from(n);done+=n;continue;}
+            }
+            if word == inline_bitset::FIRST_WORD && self.fast_inline_bitset_compare {
+                let n = self.try_inline_bitset_candidate(pc, max_count - done);
+                if n != 0 {
+                    self.steps += u64::from(n);
+                    done += n;
+                    continue;
+                }
+            }
             // Check the cheap opcode signature before loading the opt-in flag.
             if matches!(
                 word,
                 audio_dsp::FIRST_WORD
+                    | audio_dsp::MATRIX_FIRST_WORD
                     | audio_dsp::PCM_FIRST_WORD
                     | audio_dsp::RMS_FIRST_WORD
                     | audio_dsp::PEAK_FIRST_WORD
@@ -1306,6 +1391,7 @@ impl Machine {
                 && !self.memory.is_mapped(0, 4)
                 && self.stub_for_addr(0).is_none()
             {
+                memory_fault_trace::note(self,0,self.cpu.x[30],&MemoryError::Unmapped{addr:0,len:4});
                 return Err(ExecError::GuestNullControlTransfer {
                     source_pc: pc,
                     word: self.memory.instruction(pc).ok(),
@@ -1506,6 +1592,7 @@ impl Machine {
                 lr: self.cpu.x[30],
                 error: MemoryError::Unmapped { addr: 0, len: 4 },
             };
+            memory_fault_trace::note(self,0,self.cpu.x[30],&MemoryError::Unmapped{addr:0,len:4});
             self.unwind_active_guest_callbacks();
             return Err(ExecError::GuestNullControlTransfer {
                 source_pc: pc,
@@ -1559,6 +1646,13 @@ impl Machine {
                 Some(StubOutcome::Return(v)) => {
                     self.cpu.x[0] = v;
                     self.cpu.pc = call_site;
+                    return Ok(None);
+                }
+                Some(StubOutcome::ResolveGuestSymbol(name))=>{
+                    let address=self.resolve_virtual_symbol(&name);
+                    eprintln!("[wineglass:dlsym] virtual libc {name} -> {address:#x}");
+                    self.cpu.x[0]=address;
+                    self.cpu.pc=call_site;
                     return Ok(None);
                 }
                 Some(StubOutcome::Return2(v0, v1)) => {
@@ -1672,6 +1766,16 @@ impl Machine {
                     self.cpu.pc = call_site;
                     return Ok(None);
                 }
+                Some(StubOutcome::FoundationLock { address, operation }) => {
+                    use crate::stubs::FoundationLockOp;
+                    let op = match operation {
+                        FoundationLockOp::Lock => "wineglass_nslock_lock",
+                        FoundationLockOp::TryLock => "wineglass_nslock_trylock",
+                        FoundationLockOp::Unlock => "wineglass_nslock_unlock",
+                    };
+                    self.pthread_call(op, [address,0,0,0,0,0,0,0], call_site)?;
+                    return Ok(None);
+                }
                 Some(StubOutcome::Pthread) => {
                     self.pthread_call(res.name.trim_start_matches('_'), args, call_site)?;
                     return Ok(None);
@@ -1717,40 +1821,19 @@ impl Machine {
                     });
                 }
                 Some(StubOutcome::ObjcThrow { object, class }) => {
-                    if self.try_objc_throw(object, &class, call_site) {
-                        return Ok(None);
-                    }
-                    return Err(ExecError::UnsupportedExceptionUnwind {
-                        symbol: res.name.clone(),
-                        call_site,
-                    });
+                    if self.try_objc_throw(object, &class, call_site) { return Ok(None); }
+                    return Err(ExecError::UnsupportedExceptionUnwind {symbol:res.name.clone(),call_site});
                 }
                 None if res.name.trim_start_matches('_') == "objc_exception_throw" => {
-                    return Err(ExecError::UnsupportedExceptionUnwind {
-                        symbol: res.name.clone(),
-                        call_site,
-                    });
+                    return Err(ExecError::UnsupportedExceptionUnwind {symbol:res.name.clone(),call_site});
                 }
                 None if res.name.trim_start_matches('_') == "objc_begin_catch" => {
-                    let Some(object) = self.objc_begin_catch(args[0]) else {
-                        return Err(ExecError::UnsupportedExceptionUnwind {
-                            symbol: res.name.clone(),
-                            call_site,
-                        });
-                    };
-                    self.cpu.x[0] = object;
-                    self.cpu.pc = call_site;
-                    return Ok(None);
+                    let Some(object)=self.objc_begin_catch(args[0]) else {return Err(ExecError::UnsupportedExceptionUnwind{symbol:res.name.clone(),call_site})};
+                    self.cpu.x[0]=object;self.cpu.pc=call_site;return Ok(None);
                 }
                 None if res.name.trim_start_matches('_') == "objc_end_catch" => {
-                    if !self.objc_end_catch() {
-                        return Err(ExecError::UnsupportedExceptionUnwind {
-                            symbol: res.name.clone(),
-                            call_site,
-                        });
-                    }
-                    self.cpu.pc = call_site;
-                    return Ok(None);
+                    if !self.objc_end_catch(){return Err(ExecError::UnsupportedExceptionUnwind{symbol:res.name.clone(),call_site})}
+                    self.cpu.pc=call_site;return Ok(None);
                 }
                 Some(StubOutcome::MissingMessage) => {
                     self.return_empty(call_site);
@@ -5543,49 +5626,18 @@ fn file_hash_simd_normalizes_ascii_words() {
         0x6eb31ca6, // BIT V6.16B,V5.16B,V19.16B
         0x4eb1b8c6, // ADDV S6,V6.4S
     ];
-    let pc = 0x1000;
-    for input in [
-        *b"Ab\\Z",
-        *b"ABCD",
-        *b"bc/d",
-        *b"z09!",
-        *b"\\\\\\\\",
-        *b"aZ{[",
-        *b"NAME",
-    ] {
-        let mut mem = GuestMemory::new();
-        mem.map_region(pc, 4 * words.len() as u64);
-        for (i, &word) in words.iter().enumerate() {
-            mem.write_u32(pc + 4 * i as u64, word).unwrap();
-        }
-        let mut m = Machine::new(CpuState::new(pc, 0), mem, StubRegistry::new(), vec![]);
-        m.cpu.set_q(6, u128::from(u32::from_le_bytes(input)));
-        m.cpu.set_q(0, 0x00000010_00000008);
-        m.cpu.set_q(4, 0x20000000_00200000_00002000_00000020);
-        m.cpu.set_q(5, 0x2f000000_002f0000_00002f00_0000002f);
-        let mut history = Vec::new();
-        for word in words {
-            m.step().unwrap();
-            history.push((
-                word,
-                m.cpu.get_q(6),
-                m.cpu.get_q(16),
-                m.cpu.get_q(17),
-                m.cpu.get_q(18),
-                m.cpu.get_q(19),
-            ));
-        }
-        let expected = u32::from_le_bytes(input.map(|c| {
-            if c == b'\\' {
-                b'/'
-            } else {
-                c.to_ascii_lowercase()
-            }
-        }));
-        assert_eq!(
-            m.cpu.get_q(6),
-            u128::from(expected),
-            "input={input:?}; history={history:x?}"
-        );
+    let pc=0x1000;
+    for input in [*b"Ab\\Z",*b"ABCD",*b"bc/d",*b"z09!",*b"\\\\\\\\",*b"aZ{[",*b"NAME"] {
+        let mut mem=GuestMemory::new();mem.map_region(pc,4*words.len() as u64);
+        for (i,&word) in words.iter().enumerate(){mem.write_u32(pc+4*i as u64,word).unwrap();}
+        let mut m=Machine::new(CpuState::new(pc,0),mem,StubRegistry::new(),vec![]);
+        m.cpu.set_q(6,u128::from(u32::from_le_bytes(input)));
+        m.cpu.set_q(0,0x00000010_00000008);
+        m.cpu.set_q(4,0x20000000_00200000_00002000_00000020);
+        m.cpu.set_q(5,0x2f000000_002f0000_00002f00_0000002f);
+        let mut history=Vec::new();
+        for word in words {m.step().unwrap();history.push((word,m.cpu.get_q(6),m.cpu.get_q(16),m.cpu.get_q(17),m.cpu.get_q(18),m.cpu.get_q(19)));}
+        let expected=u32::from_le_bytes(input.map(|c| if c==b'\\' {b'/'} else {c.to_ascii_lowercase()}));
+        assert_eq!(m.cpu.get_q(6),u128::from(expected),"input={input:?}; history={history:x?}");
     }
 }

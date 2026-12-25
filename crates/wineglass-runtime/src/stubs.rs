@@ -1,5 +1,6 @@
 mod calendar_time;
 mod clock_extras;
+pub(crate) use clock_extras::dispatch_wait_remaining;
 mod cxx_primary;
 mod error_strings;
 mod extra_strings;
@@ -7,6 +8,11 @@ mod guest_addrinfo;
 #[cfg(test)]
 mod guest_addrinfo_tests;
 mod guest_callback;
+mod guest_async;
+mod swift_singleton;
+mod swift_generic_metadata;
+mod swift_array;
+mod swift_stdlib;
 mod guest_network_trace;
 mod guest_tcp;
 mod guest_wait;
@@ -15,6 +21,7 @@ mod heap_free;
 mod heap_free_tests;
 mod strdup;
 pub use guest_callback::{GuestCallback, GuestCallbackResult, GuestCallbackReturn};
+pub use guest_async::{GuestAsyncJob, GuestAsyncMailbox};
 pub use guest_tcp::{install_guest_tcp, GuestTcp};
 pub use guest_wait::GuestWait;
 pub(crate) use guest_wait::GuestWaitResult;
@@ -70,20 +77,24 @@ pub struct StubArgs<'a> {
     pub addr_names: std::sync::Arc<std::collections::HashMap<u64, String>>,
 }
 
+/// Foundation lock selectors have a distinct scheduler route so tryLock on
+/// the same thread returns false, not the recursive unfair-lock diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoundationLockOp { Lock, TryLock, Unlock }
+
 /// Outcome a stub handler may request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StubOutcome {
     Sort,
     Pthread,
+    /// A real Foundation NSLock operation on its separately allocated guest word.
+    FoundationLock { address: u64, operation: FoundationLockOp },
     CxxThreadKey,
     JumpBuffer(bool),
     MissingMessage,
     /// Raise an actual guest Objective-C exception. The interpreter must unwind
     /// to a verified landing pad, never return to the throwing instruction.
-    ObjcThrow {
-        object: u64,
-        class: String,
-    },
+    ObjcThrow { object: u64, class: String },
     TlvBootstrap,
     TlvAtExit,
     ErrnoAddress,
@@ -92,6 +103,7 @@ pub enum StubOutcome {
         errno: u32,
     },
     Return(u64),
+    ResolveGuestSymbol(String),
     ReturnFloat(u64),
     ReturnFloatWithErrno {
         bits: u64,
@@ -152,6 +164,7 @@ pub struct ResolvedImport {
 /// library, call site) instead of jumping into the void.
 pub struct StubRegistry {
     handlers: HashMap<String, StubHandler>,
+    dispatch_mailbox: std::sync::Arc<std::sync::Mutex<GuestAsyncMailbox>>,
     cxx_primaries: Option<std::sync::Arc<std::sync::Mutex<cxx_primary::Primaries>>>,
     data_words: HashMap<String, u32>,
     pub(crate) on_main_thread: bool,
@@ -175,6 +188,7 @@ impl StubRegistry {
     pub fn new() -> Self {
         Self {
             handlers: HashMap::new(),
+            dispatch_mailbox: Default::default(),
             cxx_primaries: None,
             data_words: HashMap::new(),
             on_main_thread: true,
@@ -190,6 +204,11 @@ impl StubRegistry {
             stdout: Vec::new(),
             addr_names: std::sync::Arc::new(HashMap::new()),
         }
+    }
+
+    /// Shared native submission-only mailbox serviced by the guest scheduler.
+    pub fn guest_async_mailbox(&self) -> std::sync::Arc<std::sync::Mutex<GuestAsyncMailbox>> {
+        self.dispatch_mailbox.clone()
     }
 
     pub fn with_builtins() -> Self {
@@ -208,6 +227,20 @@ impl StubRegistry {
                 .map(|r| (r.stub_addr, r.name.clone()))
                 .collect(),
         );
+    }
+
+    /// Register the actual address of a loader-materialized data export for
+    /// symbol identity checks, independent of the executable stub dispatch map.
+    pub fn record_resolved_data_symbol(&mut self, addr: u64, name: &str) {
+        if addr != 0 { std::sync::Arc::make_mut(&mut self.addr_names).insert(addr, name.to_owned()); }
+    }
+
+    pub fn resolved_symbol_name(&self, addr: u64) -> Option<&str> {
+        self.addr_names.get(&addr).map(String::as_str)
+    }
+
+    pub(crate) fn add_dynamic_import_name(&mut self,addr:u64,name:String) {
+        std::sync::Arc::make_mut(&mut self.addr_names).insert(addr,name);
     }
 
     /// Register under every alias (with and without the Mach-O leading `_`).
@@ -350,6 +383,9 @@ impl StubRegistry {
         self.data_words
             .insert("mach_task_self_".into(), MACH_TASK_SELF_PORT);
         process_usage::install(self);
+        swift_singleton::install(self);
+        swift_array::install(self);
+        swift_stdlib::install(self);
         scanf::install(self);
         // The current runtime has one guest thread. Each registry gets its own continuation.
         let mut strtok_next = None::<u64>;
@@ -548,6 +584,8 @@ impl StubRegistry {
             "dispatch_retain",
             "dispatch_release",
             "dispatch_semaphore_create",
+            "$sSo21OS_dispatch_semaphoreC8DispatchE4waityyF",
+            "$sSo21OS_dispatch_semaphoreC8DispatchE6signalSiyF",
             "dispatch_semaphore_signal",
             "dispatch_semaphore_wait",
             "semaphore_create",
@@ -579,6 +617,14 @@ impl StubRegistry {
             "pthread_mutex_lock",
             "pthread_mutex_trylock",
             "pthread_mutex_unlock",
+            "sched_yield",
+            "mach_thread_self",
+            "mach_port_deallocate",
+            "objc_sync_enter",
+            "objc_sync_exit",
+            "os_unfair_lock_lock",
+            "os_unfair_lock_trylock",
+            "os_unfair_lock_unlock",
         ] {
             self.register(name, stub_handler(|_, _, _| StubOutcome::Pthread));
         }
@@ -703,13 +749,7 @@ impl StubRegistry {
                 StubOutcome::Return(text.len() as u64)
             }),
         );
-        for symbol in [
-            "snprintf",
-            "vsnprintf",
-            "sprintf",
-            "vsprintf",
-            "__sprintf_chk",
-        ] {
+        for symbol in ["snprintf", "vsnprintf", "sprintf", "vsprintf", "__sprintf_chk"] {
             self.register(
                 symbol,
                 stub_handler(
@@ -726,7 +766,8 @@ impl StubRegistry {
                         let text = format_guest(&fmt, mem, &mut |m: &GuestMemory| {
                             let v = if matches!(symbol, "vsnprintf" | "vsprintf") {
                                 let list = a.args[if symbol == "vsprintf" { 2 } else { 3 }];
-                                m.read_u64(list.wrapping_add(idx as u64 * 8)).unwrap_or(0)
+                                m.read_u64(list.wrapping_add(idx as u64 * 8))
+                                    .unwrap_or(0)
                             } else {
                                 stack_variadic_arg(a, m, idx)
                             };
@@ -844,6 +885,12 @@ impl StubRegistry {
             "memcpy",
             stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
                 let (dst, src, n) = (a.args[0], a.args[1], a.args[2] as usize);
+                if n == 16_000 && (!mem.is_mapped(src,n as u64) || !mem.is_mapped(dst,n as u64)) && std::env::var_os("WINEGLASS_TRACE_COPY_SPANS").is_some() {
+                    static REPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                    if REPORTS.fetch_add(1,std::sync::atomic::Ordering::Relaxed) < 128 {
+                        eprintln!("[copy-spans] {} dst={dst:#x} src={src:#x} len={n} site={:#x} src_single={} dst_single={}",a.name,a.call_site,mem.is_mapped(src,n as u64),mem.is_mapped(dst,n as u64));
+                    }
+                }
                 let _ = mem.move_bytes(dst, src, n);
                 StubOutcome::Return(dst)
             }),
@@ -852,6 +899,12 @@ impl StubRegistry {
             "memmove",
             stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
                 let (dst, src, n) = (a.args[0], a.args[1], a.args[2] as usize);
+                if n == 16_000 && (!mem.is_mapped(src,n as u64) || !mem.is_mapped(dst,n as u64)) && std::env::var_os("WINEGLASS_TRACE_COPY_SPANS").is_some() {
+                    static REPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                    if REPORTS.fetch_add(1,std::sync::atomic::Ordering::Relaxed) < 128 {
+                        eprintln!("[copy-spans] {} dst={dst:#x} src={src:#x} len={n} site={:#x} src_single={} dst_single={}",a.name,a.call_site,mem.is_mapped(src,n as u64),mem.is_mapped(dst,n as u64));
+                    }
+                }
                 let _ = mem.move_bytes(dst, src, n);
                 StubOutcome::Return(dst)
             }),
@@ -949,11 +1002,7 @@ impl StubRegistry {
                     if name != "atof" && a.args[1] != 0 {
                         let _ = mem.write_u64(a.args[1], a.args[0].wrapping_add(consumed as u64));
                     }
-                    StubOutcome::ReturnFloat(if name == "strtof" {
-                        u64::from((v as f32).to_bits())
-                    } else {
-                        v.to_bits()
-                    })
+                    StubOutcome::ReturnFloat(if name == "strtof" { u64::from((v as f32).to_bits()) } else { v.to_bits() })
                 }),
             );
         }
@@ -1094,8 +1143,8 @@ impl StubRegistry {
         // Darwin scalar math calls pass their values in s0/s1 or d0/d1.
         for symbol in [
             "sinf", "cosf", "acosf", "tanf", "tanhf", "log2f", "log2", "log10f", "logf", "powf",
-            "fmodf", "sin", "cos", "pow", "log", "fmod", "exp", "exp2", "exp2f", "expf", "atan2f",
-            "atanf", "asinhf", "asinf",
+            "fmodf", "sin", "cos", "pow", "log", "fmod", "exp", "exp2", "exp2f", "expf", "atan2f", "atanf",
+            "asinhf", "asinf",
         ] {
             self.register(
                 symbol,
@@ -1234,22 +1283,60 @@ impl StubRegistry {
             "getsectiondata",
             stub_handler(|_a: &StubArgs, _m, _o| StubOutcome::Return(0)),
         );
-        self.register(
-            "dlopen",
-            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
-                let path = mem.read_cstring(a.args[0], 512).unwrap_or_default();
-                eprintln!("[wineglass:dlopen] dlopen({path:?}) -> not yet loaded (dynamic dylib chaining pending)");
+        // A virtual libc handle exposes only implemented guest functions.
+        // Never consult the host dynamic linker or load arbitrary guest paths.
+        const LIBC_HANDLE:u64=0x7f6f_ff00;
+        const PROCESS_HANDLE:u64=0x7f6f_ff10;
+        self.register("dlopen",stub_handler(|a,mem,_|{
+            if a.args[0]==0 {
+                eprintln!("[wineglass:dlopen] virtual process symbol namespace");
+                return StubOutcome::Return(PROCESS_HANDLE);
+            }
+            let path=mem.read_cstring(a.args[0],512).unwrap_or_default();
+            if matches!(path.as_str(),"libc"|"/libc"|"libc.dylib"|"/libc.dylib"|"libc.so"|"libSystem"|"libSystem.B.dylib"|"/usr/lib/libSystem.B.dylib"|"/usr/lib/libc.dylib"){
+                eprintln!("[wineglass:dlopen] virtual system library {path:?}");
+                StubOutcome::Return(LIBC_HANDLE)
+            } else {
+                eprintln!("[wineglass:dlopen] unloaded guest library {path:?}");
                 StubOutcome::Return(0)
-            }),
-        );
-        self.register(
-            "dlsym",
-            stub_handler(|a: &StubArgs, mem: &mut GuestMemory, _o| {
-                let sym = mem.read_cstring(a.args[1], 256).unwrap_or_default();
-                eprintln!("[wineglass:dlsym] dlsym({sym:?}) -> NULL");
+            }
+        }));
+        self.register("dlclose",stub_handler(|a,_,_|StubOutcome::Return(if matches!(a.args[0],LIBC_HANDLE|PROCESS_HANDLE) {0}else{u64::MAX})));
+        self.register("dlsym",stub_handler(|a,mem,_|{
+            let sym=mem.read_cstring(a.args[1],256).unwrap_or_default();
+            let process_namespace=a.args[0]==PROCESS_HANDLE || matches!(a.args[0] as i64,-1|-2|-3);
+            if a.args[0]!=LIBC_HANDLE && !process_namespace{return StubOutcome::Return(0);}
+            // UIKit/Unity load Metal's real emulated function via the process
+            // namespace. Only the explicit export is allowed; dispatch still
+            // requires a registered handler and never loads native libraries.
+            if process_namespace && sym=="MTLCreateSystemDefaultDevice" {return StubOutcome::ResolveGuestSymbol(sym);}
+            let allowed=matches!(sym.as_str(),
+                "getpid"|"getuid"|"geteuid"|"getgid"|"getegid"|"getppid"|"uname"|"getenv"|"sysconf"|"getpagesize"|"getdomainname"|"gethostname"|
+                "open"|"close"|"read"|"write"|"lseek"|"pread"|"pwrite"|"stat"|"lstat"|"fstat"|"access"|"mkdir"|
+                "rmdir"|"unlink"|"remove"|"rename"|"chmod"|"fchmod"|"fcntl"|"flock"|"fsync"|"ftruncate"|"truncate"|
+                "opendir"|"readdir"|"closedir"|"realpath"|"getcwd"|"chdir"|"readlink"|"symlink"|"link"|
+                "malloc"|"calloc"|"realloc"|"free"|"memcpy"|"memmove"|"memset"|"memcmp"|"strlen"|"strerror"|
+                "fopen"|"fclose"|"fread"|"fwrite"|"fseek"|"ftell"|"fflush"|"__error"|"ioctl"|"poll"|"select"|
+                "socket"|"connect"|"shutdown"|"send"|"recv"|"getsockopt"|"setsockopt"|"getaddrinfo"|"freeaddrinfo"|
+                "mmap"|"munmap"|"mprotect"|"msync"|"gettimeofday"|"clock_gettime"|"nanosleep"|"sleep"|"usleep"|
+                "pthread_self"|"pthread_setname_np"|"pthread_create"|"pthread_join"|"pthread_detach"|
+                "pthread_mutex_lock"|"pthread_mutex_unlock"|"pthread_mutex_init"|"pthread_mutex_destroy"|"sched_yield");
+            if allowed {StubOutcome::ResolveGuestSymbol(sym)} else {eprintln!("[wineglass:dlsym] unavailable {sym:?}");StubOutcome::Return(0)}
+        }));
+        // Isolated guest identity; never reveal host account or process identifiers.
+        for (name,value) in [("getdomainname",b"\0".as_slice()),("gethostname",b"wineglass-guest\0".as_slice())]{
+            self.register(name,stub_handler(move|a,mem,_|{
+                let len=a.args[1];
+                if len<value.len() as u64{return StubOutcome::ReturnWithErrno{value:u64::MAX,errno:63};}
+                if mem.write_bytes(a.args[0],value).is_err(){return StubOutcome::ReturnWithErrno{value:u64::MAX,errno:14};}
                 StubOutcome::Return(0)
-            }),
-        );
+            }));
+        }
+        self.register("getpid",stub_handler(|_,_,_|StubOutcome::Return(1)));
+        self.register("getppid",stub_handler(|_,_,_|StubOutcome::Return(0)));
+        for name in ["getuid","geteuid","getgid","getegid"]{
+            self.register(name,stub_handler(|_,_,_|StubOutcome::Return(501)));
+        }
         self.register(
             "dlerror",
             stub_handler(|_a: &StubArgs, _m, _o| StubOutcome::Return(0)),
@@ -1281,14 +1368,15 @@ impl StubRegistry {
             if flags&0x1010!=0x1000 || len==0 || offset!=0 {
                 return StubOutcome::ReturnWithErrno{value:u64::MAX,errno:22};
             }
-            if let Some(base)=mem.allocate_scratch(len){
+            if let Some(base)=mem.allocate_mmap(len){
                 allocated.lock().unwrap().insert(base, mem.scratch_end(base).expect("new mapping"));
                 StubOutcome::Return(base)
             } else {
                 mmap_failures = mmap_failures.saturating_add(1);
                 if mmap_failures <= 4 || mmap_failures.is_power_of_two() {
-                    eprintln!("[wineglass:vm] mmap ENOMEM bytes={len} scratch_reserved={} call_site={:#x}",
-                        mem.scratch_reserved_bytes(), a.call_site);
+                    let mmap_reserved=mem.mmap_reserved_bytes();
+                    eprintln!("[wineglass:vm] mmap ENOMEM bytes={len} mmap_reserved={mmap_reserved} runtime_scratch_reserved={} call_site={:#x}",
+                        mem.scratch_reserved_bytes().saturating_sub(mmap_reserved), a.call_site);
                 }
                 StubOutcome::ReturnWithErrno { value: u64::MAX, errno: 12 }
             }
@@ -1375,6 +1463,21 @@ impl StubRegistry {
             if mem.write_u64(out,ptr).is_err(){heap.free(ptr);return StubOutcome::Return(22);}
             StubOutcome::Return(0)
         }));
+        // Swift's slow-path allocator takes a byte count and an alignment
+        // mask (alignment minus one). The all-ones mask requests default alignment.
+        {
+            let h=heap.clone();
+            self.register("swift_slowAlloc",stub_handler(move|a,_,_|{
+                let size=a.args[0];let mask=a.args[1];
+                let alignment=if mask==u64::MAX{16}else{mask+1};
+                if !alignment.is_power_of_two() || size>HEAP_SIZE || alignment>HEAP_SIZE{return StubOutcome::Exit(134)};
+                let ptr=h.lock().unwrap().alloc_aligned(size,alignment.max(16));
+                if ptr==0 {eprintln!("[Swift] guest allocation failed size={size} align={alignment}");StubOutcome::Exit(134)}else{StubOutcome::Return(ptr)}
+            }));
+            let h=heap.clone();self.register("swift_slowDealloc",stub_handler(move|a,_,_|{
+                h.lock().unwrap().free(a.args[0]);StubOutcome::Return(0)
+            }));
+        }
         strdup::install(self, heap.clone());
         libcxx::install(self, heap.clone());
         libcxx_threads::install(self, heap.clone());
@@ -1730,6 +1833,26 @@ impl StubRegistry {
         }
         self.register("setsockopt", stub_handler(|_, _, _| StubOutcome::Return(0)));
         self.register("getsockopt", stub_handler(|_, _, _| StubOutcome::Return(0)));
+        self.register("inet_pton", stub_handler(|a, mem, _| {
+            let af = a.args[0] as i32;
+            if !matches!(af, 2 | 30) {
+                return StubOutcome::ReturnWithErrno { value: u64::MAX, errno: 47 }; // EAFNOSUPPORT
+            }
+            // Numeric address literals only; never perform DNS or host networking.
+            let Ok(text) = mem.read_cstring(a.args[1], 46) else {
+                return StubOutcome::ReturnWithErrno { value: u64::MAX, errno: 14 }; // EFAULT
+            };
+            let bytes = if af == 2 {
+                text.parse::<std::net::Ipv4Addr>().ok().map(|addr| addr.octets().to_vec())
+            } else {
+                text.parse::<std::net::Ipv6Addr>().ok().map(|addr| addr.octets().to_vec())
+            };
+            let Some(bytes) = bytes else { return StubOutcome::Return(0); };
+            if mem.write_bytes(a.args[2], &bytes).is_err() {
+                return StubOutcome::ReturnWithErrno { value: u64::MAX, errno: 14 };
+            }
+            StubOutcome::Return(1)
+        }));
         self.install_guest_addrinfo(wineglass_host::net::bounded_dns::BoundedDns::offline());
     }
 }
@@ -2008,7 +2131,7 @@ fn heap_reuses_last_quantum_and_joins_tail_with_unused_space() {
 
 fn guest_strlen(mem: &GuestMemory, ptr: u64) -> Option<u64> {
     // The limit is a maximum string length; include its possible terminator.
-    mem.find_nul(ptr, 1_000_001).ok().flatten()
+    mem.find_nul(ptr, HEAP_SIZE + 1).ok().flatten()
 }
 fn guest_strcmp(mem: &GuestMemory, mut p: u64, mut q: u64) -> i64 {
     loop {
@@ -2641,6 +2764,37 @@ mod tests {
     }
 
     #[test]
+    fn anonymous_vm_can_exceed_old_scratch_cap_without_eager_backing_or_overlap() {
+        use crate::memory::{MMAP_ARENA_START as START,MMAP_ARENA_END as END,PAGE_SIZE as P};
+        let mut reg=StubRegistry::with_builtins();let mut mem=GuestMemory::new();
+        let old_scratch=mem.allocate_scratch(P).unwrap();
+        mem.write_u32(old_scratch,0xfeedface).unwrap();
+        // A genuine image/ordinary allocation in the arena is never reused.
+        mem.map_region(START,2*P);mem.write_u32(START,0x12345678).unwrap();
+        let mut op=|mem:&mut GuestMemory,name:&str,addr:u64,len:u64|reg.dispatch(name,[addr,len,3,0x1002,u64::MAX,0,0,0],0,0,0,mem).unwrap();
+        let large=272*1024*1024;
+        let StubOutcome::Return(base)=op(&mut mem,"mmap",0,large) else{panic!("large mmap")};
+        assert_eq!(base,START+2*P);
+        assert_eq!(mem.mmap_reserved_bytes(),large);
+        assert_eq!(mem.read_u32(base).unwrap(),0);
+        assert_eq!(mem.read_u32(base+large-4).unwrap(),0);
+        mem.write_u32(base+large-4,17).unwrap();
+        let StubOutcome::Return(more)=op(&mut mem,"mmap",0,16*1024*1024) else{panic!("next mmap")};
+        assert_eq!(more,base+large);
+        assert_eq!(mem.allocate_scratch(P).unwrap(),old_scratch+P);
+        let oom=StubOutcome::ReturnWithErrno{value:u64::MAX,errno:12};
+        assert_eq!(op(&mut mem,"mmap",0,END-START+P),oom);
+        assert_eq!(op(&mut mem,"munmap",START,3*P),StubOutcome::ReturnWithErrno{value:u64::MAX,errno:22});
+        assert_eq!(op(&mut mem,"munmap",base+large-P,P),StubOutcome::Return(0));
+        assert!(!mem.is_mapped(base+large-P,1));
+        let StubOutcome::Return(reused)=op(&mut mem,"mmap",0,P) else{panic!("recycle")};
+        assert_eq!(reused,base+large-P);
+        assert_eq!(mem.read_u32(reused+P-4).unwrap(),0);
+        assert_eq!(mem.read_u32(START).unwrap(),0x12345678);
+        assert_eq!(mem.read_u32(old_scratch).unwrap(),0xfeedface);
+    }
+
+    #[test]
     fn vm_size_report_preserves_full_darwin_size_t() {
         let mem = GuestMemory::new();
         let mut args = [0x1_8000_0000, (-5_000_000_000i64) as u64].into_iter();
@@ -2999,20 +3153,13 @@ mod tests {
         let mut reg = StubRegistry::with_builtins();
         let mut mem = GuestMemory::new();
         mem.map_region(0x1000, 0x2000);
-        mem.write_bytes(0x1000, b"atlas_%02d_%s\0").unwrap();
-        mem.write_bytes(0x1100, b"background\0").unwrap();
-        mem.write_u64(0x1200, 3).unwrap();
-        mem.write_u64(0x1208, 0x1100).unwrap();
-        let out = reg.dispatch(
-            "_vsprintf",
-            [0x1800, 0x1000, 0x1200, 0, 0, 0, 0, 0],
-            0,
-            0,
-            0,
-            &mut mem,
-        );
-        assert_eq!(out, Some(StubOutcome::Return(19)));
-        assert_eq!(mem.read_cstring(0x1800, 64).unwrap(), "atlas_03_background");
+        mem.write_bytes(0x1000,b"atlas_%02d_%s\0").unwrap();
+        mem.write_bytes(0x1100,b"background\0").unwrap();
+        mem.write_u64(0x1200,3).unwrap();
+        mem.write_u64(0x1208,0x1100).unwrap();
+        let out=reg.dispatch("_vsprintf",[0x1800,0x1000,0x1200,0,0,0,0,0],0,0,0,&mut mem);
+        assert_eq!(out,Some(StubOutcome::Return(19)));
+        assert_eq!(mem.read_cstring(0x1800,64).unwrap(),"atlas_03_background");
     }
 
     #[test]
@@ -3288,4 +3435,16 @@ mod tests {
             .unwrap();
         assert_eq!(out, StubOutcome::Exit(7));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn swift_slow_alloc_uses_guest_heap_and_alignment_masks(){
+    let mut r=StubRegistry::with_builtins();let mut m=GuestMemory::new();m.map_region(HEAP_BASE,HEAP_SIZE);
+    let mut call=|name:&str,args:[u64;8]|r.dispatch(name,args,0,0,0,&mut m).unwrap();
+    let StubOutcome::Return(p)=call("swift_slowAlloc",[64,63,0,0,0,0,0,0])else{panic!("alloc")};assert_eq!(p%64,0);assert!(p>=HEAP_BASE);
+    let StubOutcome::Return(q)=call("swift_slowAlloc",[1,u64::MAX,0,0,0,0,0,0])else{panic!("default")};assert_eq!(q%16,0);assert_ne!(q,p);
+    assert_eq!(call("swift_slowAlloc",[1,5,0,0,0,0,0,0]),StubOutcome::Exit(134));
+    assert_eq!(call("swift_slowDealloc",[p,64,63,0,0,0,0,0]),StubOutcome::Return(0));
+    assert_eq!(call("swift_slowDealloc",[q,1,u64::MAX,0,0,0,0,0]),StubOutcome::Return(0));
 }

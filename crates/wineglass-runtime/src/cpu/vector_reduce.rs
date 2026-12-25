@@ -25,10 +25,7 @@ impl CpuState {
                     lane as i128
                 };
             }
-            self.set_q(
-                (w & 31) as usize,
-                (sum as u128) & ((1u128 << (2 * bits)) - 1),
-            );
+            self.set_q((w & 31) as usize, (sum as u128) & ((1u128 << (2 * bits)) - 1));
             return Some(());
         }
         // SMAXV/SMINV and UMAXV/UMINV share one encoding class. U selects
