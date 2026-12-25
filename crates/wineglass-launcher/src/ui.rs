@@ -352,6 +352,7 @@ impl Launcher {
             ));
             return;
         }
+        let identity = crate::game_identity::GameIdentity::from_ipa(path);
         let started = SystemTime::now();
         let show_console = cfg!(any(windows, target_os = "linux")) && self.prefs.game_log_console;
         let close_link = (cfg!(windows) && show_console)
@@ -363,6 +364,7 @@ impl Launcher {
             .and_then(|_| LaunchPlan::new(&self.runtime, path, &self.prefs))
             .and_then(|p| {
                 let mut cmd = p.command();
+                identity.configure(&mut cmd);
                 if let Some(link) = &close_link {
                     link.configure(&mut cmd);
                 }
@@ -385,6 +387,7 @@ impl Launcher {
                     if let Err(e) = crate::log_console::open(
                         target,
                         self.close_link.as_ref().and_then(|link| link.name()),
+                        &identity,
                     ) {
                         self.notice = Some((
                             format!("Game launched, but the log viewer did not open: {e}"),

@@ -335,9 +335,27 @@ fn performance(app: &mut Launcher, ui: &mut Ui) {
             toggle(ui, &mut app.prefs.experimental_fast_gc_scan, p);
         },
     );
+    row(
+        ui,
+        p,
+        "Fast bit operations",
+        "Accelerate verified guest bit-reversal, index and integer-length loops.",
+        |ui| {
+            toggle(ui, &mut app.prefs.experimental_fast_bit_reverse, p);
+        },
+    );
+    row(
+        ui,
+        p,
+        "Fast bitset comparisons",
+        "Accelerate matching guest bitset equality and search loops with checked memory and instruction budgets.",
+        |ui| {
+            toggle(ui, &mut app.prefs.experimental_fast_inline_bitset_compare, p);
+        },
+    );
     ui.add_space(8.);
     ui.label(RichText::new("Texture loading").strong().size(11.));
-    row(ui, p, "ASTC decode", "Only the runtime's verified compatible decoder can use the native path or local cache; other apps use ordinary decoding.", |ui| {
+    row(ui, p, "ASTC decode", "Local cache for verified Crossy Road and Subway Surfers decoder profiles; native decode is restricted to eligible Crossy Road profiles. Other decoders run normally.", |ui| {
         let mode = match app.prefs.astc_mode {
             AstcMode::Off => "Guest",
             AstcMode::VerifiedCache => "Verified cache",
@@ -496,12 +514,28 @@ mod tests {
 }
 fn developer(app: &mut Launcher, ui: &mut Ui) {
     if cfg!(any(windows, target_os = "linux")) {
-        row(ui, app.color, "Game log console", "Open a separate read-only window showing live runtime messages when you launch an app.", |ui| {
-            toggle(ui, &mut app.prefs.game_log_console, app.color)
-                .on_hover_text("Open a separate read-only log window on the next launch");
-        });
+        row(
+            ui,
+            app.color,
+            "Game log window",
+            "Open a separate read-only window showing live runtime messages for the game.",
+            |ui| {
+                toggle(ui, &mut app.prefs.game_log_console, app.color)
+                    .on_hover_text("Open a separate read-only log window on the next launch");
+            },
+        );
     }
     let p = app.color;
+    row(
+        ui,
+        p,
+        "Experimental Swift object support",
+        "Enable additional Swift object lifetime and bridging support for newer Swift apps. Turn off if compatibility regresses; not full Swift support.",
+        |ui| {
+            toggle(ui, &mut app.prefs.experimental_native_swift_arc, p)
+                .on_hover_text("Compatibility preview; applies next launch and is independent of performance settings");
+        },
+    );
     row(
         ui,
         p,

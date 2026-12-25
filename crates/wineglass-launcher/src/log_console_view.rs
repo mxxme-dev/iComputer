@@ -1,4 +1,4 @@
-//! Presentation-only state for the native Linux log window.
+//! Presentation-only state for the native game log window.
 use super::filter::ConsoleFilter;
 use std::{
     io,
@@ -19,7 +19,31 @@ enum Status {
     Unreadable(io::ErrorKind),
 }
 
+// Unlike the Linux log viewer, the old Windows console also watched its
+// runtime's exact process handle, so preserve end-of-log detection even for
+// crashes that cannot write a completion marker.
+#[cfg(windows)]
+struct WorkerProcess(isize);
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+    fn WaitForSingleObject(handle: isize, ms: u32) -> u32;
+    fn CloseHandle(handle: isize) -> i32;
+}
+#[cfg(windows)]
+impl Drop for WorkerProcess {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
 pub(super) struct LogView {
+    #[cfg(windows)]
+    worker: Option<WorkerProcess>,
+    pub(super) close_requests_game: bool,
     dir: PathBuf,
     tail: LogTail,
     filter: ConsoleFilter,
@@ -32,6 +56,9 @@ pub(super) struct LogView {
 impl LogView {
     pub(super) fn new(dir: PathBuf, target: LogTarget, now: Instant) -> Self {
         Self {
+            #[cfg(windows)]
+            worker: None,
+            close_requests_game: false,
             dir,
             tail: LogTail::new(target),
             filter: ConsoleFilter::default(),
@@ -40,6 +67,27 @@ impl LogView {
             visible: String::new(),
             line_starts: vec![],
             status: Status::Waiting,
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn watch_worker(&mut self, pid: u32) {
+        let handle = unsafe { OpenProcess(0x0010_0000, 0, pid) }; // SYNCHRONIZE only
+        if handle != 0 {
+            self.worker = Some(WorkerProcess(handle));
+        }
+    }
+
+    fn worker_exited(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.worker
+                .as_ref()
+                .is_some_and(|p| unsafe { WaitForSingleObject(p.0, 0) == 0 })
+        }
+        #[cfg(not(windows))]
+        {
+            false
         }
     }
 
@@ -56,7 +104,7 @@ impl LogView {
         let filtered = self.filter.push(&lines);
         self.append_output(&filtered);
         if self.tail.attached() {
-            if self.tail.drained() && self.tail.worker_finished() {
+            if self.tail.drained() && (self.tail.worker_finished() || self.worker_exited()) {
                 let pending = self.filter.finish();
                 self.append_output(&pending);
                 self.status = Status::Finished;
@@ -100,7 +148,7 @@ impl LogView {
         }
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(windows, target_os = "linux", test))]
     pub(super) fn paint(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         if self.next_poll.is_some_and(|at| now >= at) {
@@ -118,7 +166,11 @@ impl LogView {
                 Status::Unreadable(kind) => format!("Could not read this launch’s log: {kind}"),
             };
             ui.strong(status);
-            ui.label("Closing this window will not close the game.");
+            ui.label(if self.close_requests_game {
+                "Closing this window requests a normal game exit."
+            } else {
+                "Closing this window will not close the game."
+            });
             ui.separator();
             let height = ui.text_style_height(&egui::TextStyle::Monospace);
             ui.spacing_mut().item_spacing.y = 0.0;

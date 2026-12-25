@@ -186,6 +186,15 @@ impl LaunchPlan {
         if settings.experimental_fast_gc_scan {
             env.insert("WINEGLASS_FAST_GC_SCAN", "1".into());
         }
+        if settings.experimental_fast_bit_reverse {
+            env.insert("WINEGLASS_FAST_BIT_REVERSE", "1".into());
+        }
+        if settings.experimental_fast_inline_bitset_compare {
+            env.insert("WINEGLASS_FAST_INLINE_BITSET_COMPARE", "1".into());
+        }
+        if settings.experimental_native_swift_arc {
+            env.insert("WINEGLASS_NATIVE_SWIFT_ARC", "1".into());
+        }
         if settings.experimental_fast_audio_dsp {
             // Guest DSP may run even if host sound output is disabled.
             env.insert("WINEGLASS_FAST_AUDIO_DSP", "1".into());
@@ -194,9 +203,11 @@ impl LaunchPlan {
             AstcMode::Off => {}
             AstcMode::VerifiedCache => {
                 env.insert("WINEGLASS_ASTC_CACHE", "1".into());
+                env.insert("WINEGLASS_SUBWAY_ASTC_CACHE", "1".into());
             }
             AstcMode::NativeAndCache => {
                 env.insert("WINEGLASS_ASTC_CACHE", "1".into());
+                env.insert("WINEGLASS_SUBWAY_ASTC_CACHE", "1".into());
                 env.insert("WINEGLASS_ASTC_NATIVE", "1".into());
             }
         }

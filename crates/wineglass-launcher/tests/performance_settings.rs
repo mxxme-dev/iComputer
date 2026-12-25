@@ -65,6 +65,10 @@ fn old_preferences_preserve_current_compatibility_and_explicit_old_flags() {
         "WINEGLASS_FAST_WORKER_SLICE",
         "WINEGLASS_FAST_AUDIO_DSP",
         "WINEGLASS_FAST_GC_SCAN",
+        "WINEGLASS_FAST_BIT_REVERSE",
+        "WINEGLASS_FAST_INLINE_BITSET_COMPARE",
+        "WINEGLASS_NATIVE_SWIFT_ARC",
+        "WINEGLASS_SUBWAY_ASTC_CACHE",
         "WINEGLASS_ASTC_CACHE",
         "WINEGLASS_ASTC_NATIVE",
         "WINEGLASS_METAL_GPU_BATCH",
@@ -93,6 +97,7 @@ fn preview_round_trips_and_reset_does_not_change_other_preferences() {
         experimental_resident_present: true,
         experimental_resident_plain: true,
         profile_asset_loading: true,
+        experimental_native_swift_arc: true,
         debug_logging: true,
         ..Preferences::default()
     };
@@ -108,11 +113,61 @@ fn preview_round_trips_and_reset_does_not_change_other_preferences() {
     for (key, value) in old.environment() {
         assert_eq!(new.environment().get(key), Some(value));
     }
-    assert_eq!(new.environment()["WINEGLASS_FAST_AUDIO_DSP"], "1");
+    for enabled in [
+        "WINEGLASS_FAST_AUDIO_DSP",
+        "WINEGLASS_FAST_BIT_REVERSE",
+        "WINEGLASS_FAST_INLINE_BITSET_COMPARE",
+        "WINEGLASS_SUBWAY_ASTC_CACHE",
+        "WINEGLASS_NATIVE_SWIFT_ARC",
+    ] {
+        assert_eq!(new.environment()[enabled], "1");
+    }
     assert!(!new.environment().contains_key("WINEGLASS_ENABLE_AUDIO"));
     restored.set_acceleration_preview(false);
     assert_eq!(restored, expected);
     assert_eq!(f.plan(&restored).unwrap().environment(), old.environment());
+}
+
+#[test]
+fn new_accelerators_and_swift_compatibility_can_be_selected_independently() {
+    let f = Fixture::new();
+    let mut prefs = Preferences {
+        experimental_fast_bit_reverse: true,
+        experimental_native_swift_arc: true,
+        astc_mode: AstcMode::VerifiedCache,
+        ..Preferences::default()
+    };
+    let path = f.0.join("prefs.json");
+    prefs.save(&path).unwrap();
+    assert_eq!(Preferences::load(&path).unwrap(), prefs);
+    let plan = f.plan(&prefs).unwrap();
+    for enabled in [
+        "WINEGLASS_FAST_BIT_REVERSE",
+        "WINEGLASS_NATIVE_SWIFT_ARC",
+        "WINEGLASS_ASTC_CACHE",
+        "WINEGLASS_SUBWAY_ASTC_CACHE",
+    ] {
+        assert_eq!(plan.environment()[enabled], "1");
+    }
+    assert!(!plan
+        .environment()
+        .contains_key("WINEGLASS_FAST_INLINE_BITSET_COMPARE"));
+    assert!(!plan.environment().contains_key("WINEGLASS_ASTC_NATIVE"));
+    assert!(!plan.arguments().iter().any(|a| a == "--debug"));
+    prefs.experimental_fast_bit_reverse = false;
+    prefs.experimental_fast_inline_bitset_compare = true;
+    prefs.experimental_native_swift_arc = false;
+    let plan = f.plan(&prefs).unwrap();
+    assert_eq!(
+        plan.environment()["WINEGLASS_FAST_INLINE_BITSET_COMPARE"],
+        "1"
+    );
+    assert!(!plan
+        .environment()
+        .contains_key("WINEGLASS_FAST_BIT_REVERSE"));
+    assert!(!plan
+        .environment()
+        .contains_key("WINEGLASS_NATIVE_SWIFT_ARC"));
 }
 
 #[test]
@@ -132,6 +187,7 @@ fn guard_dependencies_and_validate_raster_worker_count() {
     for absent in [
         "WINEGLASS_FAST_WORKER_SLICE",
         "WINEGLASS_ASTC_CACHE",
+        "WINEGLASS_SUBWAY_ASTC_CACHE",
         "WINEGLASS_ASTC_NATIVE",
         "WINEGLASS_EXPERIMENTAL_WIDE_VULKAN_BATCH",
         "WINEGLASS_EXPERIMENTAL_RESIDENT_PLAIN",
@@ -147,6 +203,7 @@ fn guard_dependencies_and_validate_raster_worker_count() {
     for enabled in [
         "WINEGLASS_FAST_WORKER_SLICE",
         "WINEGLASS_ASTC_CACHE",
+        "WINEGLASS_SUBWAY_ASTC_CACHE",
         "WINEGLASS_ASTC_NATIVE",
         "WINEGLASS_EXPERIMENTAL_WIDE_VULKAN_BATCH",
         "WINEGLASS_EXPERIMENTAL_RESIDENT_PLAIN",

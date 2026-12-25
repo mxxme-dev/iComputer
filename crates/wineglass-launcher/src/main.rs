@@ -1,11 +1,15 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod console_close;
 mod distribution;
+mod game_identity;
 mod icons;
 mod log_console;
 mod native;
 mod settings;
 mod ui;
+#[cfg(windows)]
+#[path = "../../wineglass-graphics/src/window_identity.rs"]
+mod window_identity;
 
 use anyhow::{Context, Result};
 use std::path::PathBuf;

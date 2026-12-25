@@ -103,6 +103,51 @@ fn add_icon_names(dict: &plist::Dictionary, names: &mut Vec<String>) {
     }
 }
 
+/// Extract the best candidate from a bundle already loaded in memory. Uses the
+/// same bounded, CgBI-aware decoder as the launcher's ZIP metadata scan.
+#[allow(dead_code)] // The runtime imports this module without opening the IPA again.
+pub fn read_bundle_icon<'a>(
+    manifest: &[u8],
+    files: impl Iterator<Item = (&'a str, &'a [u8])>,
+) -> Option<AppIcon> {
+    if manifest.len() as u64 > MANIFEST_LIMIT {
+        return None;
+    }
+    let plist = Value::from_reader(Cursor::new(manifest)).ok()?;
+    let homes = icon_names(plist.as_dictionary()?);
+    let mut candidates: Vec<_> = files
+        .filter_map(|(leaf, bytes)| {
+            if bytes.len() as u64 > ICON_LIMIT {
+                return None;
+            }
+            icon_candidate(&homes, leaf).map(|named| (named, bytes))
+        })
+        .collect();
+    candidates.sort_by_key(|(named, _)| !*named);
+    candidates
+        .into_iter()
+        .take(24)
+        .filter_map(|(_, data)| decode_png(data).ok())
+        .max_by_key(|icon| icon.width * icon.height)
+}
+
+fn icon_candidate(homes: &[String], leaf: &str) -> Option<bool> {
+    if leaf.contains(['/', '\\', ':']) || leaf.len() > 200 {
+        return None;
+    }
+    let stem = leaf.strip_suffix(".png")?;
+    let normalized = stem.split('~').next()?.split('@').next()?;
+    let named = homes
+        .iter()
+        .any(|home| home.trim_end_matches(".png").split('@').next() == Some(normalized));
+    let conventional = normalized.to_ascii_lowercase().starts_with("appicon")
+        || matches!(
+            normalized.to_ascii_lowercase().as_str(),
+            "icon" | "icon-60" | "icon-72" | "icon-76"
+        );
+    (named || conventional).then_some(named)
+}
+
 fn decode_png(data: &[u8]) -> Result<AppIcon> {
     if data.get(12..16) == Some(b"CgBI") {
         return decode_apple_png(data);
@@ -190,20 +235,7 @@ pub fn read_ipa(path: &Path) -> Result<AppInfo> {
         .file_names()
         .filter_map(|entry| {
             let leaf = entry.strip_prefix(root)?;
-            if leaf.contains(['/', '\\', ':']) || leaf.len() > 200 {
-                return None;
-            }
-            let stem = leaf.strip_suffix(".png")?;
-            let normalized = stem.split('~').next()?.split('@').next()?;
-            let named = homes
-                .iter()
-                .any(|home| home.trim_end_matches(".png").split('@').next() == Some(normalized));
-            let conventional = normalized.to_ascii_lowercase().starts_with("appicon")
-                || matches!(
-                    normalized.to_ascii_lowercase().as_str(),
-                    "icon" | "icon-60" | "icon-72" | "icon-76"
-                );
-            (named || conventional).then(|| (named, entry.to_owned()))
+            icon_candidate(&homes, leaf).map(|named| (named, entry.to_owned()))
         })
         .collect();
     candidates.sort_by_key(|(named, _)| !*named);
@@ -316,6 +348,29 @@ mod tests {
         b.extend_from_slice(d);
         b.extend_from_slice(&crc32fast::hash(&b[start..]).to_be_bytes());
     }
+    #[test]
+    fn loaded_bundle_icon_uses_manifest_and_root_entries() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[12, 34, 56, 255]).unwrap();
+        }
+        let manifest = br#"<plist version="1.0"><dict><key>CFBundleIconFile</key><string>CustomGame</string></dict></plist>"#;
+        assert!(read_bundle_icon(
+            manifest,
+            [("nested/CustomGame.png", bytes.as_slice())].into_iter()
+        )
+        .is_none());
+        let icon = read_bundle_icon(
+            manifest,
+            [("CustomGame@2x.png", bytes.as_slice())].into_iter(),
+        )
+        .unwrap();
+        assert_eq!(icon.rgba, [12, 34, 56, 255]);
+    }
+
     #[test]
     fn ipa_icon_decodes_apple_bgra_and_unpremultiplies_alpha() {
         let mut b = b"\x89PNG\r\n\x1a\n".to_vec();

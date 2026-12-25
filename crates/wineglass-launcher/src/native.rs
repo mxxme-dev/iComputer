@@ -110,36 +110,68 @@ impl Painter {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WindowKind {
     Library,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     GameLog,
 }
 
 pub fn run(mut app: Launcher) -> Result<()> {
-    run_window(WindowKind::Library, move |ctx, light| {
-        app.set_system_light(light);
-        app.paint(ctx)
-    })
+    run_window(
+        WindowKind::Library,
+        move |ctx, light| {
+            app.set_system_light(light);
+            app.paint(ctx)
+        },
+        || {},
+    )
 }
 
 pub(crate) fn run_window(
     kind: WindowKind,
     mut paint: impl FnMut(&egui::Context, bool) -> crate::ui::WindowAction + 'static,
+    mut on_close: impl FnMut() + 'static,
 ) -> Result<()> {
     let library = kind == WindowKind::Library;
+    #[cfg(windows)]
+    {
+        if library {
+            crate::window_identity::set_process_id(crate::window_identity::LAUNCHER_ID);
+        } else {
+            crate::window_identity::set_game_process_id("log-view");
+        }
+    }
     let events = EventLoopBuilder::<std::time::Instant>::with_user_event().build()?;
-    let window = Arc::new(
-        WindowBuilder::new()
-            .with_title(if library {
-                wineglass_launcher::BUILD_TITLE
-            } else {
-                "Wineglass Game Log"
-            })
-            .with_inner_size(LogicalSize::new(STARTUP[0], STARTUP[1]))
-            .with_min_inner_size(LogicalSize::new(400., 235.))
-            .with_decorations(!library)
-            .with_visible(false)
-            .build(&events)?,
-    );
+    let builder = WindowBuilder::new()
+        .with_title(if library {
+            wineglass_launcher::BUILD_TITLE
+        } else {
+            "Wineglass Game Log"
+        })
+        .with_inner_size(LogicalSize::new(STARTUP[0], STARTUP[1]))
+        .with_min_inner_size(LogicalSize::new(400., 235.))
+        .with_decorations(!library)
+        .with_visible(false);
+    let icon = if library {
+        winit::window::Icon::from_rgba(
+            include_bytes!(concat!(env!("OUT_DIR"), "/header-logo.rgba")).to_vec(),
+            64,
+            64,
+        )
+        .ok()
+    } else {
+        #[cfg(windows)]
+        {
+            crate::window_identity::game_icon()
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    };
+    #[cfg(windows)]
+    let builder = crate::window_identity::with_icon(builder, icon);
+    #[cfg(not(windows))]
+    let builder = builder.with_window_icon(icon);
+    let window = Arc::new(builder.build(&events)?);
     if let Some(monitor) = window
         .current_monitor()
         .or_else(|| window.primary_monitor())
@@ -224,7 +256,10 @@ pub(crate) fn run_window(
                 window.request_redraw();
             }
             match event {
-                WindowEvent::CloseRequested => elwt.exit(),
+                WindowEvent::CloseRequested => {
+                    on_close();
+                    elwt.exit();
+                }
                 WindowEvent::ThemeChanged(theme) => {
                     system_light = theme == Theme::Light;
                     window.request_redraw();

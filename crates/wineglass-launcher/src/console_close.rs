@@ -1,4 +1,4 @@
-//! Per-launch, same-user Windows event for a graceful console-triggered close.
+//! Per-launch, same-user Windows event for a graceful log-window-triggered close.
 //! No process identifiers, console groups or termination APIs participate.
 #[cfg(windows)]
 use anyhow::ensure;
@@ -6,18 +6,12 @@ use anyhow::Result;
 use std::process::Command;
 
 #[cfg(windows)]
-use std::{
-    ffi::c_void,
-    io,
-    sync::atomic::{AtomicIsize, Ordering},
-};
+use std::ffi::c_void;
 
 #[cfg(windows)]
 pub const CLOSE_ENV: &str = "WINEGLASS_LOG_CLOSE_EVENT";
 #[cfg(windows)]
 const PREFIX: &str = "Local\\WineglassLogClose-";
-#[cfg(windows)]
-const CTRL_CLOSE_EVENT: u32 = 2;
 #[cfg(windows)]
 const EVENT_MODIFY_STATE: u32 = 2;
 
@@ -78,7 +72,6 @@ extern "system" {
     fn SetLastError(code: u32);
     fn GetCurrentProcess() -> isize;
     fn LocalFree(memory: *mut c_void) -> *mut c_void;
-    fn SetConsoleCtrlHandler(cb: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
     #[cfg(test)]
     fn WaitForSingleObject(handle: isize, timeout_ms: u32) -> u32;
 }
@@ -244,48 +237,32 @@ impl CloseLink {
     }
 }
 
+/// Scoped access to the exact same-user launch event. Only an explicit viewer
+/// close requests a normal game exit; crashing the viewer does not.
 #[cfg(windows)]
-static CLOSE_HANDLE: AtomicIsize = AtomicIsize::new(0);
+pub struct ViewerCloseLink(Handle);
 
 #[cfg(windows)]
-unsafe extern "system" fn close_handler(kind: u32) -> i32 {
-    if kind != CTRL_CLOSE_EVENT {
-        return 0;
+impl ViewerCloseLink {
+    pub fn open(name: &str) -> Result<Self> {
+        ensure!(valid_name(name), "Invalid game close link");
+        let handle = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, wide(name).as_ptr()) };
+        ensure!(handle != 0, "The game close link is not available");
+        Ok(Self(Handle(handle)))
     }
-    let handle = CLOSE_HANDLE.load(Ordering::Acquire);
-    if handle != 0 {
+
+    pub fn signal(&self) {
         unsafe {
-            SetEvent(handle);
+            SetEvent(self.0 .0);
         }
     }
-    // Chain to the standard Windows console handler after the nonblocking signal.
-    // Do not claim ownership of console shutdown or wait on the game.
-    0
-}
-
-#[cfg(windows)]
-pub fn arm_viewer(name: &str) -> Result<()> {
-    ensure!(valid_name(name), "Invalid game close link");
-    let native = wide(name);
-    let handle = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, native.as_ptr()) };
-    ensure!(handle != 0, "The game close link is not available");
-    CLOSE_HANDLE.store(handle, Ordering::Release);
-    if unsafe { SetConsoleCtrlHandler(Some(close_handler), 1) } == 0 {
-        CLOSE_HANDLE.store(0, Ordering::Release);
-        let error = io::Error::last_os_error();
-        drop(Handle(handle));
-        return Err(error.into());
-    }
-    // One handle is intentionally retained until process exit: the OS
-    // callback may be dispatched concurrently as the viewer closes.
-    Ok(())
 }
 
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
     #[test]
-    fn closing_a_console_signals_only_its_exact_local_runtime_fixture() {
+    fn closing_a_log_window_signals_only_its_exact_local_runtime_fixture() {
         let one = CloseLink::new().unwrap();
         let other = CloseLink::new().unwrap();
         let one_name = one.name().unwrap();
@@ -294,17 +271,10 @@ mod tests {
         assert!(!valid_name(
             r"Global\WineglassLogClose-0123456789abcdef0123456789abcdef"
         ));
-        let sender = Handle(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, wide(one_name).as_ptr()) });
-        assert_ne!(sender.0, 0);
-        CLOSE_HANDLE.store(sender.0, Ordering::Release);
-        // Model the Windows callback without touching any native window or game.
-        assert_eq!(unsafe { close_handler(0) }, 0);
-        assert_eq!(unsafe { close_handler(1) }, 0);
-        assert_eq!(unsafe { close_handler(5) }, 0);
+        let sender = ViewerCloseLink::open(one_name).unwrap();
         assert_eq!(unsafe { WaitForSingleObject(one._handle.0, 0) }, 258);
-        assert_eq!(unsafe { close_handler(2) }, 0);
+        sender.signal();
         assert_eq!(unsafe { WaitForSingleObject(one._handle.0, 0) }, 0);
         assert_eq!(unsafe { WaitForSingleObject(other._handle.0, 0) }, 258);
-        CLOSE_HANDLE.store(0, Ordering::Release);
     }
 }

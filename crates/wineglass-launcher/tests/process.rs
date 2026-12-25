@@ -137,14 +137,26 @@ fn fake_runtime_receives_only_typed_settings_and_one_quoted_ipa() {
         "WINEGLASS_FAST_SCALAR_FP_MEMORY",
         "WINEGLASS_FAST_STRING_PATHS",
         "WINEGLASS_FAST_GC_SCAN",
+        "WINEGLASS_FAST_BIT_REVERSE",
+        "WINEGLASS_FAST_INLINE_BITSET_COMPARE",
         "WINEGLASS_FAST_AUDIO_DSP",
         "WINEGLASS_ASTC_CACHE",
+        "WINEGLASS_SUBWAY_ASTC_CACHE",
         "WINEGLASS_ASTC_NATIVE",
         "WINEGLASS_METAL_GPU_BATCH",
         "WINEGLASS_METAL_RASTER_THREADS",
     ];
-    let excluded = ["WINEGLASS_FAST_DECODED_BLOCKS", "WINEGLASS_FAST_LEAF_MASK"];
-    for key in acceleration.iter().chain(excluded.iter()) {
+    let excluded = [
+        "WINEGLASS_FAST_DECODED_BLOCKS",
+        "WINEGLASS_FAST_LEAF_MASK",
+        "WINEGLASS_TRACE_SCRATCH_PRESSURE",
+    ];
+    let compatibility = ["WINEGLASS_NATIVE_SWIFT_ARC"];
+    for key in acceleration
+        .iter()
+        .chain(excluded.iter())
+        .chain(compatibility.iter())
+    {
         std::env::set_var(key, "untrusted");
     }
     let capture = |prefs: &Preferences| {
@@ -158,7 +170,11 @@ fn fake_runtime_receives_only_typed_settings_and_one_quoted_ipa() {
     };
     let mut prefs = Preferences::default();
     let default = capture(&prefs);
-    for key in acceleration.iter().chain(excluded.iter()) {
+    for key in acceleration
+        .iter()
+        .chain(excluded.iter())
+        .chain(compatibility.iter())
+    {
         assert!(!default.contains(key), "{default}");
     }
     prefs.set_acceleration_preview(true);
@@ -175,7 +191,10 @@ fn fake_runtime_receives_only_typed_settings_and_one_quoted_ipa() {
             "{fast}"
         );
     }
-    assert!(excluded.iter().all(|key| !fast.contains(key)));
+    assert!(excluded
+        .iter()
+        .chain(compatibility.iter())
+        .all(|key| !fast.contains(key)));
     assert!(fast.lines().any(|line| line == "env:WINEGLASS_OFFLINE=1"));
     assert_eq!(
         fast.lines()
@@ -185,17 +204,32 @@ fn fake_runtime_receives_only_typed_settings_and_one_quoted_ipa() {
     );
     prefs.experimental_fast_instruction_slice = false;
     prefs.astc_mode = AstcMode::VerifiedCache;
+    prefs.experimental_native_swift_arc = true;
     let gated = capture(&prefs);
     assert!(!gated.contains("WINEGLASS_FAST_WORKER_SLICE"));
     assert!(!gated.contains("WINEGLASS_ASTC_NATIVE"));
     assert!(gated
         .lines()
         .any(|line| line == "env:WINEGLASS_ASTC_CACHE=1"));
+    assert!(gated
+        .lines()
+        .any(|line| line == "env:WINEGLASS_SUBWAY_ASTC_CACHE=1"));
+    assert!(gated
+        .lines()
+        .any(|line| line == "env:WINEGLASS_NATIVE_SWIFT_ARC=1"));
     prefs.profile_guest_callbacks = true;
     let profiling = capture(&prefs);
     assert!(!profiling.contains("WINEGLASS_ASTC_CACHE"));
     assert!(!profiling.contains("WINEGLASS_ASTC_NATIVE"));
-    for key in acceleration.iter().chain(excluded.iter()) {
+    assert!(!profiling.contains("WINEGLASS_SUBWAY_ASTC_CACHE"));
+    assert!(profiling
+        .lines()
+        .any(|line| line == "env:WINEGLASS_NATIVE_SWIFT_ARC=1"));
+    for key in acceleration
+        .iter()
+        .chain(excluded.iter())
+        .chain(compatibility.iter())
+    {
         std::env::remove_var(key);
     }
     let invalid_watchdog = Preferences {

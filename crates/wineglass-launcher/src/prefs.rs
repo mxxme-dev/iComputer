@@ -26,7 +26,7 @@ pub enum NetworkMode {
     AllPublicHosts,
 }
 
-/// Texture acceleration is restricted by the runtime to a verified decoder.
+/// Texture acceleration is restricted by the runtime to verified decoder profiles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AstcMode {
@@ -80,7 +80,10 @@ pub struct Preferences {
     pub experimental_fast_worker_slice: bool,
     pub experimental_fast_scalar_fp_memory: bool,
     pub experimental_fast_gc_scan: bool,
+    pub experimental_fast_bit_reverse: bool,
+    pub experimental_fast_inline_bitset_compare: bool,
     pub experimental_fast_audio_dsp: bool,
+    pub experimental_native_swift_arc: bool,
     pub astc_mode: AstcMode,
     pub experimental_metal_gpu_batch: bool,
     pub metal_raster_threads: u8,
@@ -126,7 +129,10 @@ impl Default for Preferences {
             experimental_fast_worker_slice: false,
             experimental_fast_scalar_fp_memory: false,
             experimental_fast_gc_scan: false,
+            experimental_fast_bit_reverse: false,
+            experimental_fast_inline_bitset_compare: false,
             experimental_fast_audio_dsp: false,
+            experimental_native_swift_arc: false,
             astc_mode: AstcMode::Off,
             experimental_metal_gpu_batch: false,
             metal_raster_threads: 1,
@@ -139,7 +145,8 @@ impl Default for Preferences {
 impl Preferences {
     /// Apply or reset the tested CPU, texture and Metal acceleration options.
     /// This deliberately leaves display, sound output, networking, diagnostics
-    /// and the separately configured OpenGL ES previews untouched.
+    /// experimental Swift compatibility and the separately configured
+    /// OpenGL ES previews untouched.
     pub fn set_acceleration_preview(&mut self, enabled: bool) {
         self.experimental_fast_instruction_slice = enabled;
         self.experimental_fast_worker_slice = enabled;
@@ -147,6 +154,8 @@ impl Preferences {
         self.experimental_fast_scalar_fp_memory = enabled;
         self.experimental_fast_string_paths = enabled;
         self.experimental_fast_gc_scan = enabled;
+        self.experimental_fast_bit_reverse = enabled;
+        self.experimental_fast_inline_bitset_compare = enabled;
         self.experimental_fast_audio_dsp = enabled;
         self.astc_mode = if enabled {
             AstcMode::NativeAndCache
